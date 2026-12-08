@@ -1,10 +1,10 @@
-<!-- Public copy of YouGame's native plugin. Version: see VERSION and the repo's tags. -->
 # YouGame plugin for native games
 
 The YouGame plugin for any native game: one C header, `yougame.h`, for a game written in C or C++
 with any engine or none. It gives the game YouGame's scores, leaderboard, saves, the player's name,
 the feedback sheet and the play menu. For Unreal, use the YouGame Unreal plugin
-(https://github.com/yougame-co/yougame-unreal) instead.
+(https://github.com/yougame-co/yougame-unreal) instead. Public copy, pinned by release tag:
+https://github.com/yougame-co/yougame-native.
 
 It talks only to the YouGame desktop app on the same computer. It never contacts a server. With no
 app, the feedback call can open the game's YouGame page in the player's browser. MIT licence
@@ -15,7 +15,7 @@ app, the feedback call can open the game's YouGame page in the player's browser.
 Pin a release tag (each tag is also a zip on the repo's Releases page):
 
 ```sh
-git clone --depth 1 --branch v0.1.0 https://github.com/yougame-co/yougame-native
+git clone --depth 1 --branch v0.1.1 https://github.com/yougame-co/yougame-native
 ```
 
 | Path | What it is |
@@ -23,7 +23,7 @@ git clone --depth 1 --branch v0.1.0 https://github.com/yougame-co/yougame-native
 | `yougame.h` | The plugin: one C99/C++ header. Copy it into your game. Steps for coding agents: `AGENTS.md`. |
 | `yougame_net.h` | The online client (rooms, matchmaking, direct links) over the same app connection. |
 | `yougame_start.h` | Optional start hook: offers the YouGame app when a player starts the game on their own. |
-| `online/` | `yougame_online`, the shared library that runs online play in the game's own process when no app is open. Self-contained (CMake, vendored and pinned dependencies); see `online/README.md`. |
+| `online/` | `yougame_online`, the shared library that runs online play in the game's own process when no app is open. Self-contained CMake build with vendored, pinned dependencies; tests: `bash online/tests/run.sh`. See `online/README.md`. |
 | `example/`, `tests/` | Small sample programs and the header's unit tests. |
 | `multidisc-check/` | A sample native build that reads the player's own discs. |
 
@@ -613,7 +613,7 @@ T opens the game's cups (1-5 pick one; J join, L leave, Y play its live match, B
 reads again every 5 s). V in a match reports "I won" (the room's `finish`, as `completeMatch`); offline
 fake-app test: `node --test tests/watch_probe.test.mjs`.
 
-`example/teams_probe.c` is the keyboard-only Teams start-short QA probe (S search, C cancel, Q/Esc quit; `--after 20`, `--log <file>`): build with `x86_64-w64-mingw32-gcc -std=c99 -O2 -Wall -Wextra -mwindows example/teams_probe.c -o example/build/teams_probe.exe -lgdi32 -ladvapi32 -lshell32 -lole32` after creating that ignored build directory; offline fake-app test: `node --test --test-concurrency=2 tests/teams_probe.test.mjs`. It plays Friends lobby v2: its home declares one `doubles` mode (2 to 4 players, `queueTeams` 2, `startAfter` from `--after`) under `friends-lobby-2`, the host's start with a queue searches it, and the matched room's `welcome.room.seats` gives the teams and open seats (web/public/sdk.md "Searching from a v2 lobby"). It needs an admitted staging build with `net: "yougame"` and an app that passes `friends_mode` on `mpTicket`, and no key rewriting its probe compatibility; it never reports results.
+`example/teams_probe.c` is the keyboard-only Teams start-short QA probe (S search, C cancel, Q/Esc quit; `--after 20`, `--log <file>`): build with `x86_64-w64-mingw32-gcc -std=c99 -O2 -Wall -Wextra -mwindows example/teams_probe.c -o example/build/teams_probe.exe -lgdi32 -ladvapi32 -lshell32 -lole32` after creating that ignored build directory; offline fake-app test: `node --test --test-concurrency=2 tests/teams_probe.test.mjs`. It plays Friends lobby v2: its home declares one `doubles` mode (2 to 4 players, `queueTeams` 2, `startAfter` from `--after`) under `friends-lobby-2`, the host's start with a queue searches it, and the matched room's `welcome.room.seats` gives the teams and open seats (https://yougame.co/sdk.md "Searching from a v2 lobby"). It needs an admitted staging build with `net: "yougame"` and an app that passes `friends_mode` on `mpTicket`, and no key rewriting its probe compatibility; it never reports results.
 
 ## Rules worth knowing
 
@@ -857,9 +857,8 @@ Do not call `ygnet_hello`: `yougame.h` owns hello. Its consumed result goes thro
 net answers and `yg ` pushes go through `line_net`, copied because dispatch may unescape in place.
 At exit call `yg_shutdown(); ygnet_eof(online); ygnet_destroy(online);`. If the app disconnects,
 call `ygnet_eof` when `yg_connected()` becomes false; create a new net client for a new connection.
-The game opens no internet socket. See `desktop/tests/fixtures/yougame-net-local-game.c` for the
-complete test example (fake app, real local socket); this sandbox refuses local listeners, and
-real Windows online play is not checked here.
+The game opens no internet socket. YouGame tests this client against a fake app over a real local
+socket; real Windows online play is not checked by those tests.
 
 ### When a room says this build is off (`yg_update_check`)
 
@@ -930,7 +929,7 @@ not follow it keeps the top-left, so read `yg_overlay_safe_area` either way. Wir
 
 For a game the YouGame app starts itself (not on its own), the getter reads 0 for now: that path
 does not push its area yet. A browser game uses the web SDK's
-`YouGame.ui` reserved areas instead (`web/public/sdk.md`, "Reserved screen areas").
+`YouGame.ui` reserved areas instead (`https://yougame.co/sdk.md`, "Reserved screen areas").
 
 ### A game that runs from the player's disc
 

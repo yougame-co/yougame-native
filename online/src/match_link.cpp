@@ -1,4 +1,4 @@
-// BO's YouGameLink ring, extended to the existing POSIX directAttach contract.
+// YouGame's own Dolphin plugin link ring (YouGameLink), extended to the existing POSIX directAttach contract.
 #include "match.hpp"
 #include "ring.hpp"
 #include <chrono>

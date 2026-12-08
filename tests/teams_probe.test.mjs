@@ -1,5 +1,5 @@
 // Offline fake app only: stdio replies + broker pushes, no hosts or credentials.
-// Friends lobby v2 (web/public/sdk.md "Searching from a v2 lobby"): a friends-lobby-2 home declaring one
+// Friends lobby v2 (https://yougame.co/sdk.md "Searching from a v2 lobby"): a friends-lobby-2 home declaring one
 // `doubles` mode -> hello -> host start {rev, queue} -> party.queueing -> search ticket naming friends_mode ->
 // /match -> matched -> party-matched on the home -> /room whose welcome.room.seats has player and open seats.
 import { before, test } from 'node:test';

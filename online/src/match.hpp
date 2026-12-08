@@ -1,4 +1,5 @@
-// Match flow ported from BO's YouGameMatch (GPL-2.0-or-later), without Qt.
+// Match flow ported, without Qt, from YouGame's own Dolphin plugin code (YouGameMatch, which YouGame
+// wrote; MIT here like the rest of this library).
 #pragma once
 #include <map>
 #include <mutex>

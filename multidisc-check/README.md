@@ -12,7 +12,7 @@ The app passes the discs two ways, both read here:
 - environment: `YOUGAME_DISC_BASE`, `YOUGAME_DISC_BRAWL` and `YOUGAME_DISC_BRAWL_FILES`
 
 `--brawl-files` (or `YOUGAME_DISC_BRAWL_FILES`) is the read-only folder with Brawl's unpacked game partition
-(`files/` and `sys/`, see `{disc:<slot>:files}` in `web/public/sdk.md`). The window shows how many files it holds
+(`files/` and `sys/`, see `{disc:<slot>:files}` in `https://yougame.co/sdk.md`). The window shows how many files it holds
 and their total size (counting stops at 20,000 entries), the size of `sys/main.dol`, the first five names in
 `files/stage/melee/` and how many files are under `files/sound/`. It also lists each top folder under `files/` with its size, so a build can declare only the folders it reads
 (`"discs": {"brawl": {"files": [...]}}`). It reads only names and sizes: it never opens,

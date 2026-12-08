@@ -1,6 +1,6 @@
 /* What "Melee + Brawl check" shows: which discs the YouGame app handed it and what each one says it is.
  *
- * The app passes the player's discs two ways (web/public/sdk.md, also_requires: "A desktop build ... gets each other game"):
+ * The app passes the player's discs two ways (https://yougame.co/sdk.md, also_requires: "A desktop build ... gets each other game"):
  *   arguments  --disc {disc} --disc-brawl {disc:brawl}   (yougame-native.json)
  *   environment YOUGAME_DISC_BASE, YOUGAME_DISC_BRAWL    (set by the app for every declared slot)
  * Arguments win; the environment is read when an argument is missing.

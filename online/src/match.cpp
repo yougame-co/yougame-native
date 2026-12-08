@@ -1,4 +1,4 @@
-// Match flow ported from BO's YouGameMatch/QueueRules, without Qt.
+// Match flow ported, without Qt, from YouGame's own Dolphin plugin code (YouGameMatch/QueueRules).
 #include "match.hpp"
 #include "monocypher-ed25519.h"
 #include <algorithm>

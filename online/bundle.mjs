@@ -15,9 +15,10 @@ const realHere = await fs.realpath(here), realOut = await fs.realpath(out);
 if (realHere === realOut || realOut.startsWith(realHere + path.sep) || realHere.startsWith(realOut + path.sep))
   throw new Error("Output must be outside the source folder");
 for (const entry of await fs.readdir(here, { withFileTypes: true })) {
-  if (["src", "third_party"].includes(entry.name) ||
+  if (["src", "third_party", "tests"].includes(entry.name) ||
       /\.(h|hpp|mjs|md|txt)$/.test(entry.name) && entry.isFile()) {
-    await fs.cp(path.join(here, entry.name), path.join(out, entry.name), { recursive: true });
+    await fs.cp(path.join(here, entry.name), path.join(out, entry.name),
+      { recursive: true, filter: from => !path.basename(from).startsWith("build.") });
   }
 }
 for (const license of [path.join(here, "LICENSE"), path.resolve(here, "../LICENSE")]) {
@@ -60,7 +61,16 @@ if (await fs.stat(path.join(here, "vendor")).then(s => s.isDirectory(), () => fa
   await fs.cp(path.join(link, "src"), path.join(vendor, "link"), {
     recursive: true, filter: from => path.basename(from) !== "broker-addon.cpp" });
   await fs.cp(path.join(link, "patch-libjuice.cmake"), path.join(vendor, "patch-libjuice.cmake"));
-  await fs.cp(path.resolve(link, "../DIRECT_LINK_THIRD_PARTY.md"), path.join(vendor, "THIRD_PARTY.md"));
+  await fs.writeFile(path.join(vendor, "THIRD_PARTY.md"),
+    "# Third-party code in this bundle\n\n" +
+    "- `vendor/libjuice/`: libjuice 1.7.4 (MPL-2.0, its `LICENSE` beside it), from\n" +
+    "  https://github.com/paullouisageneau/libjuice/archive/refs/tags/v1.7.4.tar.gz\n" +
+    "  (SHA-256 95c088862aa1b88b73d62aa99577135010eb768fcafb252d13aa85a8515ef798). Modified by\n" +
+    "  `vendor/patch-libjuice.cmake` (a relay-only mode and a fixed ICE role); the modified files are\n" +
+    "  these sources (MPL-2.0 section 3.2).\n" +
+    "- `third_party/monocypher/`: Monocypher 4.0.2, unmodified (BSD-2-Clause, or CC0 at your choice;\n" +
+    "  `LICENSE.md` beside it).\n" +
+    "- `vendor/link/`: YouGame's direct-link code, MIT like the rest of this library.\n");
   const patch = path.join(vendor, "apply-patch.cmake");
   const cmakePath = p => p.split(path.sep).join("/");
   await fs.writeFile(patch,
