@@ -36,6 +36,7 @@
 #define YOUGAME_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -232,6 +233,12 @@ typedef struct yg_config {
   /* NULL (the default): online play needs the YouGame app. Never called when the app started the game.
    * Must outlive yg_shutdown(). */
   const yg_host *host;
+  /* What the game asks the app for, said once at the start (stdio only; NULL or "": nothing): names
+   * split by spaces or commas, from sdk.md "Native builds" (`yg {"caps":[...]}`). "pads" hands the game
+   * the player's controllers (yg_pads_latest), "controls" runs them through the player's controller
+   * settings and sends those too (yg_controls_latest), "rumble" lets the game rumble them. The app reads
+   * only the first caps line of a run: leave this NULL if the game writes its own. */
+  const char *caps;
 } yg_config;
 
 /* Picks the channel from the environment and says hello. 0 ok, -1 already started. Lines it logs
@@ -316,6 +323,46 @@ void yg_relay_key(const char *key);
  * Fire-and-forget: 1 sent (not a promise that an update exists), 0 not started by the app, -1 before
  * yg_init, once the channel is closed, or with the queue full. */
 int yg_update_check(void);
+
+/* Controllers from the YouGame app (stdio, with "pads" in yg_config.caps): the app's latest
+ * `yg-pads` line, one pad per seat (P1-P4). A line holds until the next; the app sends one only on
+ * change. A seat stays put when another pad leaves. Read them from any thread, as often as you like. */
+#define YG_PAD_SEATS 4
+/* yg_pad.buttons (XInput's bits). Triggers are lt and rt. */
+#define YG_PAD_UP 0x0001
+#define YG_PAD_DOWN 0x0002
+#define YG_PAD_LEFT 0x0004
+#define YG_PAD_RIGHT 0x0008
+#define YG_PAD_START 0x0010
+#define YG_PAD_BACK 0x0020
+#define YG_PAD_LEFT_STICK 0x0040
+#define YG_PAD_RIGHT_STICK 0x0080
+#define YG_PAD_LB 0x0100
+#define YG_PAD_RB 0x0200
+#define YG_PAD_A 0x1000
+#define YG_PAD_B 0x2000
+#define YG_PAD_X 0x4000
+#define YG_PAD_Y 0x8000
+typedef struct yg_pad {
+  char id[24];          /* the app's name for this pad for this run ("p1"; "virtual": the keyboard) */
+  char name[48];        /* a short name for the player, UTF-8 */
+  char kind[8];         /* "xbox", "ps", "switch" or "other" (Xbox-like) */
+  unsigned buttons;     /* YG_PAD_* bits */
+  short lx, ly, rx, ry; /* sticks, -32768..32767, y up */
+  unsigned char lt, rt; /* triggers, 0..255 */
+  int family_index;     /* 0-3: its number among the seated pads of its family (Xbox and other share) */
+  /* The line's "hs": when the app's helper sampled the change this line carries (the OS monotonic
+   * clock in ms: QueryPerformanceCounter, mach_absolute_time, CLOCK_MONOTONIC). 0: not on this line. */
+  double sampled_ms;
+} yg_pad;
+/* seat 0-3. 1: a pad holds that seat, copied to *out; 0: none (out zeroed), also before any line.
+ * seq (may be NULL): the latest line's number, 0 before the first; it grows by one per line. */
+int yg_pads_latest(int seat, yg_pad *out, uint64_t *seq);
+/* The player's controller settings (with "controls" in yg_config.caps): the latest `yg-controls`
+ * JSON object, which the app sends at the start and on every change. Returns its length (0: none yet)
+ * and copies it, NUL-terminated, only when it fits (cap > length). seq (may be NULL): how many have
+ * come, so a new one shows. Any thread. */
+size_t yg_controls_latest(char *out, size_t cap, uint64_t *seq);
 /* For another client on the same channel (yougame_net.h): the shared request counter, and one
  * raw line to the app ("\n" added when missing). 0 queued, -1 refused. */
 long long yg_next_id(void);
@@ -1598,10 +1645,40 @@ static void yg__post(int kind, long long id, int ok, const char *code, const cha
   yg__unlock();
 }
 
+/* The app's controllers and controller settings (yg_pads_latest, yg_controls_latest), under yg__mu.
+ * Taken on the thread as each line arrives, so a read never waits for the game's next yg_update. */
+static struct {
+  yg_pad pad[YG_PAD_SEATS];
+  int have[YG_PAD_SEATS];
+  uint64_t seq, controls_seq;
+  char *controls;
+  size_t controls_len;
+} yg__pads;
+static int yg__take_pads(const char *json, size_t n);
+static void yg__send_caps(void);
+
 static void yg__post_line(void *ctx, char *line, size_t len) {
   char *copy;
   (void)ctx;
   if (len == 0) return; /* an empty line means nothing to anyone */
+  /* Pads and settings are kept here; the game's on_line still hears them when it listens (a build
+   * that reads these lines itself). */
+  if (len > 8 && !memcmp(line, "yg-pads ", 8)) {
+    yg__take_pads(line + 8, len - 8);
+    if (!yg__g.cfg.on_line) return;
+  } else if (len > 12 && !memcmp(line, "yg-controls ", 12)) {
+    yg__span v;
+    char *json = yg__json_check(line + 12, len - 12, &v) && yg__is_obj(v) ? yg__strndup(v.p, v.n) : NULL;
+    if (json) {
+      yg__lock();
+      free(yg__pads.controls);
+      yg__pads.controls = json;
+      yg__pads.controls_len = v.n;
+      ++yg__pads.controls_seq;
+      yg__unlock();
+    }
+    if (!yg__g.cfg.on_line) return;
+  }
   copy = yg__strndup(line, len);
   if (!copy) return;
   yg__lock();
@@ -3320,6 +3397,84 @@ static void yg__send_hello_line(int is_hello) {
   yg__buf_free(&extra);
 }
 
+/* Copies UTF-8 text into a fixed field, cut on a character boundary. */
+static void yg__copy_field(char *dst, size_t cap, const char *src) {
+  size_t n = strlen(src);
+  if (n >= cap) {
+    n = cap - 1;
+    while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) --n;
+  }
+  memcpy(dst, src, n);
+  dst[n] = 0;
+}
+
+/* A number field clamped to lo..hi; missing or not a number: 0 when the range holds it, else lo. */
+static int yg__clamp_int(yg__span obj, const char *key, int lo, int hi) {
+  double d;
+  if (!yg__f_num(obj, key, &d) || d != d) return lo <= 0 && hi >= 0 ? 0 : lo;
+  return d < lo ? lo : d > hi ? hi : (int)d;
+}
+
+/* A plain non-negative decimal ("1234.567") without the C locale, which the thread must not touch
+ * while the game may call setlocale. Anything else: 0. */
+static double yg__plain_ms(yg__span obj, const char *key) {
+  yg__span v;
+  double whole = 0, frac = 0, scale = 1;
+  size_t i = 0;
+  if (!yg__get(obj, key, &v) || !yg__is_num(v) || v.p[0] == '-') return 0;
+  for (; i < v.n && v.p[i] >= '0' && v.p[i] <= '9'; ++i)
+    if (i < 15) whole = whole * 10 + (v.p[i] - '0'); else return 0;
+  if (i < v.n && v.p[i] == '.')
+    for (++i; i < v.n && v.p[i] >= '0' && v.p[i] <= '9'; ++i)
+      if (scale < 1e9) { scale *= 10; frac = frac * 10 + (v.p[i] - '0'); }
+  return i == v.n ? whole + frac / scale : 0;
+}
+
+/* A `yg-pads` line's JSON: {"seq","t","hs"?,"pads":[{slot,id,name,kind,b,lx,ly,rx,ry,lt,rt,familyIndex}]}.
+ * A seat missing from pads has no pad. A line that does not read whole leaves the last one standing.
+ * 1 taken, 0 not. */
+static int yg__take_pads(const char *json, size_t n) {
+  yg__span obj, pads, k, p;
+  yg__iter it;
+  yg__pool pool = {NULL, 0, 0};
+  yg_pad got[YG_PAD_SEATS];
+  int have[YG_PAD_SEATS] = {0, 0, 0, 0}, slot;
+  double seq = 0, hs;
+  if (!yg__json_check(json, n, &obj) || !yg__is_obj(obj) || !yg__f_num(obj, "seq", &seq) || !(seq >= 0) ||
+      !yg__get(obj, "pads", &pads) || yg__kind(pads) != '[' || !yg__iter_begin(&it, pads))
+    return 0;
+  hs = yg__plain_ms(obj, "hs");
+  memset(got, 0, sizeof got);
+  while (yg__iter_next(&it, &k, &p)) {
+    double d;
+    yg_pad *g;
+    if (!yg__is_obj(p) || !yg__f_num(p, "slot", &d) || !(d >= 0 && d < YG_PAD_SEATS) || d != (int)d) continue;
+    slot = (int)d;
+    g = &got[slot];
+    have[slot] = 1;
+    yg__copy_field(g->id, sizeof g->id, yg__f_str(&pool, p, "id"));
+    yg__copy_field(g->name, sizeof g->name, yg__f_str(&pool, p, "name"));
+    yg__copy_field(g->kind, sizeof g->kind, yg__f_str(&pool, p, "kind"));
+    if (!g->kind[0]) yg__copy_field(g->kind, sizeof g->kind, "other");
+    g->buttons = (unsigned)(yg__f_int(p, "b", 0) & 0xFFFF); /* a bit mask: bits it does not know drop */
+    g->lx = (short)yg__clamp_int(p, "lx", -32768, 32767);
+    g->ly = (short)yg__clamp_int(p, "ly", -32768, 32767);
+    g->rx = (short)yg__clamp_int(p, "rx", -32768, 32767);
+    g->ry = (short)yg__clamp_int(p, "ry", -32768, 32767);
+    g->lt = (unsigned char)yg__clamp_int(p, "lt", 0, 255);
+    g->rt = (unsigned char)yg__clamp_int(p, "rt", 0, 255);
+    g->family_index = yg__clamp_int(p, "familyIndex", 0, 3);
+    g->sampled_ms = hs;
+  }
+  yg__pool_free(&pool);
+  yg__lock();
+  memcpy(yg__pads.pad, got, sizeof got);
+  memcpy(yg__pads.have, have, sizeof have);
+  yg__pads.seq = seq > 1.8e19 ? (uint64_t)1.8e19 : (uint64_t)seq;
+  yg__unlock();
+  return 1;
+}
+
 /* An overlaySafeArea push: up to YG_OVERLAY_RECTS_MAX whole-pixel rects with a positive size, and a
  * scale. Anything malformed reads as nothing drawn. */
 static void yg__take_safe_area(yg__span push) {
@@ -3650,6 +3805,7 @@ int yg_init(const yg_config *config) {
   switch (yg__g.transport) {
     case YG_TRANSPORT_STDIO:
       yg__send_hello();
+      yg__send_caps();
       break;
     case YG_TRANSPORT_LOCAL:
       yg__start_probe();
@@ -3702,6 +3858,8 @@ void yg_shutdown(void) {
   yg__g.in_head = yg__g.in_tail = NULL;
   yg__g.out_head = yg__g.out_tail = NULL;
   yg__g.inited = 0;
+  free(yg__pads.controls);
+  memset(&yg__pads, 0, sizeof yg__pads);
   yg__unlock();
   /* The game is shutting the plugin down: callbacks still waiting are dropped, not called. */
   for (c = yg__g.calls; c; c = next) {
@@ -4072,6 +4230,75 @@ int yg_update_check(void) {
   copy = yg__strndup(line, sizeof line - 1);
   if (!copy) return -1;
   return yg__enqueue(0, 0, copy, sizeof line - 1) == 0 ? 1 : -1;
+}
+
+int yg_pads_latest(int seat, yg_pad *out, uint64_t *seq) {
+  int have = 0;
+  yg__lock();
+  if (seq) *seq = yg__pads.seq;
+  if (seat >= 0 && seat < YG_PAD_SEATS && yg__pads.have[seat]) {
+    have = 1;
+    if (out) *out = yg__pads.pad[seat];
+  }
+  yg__unlock();
+  if (!have && out) memset(out, 0, sizeof *out);
+  return have;
+}
+
+size_t yg_controls_latest(char *out, size_t cap, uint64_t *seq) {
+  size_t n;
+  yg__lock();
+  n = yg__pads.controls ? yg__pads.controls_len : 0;
+  if (seq) *seq = yg__pads.controls_seq;
+  if (n && out && cap > n) {
+    memcpy(out, yg__pads.controls, n);
+    out[n] = 0;
+  }
+  yg__unlock();
+  return n;
+}
+
+/* yg_config.caps, as one `yg {"caps":[...]}` line: names of a-z only, at most 16. */
+static void yg__send_caps(void) {
+  const char *c = yg__g.cfg.caps;
+  yg__buf b = {NULL, 0, 0, 0};
+  int count = 0;
+  if (!c || !*c) return;
+  yg__buf_puts(&b, "yg {\"caps\":[");
+  while (*c) {
+    size_t n = 0;
+    while (*c == ' ' || *c == ',') ++c;
+    while (c[n] >= 'a' && c[n] <= 'z') ++n;
+    if (!n) {
+      if (*c) {
+        yg__post(YG__EV_LOG, 0, YG_LOG_WARN, NULL, "YouGame: yg_config.caps holds something other than names (a-z): not sent");
+        yg__buf_free(&b);
+        return;
+      }
+      break;
+    }
+    if (n > 16 || count == 16 || (c[n] && c[n] != ' ' && c[n] != ',')) {
+      yg__post(YG__EV_LOG, 0, YG_LOG_WARN, NULL, "YouGame: yg_config.caps holds something other than names (a-z): not sent");
+      yg__buf_free(&b);
+      return;
+    }
+    if (count++) yg__buf_puts(&b, ",");
+    yg__buf_puts(&b, "\"");
+    yg__buf_put(&b, c, n);
+    yg__buf_puts(&b, "\"");
+    c += n;
+  }
+  yg__buf_puts(&b, "]}\n");
+  if (b.len > 3 + 256 + 1) { /* the app ignores a signal over 256 bytes */
+    yg__post(YG__EV_LOG, 0, YG_LOG_WARN, NULL, "YouGame: yg_config.caps is too long for the app: not sent");
+    yg__buf_free(&b);
+    return;
+  }
+  if (!count || b.failed) {
+    yg__buf_free(&b);
+    return;
+  }
+  yg__enqueue(0, 0, b.p, b.len);
 }
 
 long long yg_next_id(void) { return yg__g.inited ? yg__g.next_id++ : 0; }

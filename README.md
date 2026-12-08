@@ -15,7 +15,7 @@ app, the feedback call can open the game's YouGame page in the player's browser.
 Pin a release tag (each tag is also a zip on the repo's Releases page):
 
 ```sh
-git clone --depth 1 --branch v0.1.1 https://github.com/yougame-co/yougame-native
+git clone --depth 1 --branch v0.1.2 https://github.com/yougame-co/yougame-native
 ```
 
 | Path | What it is |
@@ -943,6 +943,28 @@ the app starts already runs the disc it was given), kept until hello is answered
 new connection, and dropped at `yg_shutdown`. A relative path, a network path (`\\server\...`),
 control characters or more than 1024 bytes return -1. Wire: `disc {path}`, hardened connections
 only; YouGame stores the path, never opens it on the channel, and never logs it.
+
+### Controllers from the app (`yg_pads_latest`)
+
+When the app starts the game, stdin belongs to this header, so a game that wants the player's
+controllers asks for them and reads them here:
+
+```c
+config.caps = "pads controls"; /* "controls": through the player's controller settings */
+yg_init(&config);
+/* any thread, as often as you like (an emulator's input poll is fine) */
+yg_pad pad;
+uint64_t seq;
+if (yg_pads_latest(0, &pad, &seq)) { /* P1: pad.buttons & YG_PAD_A, pad.lx, pad.lt, ... */ }
+```
+
+The app sends a `yg-pads` line only when something changes; the latest one holds. Seats (0-3) never
+re-pack when a pad leaves, and the app may move a pad to another seat when the player asks.
+`sampled_ms` is when the app's controller helper read the change (the OS monotonic clock), so the
+game can time how long it took to arrive. `yg_controls_latest` copies the latest `yg-controls`
+settings object, for a build that reads devices itself. `config.on_line` still hears both lines.
+The app reads only the first caps line of a run: put every cap the game uses in `config.caps`. A copy
+started on its own gets no pads. Tested against a fake app only.
 
 ### Controller hints over a self-started game
 

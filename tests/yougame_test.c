@@ -1087,6 +1087,127 @@ static void test_stdio(void) {
   unsetenv("YOUGAME_STDIO");
 }
 
+/* Controllers and controller settings from the app (yg-pads, yg-controls), and the caps line. */
+static int wait_pad_seq(uint64_t want) {
+  uint64_t seq = 0;
+  double end = yg__now() + 2;
+  while (yg__now() < end) {
+    yg_pads_latest(0, NULL, &seq);
+    if (seq >= want) return 1;
+    nap(5);
+  }
+  return 0;
+}
+
+static void test_pads(void) {
+  int to_game[2], from_game[2], saved_in, saved_out;
+  char line[8192], json[256];
+  yg_pad pad;
+  uint64_t seq = 99;
+  yg_config c = base_config("my-game");
+  c.on_line = NULL; /* pads are kept without a listener */
+  c.caps = " pads, controls rumble ";
+
+  /* Before init: nothing, and no crash. */
+  CHECK(yg_pads_latest(0, &pad, &seq) == 0 && seq == 0 && pad.id[0] == 0);
+  CHECK(yg_controls_latest(json, sizeof json, &seq) == 0 && seq == 0);
+
+  saved_in = dup(STDIN_FILENO);
+  saved_out = dup(STDOUT_FILENO);
+  CHECK(pipe(to_game) == 0 && pipe(from_game) == 0);
+  dup2(to_game[0], STDIN_FILENO);
+  close(to_game[0]);
+  dup2(from_game[1], STDOUT_FILENO);
+  close(from_game[1]);
+  app.rfd = from_game[0];
+  app.wfd = to_game[1];
+  app.len = 0;
+  setenv("YOUGAME_STDIO", "1", 1);
+  CHECK(yg_init(&c) == 0);
+  CHECK(peer_line(&app, line, sizeof line, 2000));
+  CHECK_HAS(line, "\"type\":\"hello\"");
+  CHECK(peer_line(&app, line, sizeof line, 2000));
+  CHECK_STR(line, "yg {\"caps\":[\"pads\",\"controls\",\"rumble\"]}");
+
+  peer_send(&app, "yg-controls {\"first\":true,\"models\":[]}\n");
+  peer_send(&app,
+            "yg-pads {\"seq\":1,\"t\":50,\"hs\":1234.5,\"pads\":[{\"slot\":2,\"id\":\"p1\",\"name\":\"Xbox Wireless "
+            "Controller\",\"kind\":\"xbox\",\"b\":4097,\"lx\":-32768,\"ly\":32767,\"rx\":5,\"ry\":-5,\"lt\":255,\"rt\":"
+            "999,\"familyIndex\":0},{\"slot\":0,\"id\":\"virtual\",\"name\":\"Keyboard\",\"kind\":\"other\",\"b\":0,"
+            "\"lx\":0,\"ly\":0,\"rx\":0,\"ry\":0,\"lt\":0,\"rt\":0,\"familyIndex\":1}]}\n");
+  CHECK(wait_pad_seq(1));
+  CHECK(yg_pads_latest(2, &pad, &seq) == 1 && seq == 1);
+  CHECK_STR(pad.id, "p1");
+  CHECK_STR(pad.name, "Xbox Wireless Controller");
+  CHECK_STR(pad.kind, "xbox");
+  CHECK(pad.buttons == (YG_PAD_A | YG_PAD_UP));
+  CHECK(pad.lx == -32768 && pad.ly == 32767 && pad.rx == 5 && pad.ry == -5);
+  CHECK(pad.lt == 255 && pad.rt == 255 && pad.family_index == 0 && pad.sampled_ms == 1234.5);
+  CHECK(yg_pads_latest(0, &pad, NULL) == 1);
+  CHECK_STR(pad.id, "virtual");
+  CHECK(pad.family_index == 1 && pad.sampled_ms == 1234.5);
+  CHECK(yg_pads_latest(1, &pad, NULL) == 0 && pad.id[0] == 0);
+  CHECK(yg_pads_latest(4, &pad, NULL) == 0 && yg_pads_latest(-1, NULL, NULL) == 0);
+  CHECK(yg_controls_latest(json, sizeof json, &seq) == 26 && seq == 1);
+  CHECK_STR(json, "{\"first\":true,\"models\":[]}");
+  CHECK(yg_controls_latest(json, 10, NULL) == 26); /* too small: length only */
+
+  /* A broken line leaves the last one; a pad missing from the next line has left. */
+  peer_send(&app, "yg-pads {\"seq\":2,\"pads\":[{\"slot\":0\n");
+  peer_send(&app, "yg-pads {\"seq\":3,\"t\":60,\"pads\":[{\"slot\":0,\"id\":\"virtual\",\"name\":\"Keyboard\","
+                  "\"kind\":\"other\",\"b\":16,\"familyIndex\":1},{\"slot\":7,\"id\":\"bad\"}]}\n");
+  CHECK(wait_pad_seq(3));
+  CHECK(yg_pads_latest(2, &pad, &seq) == 0 && seq == 3);
+  CHECK(yg_pads_latest(0, &pad, NULL) == 1 && pad.buttons == YG_PAD_START && pad.sampled_ms == 0);
+  /* Out of range: sticks clamp, a bit mask drops bits it does not know, a strange hs reads as 0. */
+  peer_send(&app, "yg-pads {\"seq\":4,\"hs\":-5,\"pads\":[{\"slot\":1,\"b\":65552,\"lx\":-40000,\"ly\":1e9,\"lt\":-3}]}\n");
+  CHECK(wait_pad_seq(4));
+  CHECK(yg_pads_latest(1, &pad, NULL) == 1 && pad.buttons == YG_PAD_START && pad.lx == -32768 && pad.ly == 32767);
+  CHECK(pad.lt == 0 && pad.sampled_ms == 0 && pad.rx == 0);
+  CHECK_STR(pad.kind, "other");
+  peer_send(&app, "yg-pads {\"seq\":5,\"t\":70,\"pads\":[]}\n");
+  CHECK(wait_pad_seq(5));
+  CHECK(yg_pads_latest(0, &pad, NULL) == 0);
+  pump_ms(30);
+
+  yg_shutdown();
+  CHECK(yg_pads_latest(0, &pad, &seq) == 0 && seq == 0);
+  CHECK(yg_controls_latest(json, sizeof json, &seq) == 0 && seq == 0);
+  dup2(saved_in, STDIN_FILENO);
+  dup2(saved_out, STDOUT_FILENO);
+  close(saved_in);
+  close(saved_out);
+  close(app.rfd);
+  close(app.wfd);
+  unsetenv("YOUGAME_STDIO");
+
+  /* Caps that are not names are not sent. */
+  CHECK(pipe(to_game) == 0 && pipe(from_game) == 0);
+  saved_in = dup(STDIN_FILENO);
+  saved_out = dup(STDOUT_FILENO);
+  dup2(to_game[0], STDIN_FILENO);
+  close(to_game[0]);
+  dup2(from_game[1], STDOUT_FILENO);
+  close(from_game[1]);
+  app.rfd = from_game[0];
+  app.wfd = to_game[1];
+  app.len = 0;
+  setenv("YOUGAME_STDIO", "1", 1);
+  c.caps = "pads\"],\"x\":[\"";
+  CHECK(yg_init(&c) == 0);
+  CHECK(peer_line(&app, line, sizeof line, 2000));
+  CHECK_HAS(line, "\"type\":\"hello\"");
+  CHECK(!peer_line(&app, line, sizeof line, 150));
+  yg_shutdown();
+  dup2(saved_in, STDIN_FILENO);
+  dup2(saved_out, STDOUT_FILENO);
+  close(saved_in);
+  close(saved_out);
+  close(app.rfd);
+  close(app.wfd);
+  unsetenv("YOUGAME_STDIO");
+}
+
 static void shutdown_in_callback(void *user, const yg_result *r) {
   on_result(user, r);
   yg_shutdown();
@@ -2471,6 +2592,7 @@ int main(int argc, char **argv) {
   test_rules();
   test_no_host();
   test_stdio();
+  test_pads();
   test_shutdown_inside_callback();
   test_inbox_flood();
   test_blocked_stdout();
