@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "disc": true,
+  "discs": { "brawl": { "need": true, "files": ["fighter/captain", "stage/melee/STGBATTLEFIELD.PAC"] } },
+  "args": ["--disc", "{disc}", "--disc-brawl", "{disc:brawl}", "--brawl-files", "{disc:brawl:files}"],
+  "net": "none",
+  "memoryMb": 512
+}

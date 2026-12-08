@@ -1,0 +1,3 @@
+build/
+.start-hook-build/
+example/build/
