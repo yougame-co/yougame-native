@@ -59,6 +59,7 @@ public:
   } // loop thread
   bool guest() const { return mode_=="queue" && active_.guest; } // loop thread: this search's lines go to the in-process host
   void find(const std::string& mode, const std::string& target);
+  void find(const std::string& mode, const std::string& target, MatchConfig active);
   void cancel();
   // The dual queue (yougame_online.h hold): pause or resume this queue's ticket.
   void hold(bool paused);

@@ -315,6 +315,7 @@ to the same value as `omc_drv_config.profile`, e.g. `brawl-pplus@0` for Brawl. E
 override these keys, plus `seats` (default 1), matchmaking `mode` (default `unranked`) and `ranked`
 (default false), alongside its `name`/`room`. Slug, staging and version overrides reconfigure the
 shared online session before searching; while the game's host is open, only a staging change rebuilds it.
+When the YouGame app launches the game with `YOUGAME_STAGING=1`, staging takes precedence over the game's host argument, find target and configuration file.
 The compatibility pool goes into the existing ticket's
 `lobby.compatibility`; the site still chooses the queue. When a legacy game supplies its slug and
 version through its normal hello and the file omits them, those supply the defaults.

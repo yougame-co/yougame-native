@@ -6,8 +6,20 @@
 #undef main
 #include "../src/online.cpp"
 
+namespace {
+std::string nativeFile="{}";
+int stagingLogs=0;
+struct RuntimeSite:Site {
+  using Site::Site;
+  std::string nativeConfig() override { return nativeFile; }
+  void log(const std::string& text) override {
+    if (text=="YouGame online: the YouGame app runs on staging; using staging") ++stagingLogs;
+    Site::log(text);
+  }
+};
+}
 std::unique_ptr<ygonline::Platform> makePlatform(ygonline::Loop&,std::function<void(const std::string&)>) {
-  return std::make_unique<Site>("alice");
+  return std::make_unique<RuntimeSite>("alice");
 }
 namespace {
 struct DelayedSite:Site {
@@ -28,6 +40,55 @@ std::shared_ptr<Session> fixture(MatchConfig cfg={},std::unique_ptr<Platform> pl
   *current=s;return s;
 }
 void gameSay(void*,const char*,size_t) {}
+void appStaging() {
+  const auto env=[](const char* name,const char* value) {
+#ifdef _WIN32
+    assert(_putenv_s(name,value)==0);
+#else
+    assert((*value?setenv(name,value,1):unsetenv(name))==0);
+#endif
+  };
+  const auto host=[&](const char* app,int argument,bool expected,int logs) {
+    env("YOUGAME_STAGING",app);
+    stagingLogs=0;
+    auto s=ensure(argument);
+    assert(s && s->config.staging==expected && s->routed.staging==expected);
+    assert(open(nullptr,argument,gameSay,nullptr)==1); // applies the argument again on the loop
+    close(nullptr);
+    assert(!shuttingDown && s->config.staging==expected && s->routed.staging==expected && stagingLogs==logs);
+  };
+  host("",0,false,0);
+  host("",1,true,0);
+  host("01",0,false,0);
+  host("1",0,true,1);
+  host("1",1,true,0);
+
+  env("YOUGAME_STAGING","1");
+  stagingLogs=0;
+  nativeFile=R"({"staging":false})";
+  auto s=ensure();
+  assert(s && s->config.staging && s->routed.staging && stagingLogs==1);
+  close(nullptr);
+  nativeFile="{}";
+
+  // Test both the first host route and a subsequent search through the real agent-seat check.
+  env("YOUGAME_AGENT_TEST","1");
+  stagingLogs=0;
+  const char* target=R"({"staging":false})";
+  s=ensure(-1,target);
+  assert(s && s->config.agentTest && s->routed.staging && stagingLogs==1);
+  assert(relay(nullptr,0,[](void*,const char*,size_t){return 0;},nullptr)==1);
+  find("queue",target);
+  std::promise<void> checked;
+  s->loop.post([&]{
+    char text[1024];
+    assert(s->relayed && s->routed.staging && stagingLogs==1);
+    assert(status(text,sizeof text)>0 && str(value(text),"phase")=="queue");
+    checked.set_value();
+  });
+  assert(checked.get_future().wait_for(std::chrono::seconds(3))==std::future_status::ready);
+  relay(nullptr,0,nullptr,nullptr);
+}
 void retiredCallbacks() {
   MatchConfig cfg;cfg.slug="game";cfg.staging=true;
   auto platform=std::make_unique<DelayedSite>("alice");auto* site=platform.get();
@@ -264,4 +325,4 @@ void untouchedWithoutApi() { // a game that never called yougame_online_match() 
   char text[1024];assert(s.match->status(text,sizeof text)>0 && str(value(text),"phase")!="room");
   assert(s.outgoing.empty() && heard.size()==1);
 }
-int main() {untouchedWithoutApi();runtime(false);runtime(true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();shutdown();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}
+int main() {untouchedWithoutApi();runtime(false);runtime(true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();shutdown();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}

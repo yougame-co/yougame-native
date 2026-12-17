@@ -56,6 +56,11 @@ void privateClose(void*) {}
 void privateHeard(void*,const char*,size_t);
 int privateConnects(void*,const char*,size_t);
 
+bool appSaysStaging() {
+  const char* value=match_getenv("YOUGAME_STAGING");
+  return value && !std::strcmp(value,"1");
+}
+
 struct Session {
   Loop loop;
   std::unique_ptr<Platform> platform;
@@ -64,6 +69,8 @@ struct Session {
   std::vector<std::unique_ptr<Host>> retired; // async token answers may still be keeping a refresh safely
   std::unique_ptr<Match> match;
   MatchConfig config, routed;
+  const bool appStaging=appSaysStaging();
+  bool stagingLogged=false;
   std::atomic<uint64_t> hostRun{1};
   yg_host privateHost{};
   std::promise<void> stopped;
@@ -74,6 +81,18 @@ struct Session {
   bool client=false, connected=false, relayed=false;
   std::deque<std::string> outgoing;
 
+  bool resolveStaging(bool requested) {
+    if (appStaging && !requested && !stagingLogged) {
+      stagingLogged=true;
+      platform->log("YouGame online: the YouGame app runs on staging; using staging");
+    }
+    return appStaging || requested;
+  }
+  MatchConfig readConfig(const std::string& options) {
+    auto active=MatchConfig::read(options,config);
+    active.staging=resolveStaging(active.staging);
+    return active;
+  }
   void tell(const std::string& text,bool inner) {
     std::lock_guard lock(sinks);
     const auto say=inner?innerSay:gameSay;
@@ -233,15 +252,15 @@ std::shared_ptr<Session> ensure(int staging=-1,const std::string& options="") {
   const bool agentTest=agent && !std::strcmp(agent,"1");
   if (agentTest) s->platform=std::make_unique<StagingOnly>(std::move(s->platform));
   s->platform->replayBase=replayBase;
-  s->config=MatchConfig::read(s->platform->nativeConfig(),{});
+  // An omitted file setting inherits the app's choice without logging an override.
+  s->config.staging=s->appStaging;
+  s->config=s->readConfig(s->platform->nativeConfig());
   s->config.agentTest=agentTest;
   if (s->config.dataDir.empty()) if (const char* d=match_getenv("OMC_DATA_DIR")) s->config.dataDir=d;
-  // Started by the YouGame app: it names the listing it started (YOUGAME_GAME) and says when it is the staging app
-  // (YOUGAME_STAGING=1), so a build the app runs needs neither in its yougame-native.json. The file's slug wins; staging only turns on.
+  // The app names the listing it started, but the file's slug wins.
   if (s->config.slug.empty()) if (const char* g=match_getenv("YOUGAME_GAME"); g && *g && std::strlen(g)<=128) s->config.slug=g;
-  if (const char* st=match_getenv("YOUGAME_STAGING"); st && !std::strcmp(st,"1")) s->config.staging=true;
-  if (staging>=0) s->config.staging=staging!=0;
-  const auto active=MatchConfig::read(options,s->config);
+  if (staging>=0) s->config.staging=s->resolveStaging(staging!=0);
+  const auto active=s->readConfig(options);
   s->privateHost={s.get(),privateOpen,privateWrite,privateClose,privateHeard,privateConnects,nullptr};
   s->makeHost(active);
   s->match=std::make_unique<Match>(s->loop,*s->platform,s->config,[p=s.get()](const std::string& text){
@@ -304,7 +323,7 @@ int open(void*,int staging,Say say,void* to) {
   try { auto s=ensure(staging); if (!s || s->closing) return 0;
     { std::lock_guard lock(s->sinks); s->gameSay=say; s->gameTo=to; }
     s->loop.post([s,staging]{
-      s->config.staging=staging!=0;
+      s->config.staging=s->resolveStaging(staging!=0);
       auto active=s->routed; active.staging=s->config.staging;
       s->route(active); s->match->configure(s->config);
     });
@@ -431,9 +450,9 @@ void find(const char* mode,const char* target) {
     const std::string m=mode?mode:"";
     const bool known=knownMode(m);
     s->loop.post([s,mode=m,options,known]{
-      const auto active=MatchConfig::read(options,s->config);
+      auto active=s->readConfig(options);
       if (known) s->initClient(active,mode=="queue" && active.guest);
-      s->match->find(mode,options);
+      s->match->find(mode,options,std::move(active));
     });
   } catch (...) {}
 }

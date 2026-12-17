@@ -277,6 +277,10 @@ void Match::ask(const std::string& type,const std::string& body,std::function<vo
 }
 namespace { constexpr const char* NO_SLUG="This game hasn't set its YouGame slug."; }
 void Match::find(const std::string& mode,const std::string& target) {
+  find(mode,target,MatchConfig::read(target,config_));
+}
+// Use the same resolved settings as the host, including the launching app's staging choice.
+void Match::find(const std::string& mode,const std::string& target,MatchConfig active) {
   const auto selectedRoom=str(parse(target),"room");
   if (mode=="room" && !selectedRoom.empty() && selectedRoom==friendRoom_) return;
   cancel();
@@ -286,7 +290,7 @@ void Match::find(const std::string& mode,const std::string& target) {
     return fail("Choose queue, friend, room or invite.");
   }
   if (!target.empty()) { auto v=json::parse(target); if (!v || v->type!=V::Type::Object) return fail("Couldn't read the match options."); }
-  mode_=mode; target_=target; active_=MatchConfig::read(target,config_);
+  mode_=mode; target_=target; active_=std::move(active);
   if (mode!="queue") active_.guest=false;  // guest mode is a queue search's only
   // An empty slug isn't a failure yet: inside the app the hello answer names the game (the app knows which listing it
   // started), so a build the app runs needs no slug of its own. hello() fails with this message when nothing names it.
