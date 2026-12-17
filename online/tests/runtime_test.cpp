@@ -11,13 +11,14 @@ std::string nativeFile="{}";
 int stagingLogs=0;
 struct RuntimeSite:Site {
   using Site::Site;
-  std::string nativeConfig() override { return nativeFile; }
+  std::string nativeConfig() override { return readNativeConfig(); }
   void log(const std::string& text) override {
     if (text=="YouGame online: the YouGame app runs on staging; using staging") ++stagingLogs;
     Site::log(text);
   }
 };
 }
+std::string readNativeConfig() { return nativeFile; }
 std::unique_ptr<ygonline::Platform> makePlatform(ygonline::Loop&,std::function<void(const std::string&)>) {
   return std::make_unique<RuntimeSite>("alice");
 }
@@ -51,12 +52,23 @@ void appStaging() {
   const auto host=[&](const char* app,int argument,bool expected,int logs) {
     env("YOUGAME_STAGING",app);
     stagingLogs=0;
+    assert(yougame_online_staging(argument)==int(expected));
+    assert(!get() && stagingLogs==0);
     auto s=ensure(argument);
     assert(s && s->config.staging==expected && s->routed.staging==expected);
     assert(open(nullptr,argument,gameSay,nullptr)==1); // applies the argument again on the loop
     close(nullptr);
     assert(!shuttingDown && s->config.staging==expected && s->routed.staging==expected && stagingLogs==logs);
   };
+  host("",-1,false,0);
+  nativeFile=R"({"staging":true})";
+  host("",-1,true,0);
+  host("",0,false,0);
+  nativeFile=R"({"staging":false})";
+  host("",-1,false,0);
+  host("1",-1,true,1);
+  host("",1,true,0);
+  nativeFile="{}";
   host("",0,false,0);
   host("",1,true,0);
   host("01",0,false,0);
@@ -71,6 +83,15 @@ void appStaging() {
   close(nullptr);
   nativeFile="{}";
 
+  // A host can attach after a find target has already chosen a different site.
+  env("YOUGAME_STAGING","");
+  s=ensure(-1,R"({"staging":true})");
+  assert(s && !s->config.staging && s->routed.staging);
+  assert(open(nullptr,-1,gameSay,nullptr)==1);
+  close(nullptr);
+  assert(!s->config.staging && s->routed.staging);
+
+  env("YOUGAME_STAGING","1");
   // Test both the first host route and a subsequent search through the real agent-seat check.
   env("YOUGAME_AGENT_TEST","1");
   stagingLogs=0;

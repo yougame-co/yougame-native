@@ -30,6 +30,8 @@ struct MatchConfig {
   std::string slug, version, pool, fingerprint, profile, dataDir, copyBuild;
   bool staging = false;
   bool agentTest = false;  // YOUGAME_AGENT_TEST=1 (agent_test.hpp): never online unless staging; not read from JSON
+  enum class PeerFault { None, Drop, Silent };
+  PeerFault peerFault = PeerFault::None; // agent environment only, never read from game options
   // "guest": true, in yougame-native.json or a queue Find's target: the search queues in the shared pool with no YouGame
   // account (POST /api/omc/queue), signed by the Find's session key. Needs omc_fingerprint and a profile.
   bool guest = false;

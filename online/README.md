@@ -316,6 +316,16 @@ override these keys, plus `seats` (default 1), matchmaking `mode` (default `unra
 (default false), alongside its `name`/`room`. Slug, staging and version overrides reconfigure the
 shared online session before searching; while the game's host is open, only a staging change rebuilds it.
 When the YouGame app launches the game with `YOUGAME_STAGING=1`, staging takes precedence over the game's host argument, find target and configuration file.
+
+To choose the same app channel and feedback site before `yg_init`, include `yougame_online.h` and set
+`cfg.staging = yg_online_staging_resolve(-1);`. Keep `yg_config.staging` itself at 0 or 1.
+
+The wrapper looks up the optional C export `int yougame_online_staging(int requested)`. It returns
+1 for staging or 0 for production without starting a session, opening a connection or logging.
+`YOUGAME_STAGING=1` wins. Otherwise pass 0 or 1 to choose explicitly, or -1 to read `"staging"`
+from `yougame-native.json` beside the executable (default 0). If the library or export is missing,
+the wrapper still honors the app and explicit requests, but skips the file and defaults to 0.
+
 The compatibility pool goes into the existing ticket's
 `lobby.compatibility`; the site still chooses the queue. When a legacy game supplies its slug and
 version through its normal hello and the file omits them, those supply the defaults.
@@ -402,3 +412,16 @@ the site's words, with no retry of the refused request (a search that later lose
 didn't start, searches again with a new request, as any search does). An agent's test copy sends `omc_agent_test`, and its run's
 `YOUGAME_TEST_POOL` tag rides the user agent, which staging reads. The session key, signatures, socket and ticket are
 never logged or stored. Guest lines go to the library's own in-process host even when the YouGame app started the game.
+
+## Test-only fault switches (agent seats only)
+
+Set `YOUGAME_AGENT_TEST=1` or `YOUGAME_AGENT_COPY=1` before launch. Other seats ignore both switches.
+
+- `OMC_TEST_POOL_FAULT` affects the library's own HTTP and WebSocket connections to `yougame.co` and its
+  subdomains. `block` fails immediately. `slow<ms>` delays each request or connection by the given milliseconds
+  (1–6 digits, for example `slow3000`). `5xx` returns HTTP 503. `reset` discards replies and drops sockets on open.
+  Requests the app carries and other hosts are unaffected.
+- `OMC_TEST_DROP_PEER=1` fails both direct and relay setup. `2` keeps the link up and drops traffic in both directions.
+
+Each active switch logs once per session as `OMC_FAULT pool <value> active` or `OMC_FAULT drop-peer <value> active`.
+Invalid values log `OMC_FAULT pool ignored` or `OMC_FAULT drop-peer ignored` once without echoing the input.

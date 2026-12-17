@@ -108,7 +108,7 @@ if(MINGW)
   target_link_options(yougame_online PRIVATE -Wl,--exclude-all-symbols)
 elseif(UNIX AND NOT APPLE)
   # Hidden visibility leaves the C++ library's own templates exported, where they could mix with the game's.
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/online.map" "{ global: yougame_online_host; yougame_online_match; yougame_online_replay_root; local: *; };\n")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/online.map" "{ global: yougame_online_host; yougame_online_match; yougame_online_replay_root; yougame_online_staging; local: *; };\n")
   target_link_options(yougame_online PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/online.map")
 endif()
 

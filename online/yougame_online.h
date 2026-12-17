@@ -9,6 +9,7 @@
 #ifndef YOUGAME_ONLINE_H
 #define YOUGAME_ONLINE_H
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "yougame.h"
@@ -118,6 +119,34 @@ static inline void *yg_online_symbol(const char *name) {
   entry = dlsym(library, name);
 #endif
   { void *symbol = NULL; memcpy(&symbol, &entry, sizeof symbol); return symbol; }
+}
+/* Optional C export for games linking the library directly. Returns 0 or 1 without
+ * starting a session. A negative request inherits the native configuration. */
+#ifdef __cplusplus
+extern "C"
+#endif
+#if defined(_WIN32) && defined(YOUGAME_ONLINE_IMPLEMENTATION)
+__declspec(dllexport)
+#endif
+int yougame_online_staging(int requested);
+
+/* Before yg_init: cfg.staging = yg_online_staging_resolve(-1);
+ * With an older or absent library only the app and explicit request are available. */
+static inline int yg_online_staging_resolve(int requested) {
+  typedef int (*resolve_fn)(int);
+  resolve_fn resolve;
+  void *entry = yg_online_symbol("yougame_online_staging");
+  if (entry) {
+    memcpy(&resolve, &entry, sizeof resolve);
+    return resolve(requested);
+  }
+  {
+#ifdef _MSC_VER
+#pragma warning(suppress : 4996)
+#endif
+    const char *app = getenv("YOUGAME_STAGING");
+    return (app && !strcmp(app, "1")) || requested > 0;
+  }
 }
 /* Optional absolute UTF-8 replay data root, before yg_init. A replays_dir in the
  * native config still wins. Older libraries use their normal default. */

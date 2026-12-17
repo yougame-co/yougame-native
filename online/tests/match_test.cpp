@@ -131,10 +131,12 @@ struct Copy {
   std::string helloRoom;
   bool app, direct=true, delaySeat=false, fakeSeat=false, inViewPage=false, oldApp=false; int noBroker=0; std::string lateSeat;
   std::vector<V> asked; std::vector<std::string> game;
-  Copy(Clock& l,std::string name,bool application=false,bool agent=false):loop(l),site(std::move(name)),app(application) {
+  Copy(Clock& l,std::string name,bool application=false,bool agent=false,
+       MatchConfig::PeerFault fault=MatchConfig::PeerFault::None):loop(l),site(std::move(name)),app(application) {
     site.secrets["https://staging.yougame.co/game"]=Object().str("refresh","fixture").str("client","fixture").str("id","u-"+site.player).str("name",site.player).text();
     MatchConfig cfg;cfg.slug="game";cfg.version="v1";cfg.pool="test";cfg.staging=true;cfg.profile="toy@0";cfg.fingerprint=std::string(64,'F'); // upper case in the config; the ticket sends lower
     cfg.agentTest=agent;
+    cfg.peerFault=fault;
     host=std::make_unique<Host>(loop,site,true,[this](const std::string& text){
       auto v=value(text.substr(text.find('{')));
       // Fake app uses its own request connection and marks hello as app-owned.
@@ -206,8 +208,9 @@ void pair(Copy& a,Copy& b,const char* players=PLAYERS) {
 // No direct link on either side: a room that relays (welcome room.omc) carries the match over its socket, on the
 // wire Orca 0.3.36m uses (libomc's room relay). An older room, or a copy that never says relay, fails as before.
 // aDirect: alice's own direct link comes up but bob's doesn't; alice closes hers and both relay.
-void relayed(bool roomRelays,bool aDirect=false) {
-  Clock clock;Copy a(clock,"alice"),b(clock,"bob");a.direct=aDirect;b.direct=false;a.find();b.find();go(a,0);go(b,1);
+void relayed(bool roomRelays,bool aDirect=false,MatchConfig::PeerFault fault=MatchConfig::PeerFault::None) {
+  Clock clock;Copy a(clock,"alice",false,fault!=MatchConfig::PeerFault::None,fault),b(clock,"bob");
+  a.direct=aDirect;b.direct=false;a.find();b.find();go(a,0);go(b,1);
   auto aw=a.site.wires.back(),bw=b.site.wires.back();
   // The room passes a frame on only to a seat it has welcomed; until then it waits here.
   struct Held {bool up=false;std::vector<std::string> frames;};auto ah=std::make_shared<Held>(),bh=std::make_shared<Held>();
@@ -234,6 +237,12 @@ void relayed(bool roomRelays,bool aDirect=false) {
     return;
   }
   assert(said(*aw,"{\"t\":\"msg\",\"d\":{\"k\":\"relay\",\"v\":\"1\"}}"));
+  if(fault==MatchConfig::PeerFault::Drop) {
+    assert(!a.askedType("directAttach") && !a.askedType("directOpen"));
+    assert(a.phase()=="queue" && str(a.once("matchFailed"),"reason")=="link_no");
+    assert(a.match->link(&a.calls)==0);
+    return;
+  }
   assert(said(*aw,"{\"t\":\"carrier\",\"c\":\"relay\",\"why\":\"no_direct\"}"));
   assert(a.phase()=="matched" && b.phase()=="matched");
   assert(!a.askedType("matchFailed") && !b.askedType("matchFailed"));
@@ -243,6 +252,12 @@ void relayed(bool roomRelays,bool aDirect=false) {
   a.take();b.take();
   const std::string hello="relayed packet";uint8_t got[1200];
   a.calls.send(a.calls.ctx,hello.data(),hello.size());a.match->tick();clock.pump();
+  if(fault==MatchConfig::PeerFault::Silent) {
+    assert(b.calls.read(b.calls.ctx,got,0)==0);
+    b.calls.send(b.calls.ctx,"x",1);b.match->tick();clock.pump();
+    assert(a.calls.read(a.calls.ctx,got,0)==0);
+    return;
+  }
   assert(b.calls.read(b.calls.ctx,got,0)==hello.size() && !std::memcmp(got,hello.data(),hello.size()));
   b.calls.send(b.calls.ctx,"x",1);b.match->tick();clock.pump();
   assert(a.calls.read(a.calls.ctx,got,0)==1 && got[0]=='x');

@@ -221,6 +221,7 @@ struct Match::Link {
   std::shared_ptr<MatchChannel> channel;
   uint16_t id = 0;
   bool local = false;
+  bool silent = false; // OMC_TEST_DROP_PEER=2: drain incoming packets, preserving read timeouts
   bool relay = false; // over the room (no app link to close)
   std::atomic<bool> finished{false};
   MatchLinkCalls give() {
@@ -228,8 +229,15 @@ struct Match::Link {
     auto* held=new std::shared_ptr<Link>(self.lock());
     MatchLinkCalls c;
     c.ctx=held;
-    c.send=[](void* ctx,const void* p,size_t n){ auto& l=**static_cast<std::shared_ptr<Link>*>(ctx); l.channel->send(l.id,p,n); };
-    c.read=[](void* ctx,uint8_t* p,uint32_t us){ auto& l=**static_cast<std::shared_ptr<Link>*>(ctx); return l.channel->read(l.id,p,us); };
+    c.send=[](void* ctx,const void* p,size_t n){
+      auto& l=**static_cast<std::shared_ptr<Link>*>(ctx);
+      if (!l.silent) l.channel->send(l.id,p,n);
+    };
+    c.read=[](void* ctx,uint8_t* p,uint32_t us){
+      auto& l=**static_cast<std::shared_ptr<Link>*>(ctx);
+      const auto n=l.channel->read(l.id,p,us);
+      return l.silent?size_t(0):n;
+    };
     c.done=[](void* ctx){ auto* l=static_cast<std::shared_ptr<Link>*>(ctx); (*l)->finished=true; delete l; };
     return c;
   }
@@ -609,7 +617,7 @@ void Match::sendCode() {
 }
 void Match::openLink() {
   closeLink(); myLink_.clear(); peerLink_.clear(); peerSilent_=false; linkClose_.clear(); linkAt_=loop_.now();
-  if (!links_) return settle(false);
+  if (!links_ || active_.peerFault==MatchConfig::PeerFault::Drop) return settle(false);
   { std::lock_guard lock(snapshot_); if (!given_.expired()) return; }
   opening_=true;
   const auto run=linkRun_;
@@ -645,7 +653,8 @@ void Match::start() {
     // No direct link on one side or both: the room carries the match when both copies and the room can.
     omc_link relay{};
     const int theirs=peerSilent_?OMC_RR_SILENT:peerLink_=="yes"?OMC_RR_YES:OMC_RR_NO;
-    if (!rr_ || omc_rr_start(rr_,mine?OMC_RR_YES:OMC_RR_NO,theirs,linkClose_.empty()?nullptr:linkClose_.c_str(),&relay)!=1) {
+    if (active_.peerFault==MatchConfig::PeerFault::Drop || !rr_ ||
+        omc_rr_start(rr_,mine?OMC_RR_YES:OMC_RR_NO,theirs,linkClose_.empty()?nullptr:linkClose_.c_str(),&relay)!=1) {
       if (const char* why=rr_?omc_rr_fail_reason(rr_):nullptr) platform_.log(std::string("YouGame: the match didn't start (")+why+").");
       return failMatch("YouGame couldn't connect you to your opponent. Please try again.",myLink_=="no");
     }
@@ -660,6 +669,7 @@ void Match::start() {
   if (!config_.dataDir.empty()) for (auto& f:platform_.listFiles(utf8(utf8Path(config_.dataDir)/"Receipts"),".receipt")) before_.insert(std::move(f));
   // Publish phase, ticket and link handoff together: the frame thread can call link immediately.
   std::lock_guard lock(snapshot_);
+  current_->silent=active_.peerFault==MatchConfig::PeerFault::Silent;
   shownPhase_=phase_="matched"; opponent_=peerName_; status_=Object().str("phase","matched").str("text","Match ready.").str("opponent",opponent_).text(); text_="Match ready."; ++shown_;
   wipe(output_); output_=bytes; wipe(bytes); handed_=false; failed_=false; taken_=false;
 }

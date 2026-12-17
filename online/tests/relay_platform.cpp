@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include "win.hpp"
+std::string readNativeConfig() { return "{}"; }
 namespace {
 using namespace ygonline;
 struct Offline : Platform {

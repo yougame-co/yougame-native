@@ -27,11 +27,13 @@ static char* match_getenv(const char* name) {
 #define YOUGAME_IMPLEMENTATION
 #include "yougame.h"
 #undef getenv
+#define YOUGAME_ONLINE_IMPLEMENTATION
 #include "../yougame_online.h"
 #include "agent_test.hpp"
 #include "host.hpp"
 #include "match.hpp"
 #include "monocypher-ed25519.h"
+#include "test_fault.hpp"
 #include "win.hpp"
 
 namespace {
@@ -237,6 +239,27 @@ void logOut(const std::string& text) {
   if (FILE* f=std::fopen(where.c_str(),"ab")) { std::fprintf(f,"yougame: %s\n",text.c_str()); std::fclose(f); }
 }
 std::shared_ptr<Session> get() { std::lock_guard lock(sessions); return *current; }
+void configureAgentSeat(Loop& loop, std::unique_ptr<Platform>& platform, MatchConfig& config) {
+  const auto marked=[](const char* name) {
+    const char* value=match_getenv(name);
+    return value && !std::strcmp(value,"1");
+  };
+  config.agentTest=marked("YOUGAME_AGENT_TEST");
+  if (!config.agentTest && !marked("YOUGAME_AGENT_COPY")) return;
+  if (const char* pool=match_getenv("OMC_TEST_POOL_FAULT"); pool && *pool)
+    testfault::applyPool(platform,loop,pool);
+  if (const char* drop=match_getenv("OMC_TEST_DROP_PEER"); drop && *drop) {
+    if (!std::strcmp(drop,"1")) {
+      config.peerFault=MatchConfig::PeerFault::Drop;
+      platform->log("OMC_FAULT drop-peer 1 active");
+    } else if (!std::strcmp(drop,"2")) {
+      config.peerFault=MatchConfig::PeerFault::Silent;
+      platform->log("OMC_FAULT drop-peer 2 active");
+    } else platform->log("OMC_FAULT drop-peer ignored");
+  }
+  // Keep the existing production guard outermost, ahead of even a simulated 503.
+  if (config.agentTest) platform=std::make_unique<StagingOnly>(std::move(platform));
+}
 std::shared_ptr<Session> ensure(int staging=-1,const std::string& options="") {
   std::lock_guard lock(sessions);
   if (shuttingDown) return {};
@@ -247,15 +270,11 @@ std::shared_ptr<Session> ensure(int staging=-1,const std::string& options="") {
     if (auto p=weak.lock()) p->said("yg {\"push\":"+Object().str("type","log").str("text",text).text()+"}\n");
   });
   if (!s->platform) return {};
-  // An agent test seat never reaches production, whatever its config or the game asks (agent_test.hpp).
-  const char* agent=match_getenv("YOUGAME_AGENT_TEST");
-  const bool agentTest=agent && !std::strcmp(agent,"1");
-  if (agentTest) s->platform=std::make_unique<StagingOnly>(std::move(s->platform));
+  configureAgentSeat(s->loop,s->platform,s->config);
   s->platform->replayBase=replayBase;
   // An omitted file setting inherits the app's choice without logging an override.
   s->config.staging=s->appStaging;
   s->config=s->readConfig(s->platform->nativeConfig());
-  s->config.agentTest=agentTest;
   if (s->config.dataDir.empty()) if (const char* d=match_getenv("OMC_DATA_DIR")) s->config.dataDir=d;
   // The app names the listing it started, but the file's slug wins.
   if (s->config.slug.empty()) if (const char* g=match_getenv("YOUGAME_GAME"); g && *g && std::strlen(g)<=128) s->config.slug=g;
@@ -322,6 +341,7 @@ int privateConnects(void* ctx,const char* line,size_t len) { return localRequest
 int open(void*,int staging,Say say,void* to) {
   try { auto s=ensure(staging); if (!s || s->closing) return 0;
     { std::lock_guard lock(s->sinks); s->gameSay=say; s->gameTo=to; }
+    if (staging<0) return 1; // keep the current route, including any find override
     s->loop.post([s,staging]{
       s->config.staging=s->resolveStaging(staging!=0);
       auto active=s->routed; active.staging=s->config.staging;
@@ -499,6 +519,12 @@ const yg_match_api MATCH={find,cancel,take,link,status,receipt,matchOver,next,ho
 #else
 #define YG_EXPORT __attribute__((visibility("default")))
 #endif
+extern "C" YG_EXPORT int yougame_online_staging(int requested) {
+  if (appSaysStaging()) return 1;
+  if (requested>=0) return requested!=0;
+  try { return ygonline::MatchConfig::read(readNativeConfig(),{}).staging; }
+  catch (...) { return 0; }
+}
 extern "C" YG_EXPORT void yougame_online_replay_root(const char* path) {
   try {
     std::lock_guard lock(sessions);

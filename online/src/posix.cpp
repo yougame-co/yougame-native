@@ -830,21 +830,7 @@ public:
     if (flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) { close(fd); return nullptr; }
     return std::shared_ptr<int>(new int(fd), [](int* held) { close(*held); delete held; });
   }
-  std::string nativeConfig() override {
-    char path[4096];
-#ifdef __APPLE__
-    uint32_t n=sizeof path;
-    if (_NSGetExecutablePath(path,&n)) return "{}";
-#else
-    const auto n=readlink("/proc/self/exe",path,sizeof path-1);
-    if (n<=0 || n>=int64_t(sizeof path-1)) return "{}";
-    path[n]=0;
-#endif
-    std::ifstream file(std::filesystem::path(path).parent_path()/"yougame-native.json",std::ios::binary);
-    std::string text(65537,'\0'); file.read(text.data(),std::streamsize(text.size()));
-    if (file.gcount()>65536) return "{}";
-    text.resize(size_t(file.gcount())); return text;
-  }
+  std::string nativeConfig() override { return readNativeConfig(); }
   std::string replayDataDir(const std::string& overrideDir) override {
     char path[4096];
 #ifdef __APPLE__
@@ -916,6 +902,22 @@ private:
   std::vector<std::weak_ptr<Socket>> sockets_;
 };
 }  // namespace
+
+std::string readNativeConfig() {
+  char path[4096];
+#ifdef __APPLE__
+  uint32_t n=sizeof path;
+  if (_NSGetExecutablePath(path,&n)) return "{}";
+#else
+  const auto n=readlink("/proc/self/exe",path,sizeof path-1);
+  if (n<=0 || n>=int64_t(sizeof path-1)) return "{}";
+  path[n]=0;
+#endif
+  std::ifstream file(std::filesystem::path(path).parent_path()/"yougame-native.json",std::ios::binary);
+  std::string text(65537,'\0'); file.read(text.data(),std::streamsize(text.size()));
+  if (file.gcount()>65536) return "{}";
+  text.resize(size_t(file.gcount())); return text;
+}
 
 std::unique_ptr<ygonline::Platform> makePlatform(ygonline::Loop& loop, std::function<void(const std::string&)> log) {
   if (!curl().ready) return {};

@@ -8,16 +8,24 @@
 #include "platform.hpp"
 
 namespace ygonline {
-// YouGame's production hosts: yougame.co and its subdomains, except staging's (staging., rooms-staging., <id>-stg.),
-// and any host named yougame.<domain> (the production app's fallback address is one).
-inline bool productionYouGame(const std::string& url) {
+inline std::string onlineHost(const std::string& url) {
   const auto from = url.find("://");
   const auto start = from == std::string::npos ? 0 : from + 3;
   std::string host = url.substr(start, url.find_first_of(":/?#", start) - start);
   for (auto& c : host) c = char(c >= 'A' && c <= 'Z' ? c + 32 : c);
-  if (host == "yougame.co" || !host.compare(0, 8, "yougame.")) return true;
+  return host;
+}
+inline bool youGameHost(const std::string& host) {
   const std::string zone = ".yougame.co";
-  if (host.size() <= zone.size() || host.compare(host.size() - zone.size(), zone.size(), zone)) return false;
+  return host == "yougame.co" || (host.size() > zone.size() && !host.compare(host.size() - zone.size(), zone.size(), zone));
+}
+
+// YouGame's production hosts: yougame.co and its subdomains, except staging's (staging., rooms-staging., <id>-stg.),
+// and any host named yougame.<domain> (the production app's fallback address is one).
+inline bool productionYouGame(const std::string& url) {
+  const auto host = onlineHost(url);
+  if (!host.compare(0, 8, "yougame.")) return true;
+  if (!youGameHost(host)) return false;
   const std::string label = host.substr(0, host.find('.'));
   const bool staging = label.find("staging") != std::string::npos ||
                        (label.size() > 4 && !label.compare(label.size() - 4, 4, "-stg"));
@@ -38,26 +46,11 @@ inline std::string onlineUserAgent(const char* label, const char* pool) {
   return ua;
 }
 
-// Wraps the computer's platform for an agent test seat: a request or socket to production fails as offline (status 0,
-// a failed close) without being made, and the log says why once.
-class StagingOnly : public Platform {
+// The agent wrappers intercept network calls only. Forward everything else to the same platform.
+class AgentPlatform : public Platform {
 public:
-  explicit StagingOnly(std::unique_ptr<Platform> inner) : p_(std::move(inner)) {}
-  void http(HttpRequest r, std::function<void(HttpReply)> done) override {
-    if (!refused(r.url)) return p_->http(std::move(r), std::move(done));
-    done({});
-  }
-  std::unique_ptr<Ws> connect(const std::string& url, size_t max, WsHandlers on) override {
-    if (!refused(url)) return p_->connect(url, max, std::move(on));
-    if (on.close) on.close(1006, "agent test seat must use staging", true);
-    return nullptr;
-  }
-  std::unique_ptr<Ws> connectWith(const std::string& url, size_t max, WsHandlers on, const Headers& headers) override {
-    if (!refused(url)) return p_->connectWith(url, max, std::move(on), headers);
-    if (on.close) on.close(1006, "agent test seat must use staging", true);
-    return nullptr;
-  }
-  bool openBrowser(const std::string& url) override { return !refused(url) && p_->openBrowser(url); }
+  explicit AgentPlatform(std::unique_ptr<Platform> inner) : p_(std::move(inner)) {}
+  bool openBrowser(const std::string& url) override { return p_->openBrowser(url); }
   std::string random(size_t n) override { return p_->random(n); }
   std::string loadSecret(const std::string& name) override { return p_->loadSecret(name); }
   void saveSecret(const std::string& name, const std::string& value) override { p_->saveSecret(name, value); }
@@ -77,13 +70,37 @@ public:
   std::string readFile(const std::string& path, size_t max) override { return p_->readFile(path, max); }
   bool removeFile(const std::string& path) override { return p_->removeFile(path); }
 
+protected:
+  std::shared_ptr<Platform> p_; // delayed requests keep only a weak reference
+};
+
+// Wraps the computer's platform for an agent test seat: a request or socket to production fails as offline (status 0,
+// a failed close) without being made, and the log says why once.
+class StagingOnly : public AgentPlatform {
+public:
+  using AgentPlatform::AgentPlatform;
+  void http(HttpRequest r, std::function<void(HttpReply)> done) override {
+    if (!refused(r.url)) return p_->http(std::move(r), std::move(done));
+    done({});
+  }
+  std::unique_ptr<Ws> connect(const std::string& url, size_t max, WsHandlers on) override {
+    if (!refused(url)) return p_->connect(url, max, std::move(on));
+    if (on.close) on.close(1006, "agent test seat must use staging", true);
+    return nullptr;
+  }
+  std::unique_ptr<Ws> connectWith(const std::string& url, size_t max, WsHandlers on, const Headers& headers) override {
+    if (!refused(url)) return p_->connectWith(url, max, std::move(on), headers);
+    if (on.close) on.close(1006, "agent test seat must use staging", true);
+    return nullptr;
+  }
+  bool openBrowser(const std::string& url) override { return !refused(url) && p_->openBrowser(url); }
+
 private:
   bool refused(const std::string& url) {
     if (!productionYouGame(url)) return false;
     if (!said_) said_ = true, p_->log("YouGame online: agent test seat must use staging");
     return true;
   }
-  std::unique_ptr<Platform> p_;
   bool said_ = false;
 };
 }  // namespace ygonline

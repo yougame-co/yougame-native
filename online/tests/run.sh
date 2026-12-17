@@ -19,7 +19,7 @@ for src in "$N"/src/{host,receipts,rooms,together,links,player_key,match,match_l
   c++ "${flags[@]}" -std=c++17 -Wall -Wextra -fPIC -fvisibility=hidden -I $N/src -I $N/third_party/monocypher -I $N/third_party/omc/include -I $L -c "$src" -o "$obj"
   objects+=("$obj")
 done
-for t in host rooms together player_key match guest runtime receipts; do
+for t in host rooms together player_key match guest runtime faults receipts; do
   c++ "${flags[@]}" -std=c++17 -Wall -Wextra -I $N/src -I $N/.. -I $N/third_party/monocypher -I $N/third_party/omc/include -I $L "$N/tests/${t}_test.cpp" "${objects[@]}" -pthread -o "$O/$t"
   "$O/$t"
 done

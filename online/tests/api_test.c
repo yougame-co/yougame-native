@@ -1,8 +1,25 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "yougame_online.h"
 #include <assert.h>
 #include <stdio.h>
+static void staging_env(const char *value) {
+#ifdef _WIN32
+  assert(_putenv_s("YOUGAME_STAGING",value)==0);
+#else
+  assert((*value?setenv("YOUGAME_STAGING",value,1):unsetenv("YOUGAME_STAGING"))==0);
+#endif
+}
 int main(int argc,char** argv) {
   const yg_match_api* m=yg_online_match();
+  assert((yg_online_symbol("yougame_online_staging")!=NULL)==(argc==1));
+  staging_env("1");
+  assert(yg_online_staging_resolve(0)==1 && yg_online_staging_resolve(-1)==1);
+  staging_env("01");
+  assert(yg_online_staging_resolve(0)==0 && yg_online_staging_resolve(1)==1);
+  staging_env("");
+  if (argc>1) assert(yg_online_staging_resolve(-1)==0); /* no library or missing export */
   yg_online_replay_root(NULL); /* safe with an old or absent library */
   if (argc>1 && argv[1][0]=='v') {
     assert(m && m->cancel && !m->hold);

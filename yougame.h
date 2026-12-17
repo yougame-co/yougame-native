@@ -234,6 +234,8 @@ typedef struct yg_config {
    * yougame.co and the YouGame app. 1: staging, staging.yougame.co and the YouGame Staging app, for a
    * test listing on staging. A copy started on its own looks only for that app's local channel, and
    * feedback_site defaults to that site. A copy the app starts uses that app's site, whatever this says.
+   * With yougame_online.h, use cfg.staging = yg_online_staging_resolve(-1); before yg_init to
+   * follow the launching app and yougame-native.json. Never put -1 in this field.
    * Set yg_start_options.staging (yougame_start.h) to the same value. */
   int staging;
   /* NULL (the default): online play needs the YouGame app. When the app started the game over stdio,

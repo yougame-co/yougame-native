@@ -797,15 +797,7 @@ public:
     if (got != WAIT_OBJECT_0 && got != WAIT_ABANDONED) { CloseHandle(mutex); return nullptr; }
     return std::shared_ptr<void>(mutex, [](HANDLE held) { ReleaseMutex(held); CloseHandle(held); });
   }
-  std::string nativeConfig() override {
-    wchar_t path[32768];
-    const auto n=GetModuleFileNameW(nullptr,path,32768);
-    if (!n || n>=32768) return "{}";
-    std::ifstream file(std::filesystem::path(path).parent_path()/L"yougame-native.json",std::ios::binary);
-    std::string text(65537,'\0'); file.read(text.data(),std::streamsize(text.size()));
-    if (file.gcount()>65536) return "{}";
-    text.resize(size_t(file.gcount())); return text;
-  }
+  std::string nativeConfig() override { return readNativeConfig(); }
   std::string replayDataDir(const std::string& overrideDir) override {
     wchar_t path[32768];
     const DWORD n = GetModuleFileNameW(nullptr, path, DWORD(std::size(path)));
@@ -944,6 +936,16 @@ private:
   }
 };
 }  // namespace
+
+std::string readNativeConfig() {
+  wchar_t path[32768];
+  const auto n=GetModuleFileNameW(nullptr,path,32768);
+  if (!n || n>=32768) return "{}";
+  std::ifstream file(std::filesystem::path(path).parent_path()/L"yougame-native.json",std::ios::binary);
+  std::string text(65537,'\0'); file.read(text.data(),std::streamsize(text.size()));
+  if (file.gcount()>65536) return "{}";
+  text.resize(size_t(file.gcount())); return text;
+}
 
 std::unique_ptr<ygonline::Platform> makePlatform(
     ygonline::Loop& loop, std::function<void(const std::string&)> log) {
