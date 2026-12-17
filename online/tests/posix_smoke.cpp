@@ -6,9 +6,15 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <mutex>
+#include <optional>
+#include <random>
 #include <thread>
+#include <vector>
 
 #include "json.hpp"
 #include "json_write.hpp"
@@ -69,9 +75,31 @@ struct Player {
   }
 };
 std::atomic<bool> said{false};
+std::mutex heardLock;
+std::vector<std::string> heard;  // every line the library's host said (guest smoke)
+// The answer to request `id`, or a net event for `conn`, once it arrives.
+std::optional<Value> heardOne(Loop& loop, int seconds, const std::function<bool(const Value&)>& want) {
+  std::optional<Value> found;
+  until(loop, seconds, [&] {
+    std::lock_guard lock(heardLock);
+    for (const auto& l : heard)
+      if (const auto v = yglink::json::parse(l.substr(l.find('{')))) if (want(*v)) { found = *v; return true; }
+    return false;
+  });
+  return found;
+}
 }  // namespace
 
 int main() {
+  // YGONLINE_SMOKE_GUEST=<listing name on staging>: also a guest queue search (POST /api/omc/queue, then its signed
+  // socket) as an agent test seat in a pool of its own run tag. YGONLINE_SMOKE_PROFILE (default <name>@0) and
+  // YGONLINE_SMOKE_FINGERPRINT (64 hex, default zeros) name the pool. Staging only.
+  const char* guestGame = getenv("YGONLINE_SMOKE_GUEST");
+  if (guestGame && *guestGame) {
+    setenv("YOUGAME_STAGING", "1", 1);
+    setenv("YOUGAME_AGENT_TEST", "1", 1);
+    if (!getenv("YOUGAME_TEST_POOL")) setenv("YOUGAME_TEST_POOL", ("posix-smoke-" + std::to_string(std::random_device{}())).c_str(), 1);
+  }
   char folder[] = "smoke-state.XXXXXX", here[4096];
   if (!mkdtemp(folder) || !getcwd(here, sizeof here)) return 1;
   const std::string state = std::string(here) + "/" + folder;
@@ -177,9 +205,103 @@ int main() {
     const char line[] = "yg {\"id\":1,\"type\":\"hello\",\"game\":\"project-rollback\"}\n";
     const bool running = host->open(host->ctx, 1, [](void*, const char* l, size_t n) {
       if (std::string(l, n).find("\"ok\":true") != std::string::npos) said = true;
+      std::lock_guard lock(heardLock);
+      heard.emplace_back(l, n);
     }, nullptr);
     if (running) host->write(host->ctx, line, sizeof line - 1);
     check("it answers the game's hello", until(loop, 20, [] { return said.load(); }));
+    if (running && guestGame && *guestGame) {
+      // A guest search signed in this process, as Match::find sends it with {"guest":true}. Prints codes, never the
+      // socket, ticket or a key.
+      std::string seed;
+      std::random_device rd;
+      for (int i = 0; i < 32; ++i) { const unsigned c = rd() & 255; seed += "0123456789abcdef"[c >> 4]; seed += "0123456789abcdef"[c & 15]; }
+      const char* profile = getenv("YGONLINE_SMOKE_PROFILE");
+      const char* fingerprint = getenv("YGONLINE_SMOKE_FINGERPRINT");
+      std::string ask = "yg " + Object().num("id", 2).str("type", "omcQueue").str("profile", profile && *profile ? profile : std::string(guestGame) + "@0")
+          .str("omc_fingerprint", fingerprint && *fingerprint ? fingerprint : std::string(64, '0')).str("mode", "unranked").str("omc_seed", seed).text() + "\n";
+      host->write(host->ctx, ask.c_str(), ask.size());
+      for (auto& c : ask) c = 0;
+      const auto a = heardOne(loop, 30, [](const Value& v) { return v.integer("re", 2, 2).has_value(); });
+      const std::string code = a ? text(*a, "code") : "no answer";
+      std::cout << "     guest queue: " << (a && a->flag("ok") == true ? "queued" : code) << '\n';
+      // A refusal after the signature and delegation checks (no_game, no_pool, multiplayer_off, busy...) still proves both.
+      const bool signedOk = a && (a->flag("ok") == true || (code != "unsigned" && code != "bad_signature" && code != "bad_delegation" &&
+          code != "delegation_expired" && code != "clock" && code != "replay" && code != "bad_request" && !code.empty()));
+      check("guest queue request is signed and delegated", signedOk);
+      if (a && a->flag("ok") == true) {
+        const auto* r = a->get("result");
+        const std::string open = "yg " + Object().num("id", 3).str("type", "netOpen").str("ticket", r ? text(*r, "ticket") : "").num("accept", 1).text() + "\n";
+        host->write(host->ctx, open.c_str(), open.size());
+        const auto o = heardOne(loop, 10, [](const Value& v) { return v.integer("re", 3, 3).has_value(); });
+        const auto conn = o && o->get("result") ? o->get("result")->integer("conn", 1, 9007199254740991LL).value_or(0) : 0;
+        // Rooms' net events reach the game as {"push": {"type": "net", "conn", "event", ...}}.
+        const auto pushed = heardOne(loop, 20, [conn](const Value& v) {
+          const auto* p = v.get("push");
+          return conn && p && text(*p, "type") == "net" && p->integer("conn", conn, conn) && (text(*p, "event") == "open" || text(*p, "event") == "close");
+        });
+        const std::optional<Value> e = pushed ? std::optional<Value>(*pushed->get("push")) : std::nullopt;
+        if (!e || text(*e, "event") != "open") {
+          std::cout << "     netOpen " << (o ? (o->flag("ok") == true ? "ok" : text(*o, "code")) : "no answer") << ", socket "
+                    << (e ? text(*e, "event") + " " + std::to_string(e->integer("code", 0, 65535).value_or(0)) + " " + text(*e, "reason") : "no event") << '\n';
+          std::lock_guard lock(heardLock);
+          for (const auto& l : heard) if (l.find("\"event\":\"error\"") != std::string::npos) std::cout << "     socket error event\n";
+        }
+        check("guest queue socket opens with its signed upgrade", e && text(*e, "event") == "open");
+        // YGONLINE_SMOKE_GUEST_MATCH=1: stay in the queue for another guest (run two at once with one pool tag), accept
+        // its proposal and wait for the go. Prints the queue, proposal and room codes, never the ticket.
+        const char* matchOn = getenv("YGONLINE_SMOKE_GUEST_MATCH");
+        if (conn && e && text(*e, "event") == "open" && matchOn && std::string(matchOn) == "1") {
+          const auto utc = [] {
+            char b[32];
+            const std::time_t t = std::time(nullptr);
+            std::strftime(b, sizeof b, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
+            return std::string(b);
+          };
+          std::cout << "     queue " << (r ? text(*r, "queue") : "") << ", socket open " << utc() << '\n';
+          // A queue frame arrives as {"push": {"type": "net", "conn", "event": "message", "data": "<frame>"}}.
+          const auto frame = [conn](const Value& v, const std::string& want) -> std::optional<Value> {
+            const auto* p = v.get("push");
+            if (!p || text(*p, "type") != "net" || !p->integer("conn", conn, conn) || text(*p, "event") != "message") return std::nullopt;
+            auto f = yglink::json::parse(text(*p, "data"));
+            if (!f) return std::nullopt;
+            const std::string kind = text(*f, "t").empty() ? text(*f, "type") : text(*f, "t");
+            if (kind != want) return std::nullopt;
+            return std::optional<Value>(*f);
+          };
+          const auto closed = [conn](const Value& v) {
+            const auto* p = v.get("push");
+            return p && text(*p, "type") == "net" && p->integer("conn", conn, conn) && text(*p, "event") == "close";
+          };
+          const auto heardProposal = heardOne(loop, 150, [&](const Value& v) { return frame(v, "proposal") || closed(v); });
+          const auto proposal = heardProposal ? frame(*heardProposal, "proposal") : std::nullopt;
+          const std::string id = proposal ? text(*proposal, "id") : "";
+          std::cout << "     proposal " << (id.empty() ? "none" : id) << ' ' << utc() << '\n';
+          check("a proposal arrives", !id.empty());
+          if (!id.empty()) {
+            const std::string accept = "yg " + Object().num("id", 5).str("type", "netSend").num("conn", conn)
+                .str("data", Object().str("type", "accept").str("proposal", id).text()).text() + "\n";
+            host->write(host->ctx, accept.c_str(), accept.size());
+            const auto sent = heardOne(loop, 10, [](const Value& v) { return v.integer("re", 5, 5).has_value(); });
+            std::cout << "     accept sent " << (sent && sent->flag("ok") == true ? "ok" : "refused") << ' ' << utc() << '\n';
+            check("accept is sent", sent && sent->flag("ok") == true);
+            const auto heardGo = heardOne(loop, 30, [&](const Value& v) { return frame(v, "go") || closed(v); });
+            const auto go = heardGo ? frame(*heardGo, "go") : std::nullopt;
+            if (go)
+              std::cout << "     go room " << text(*go, "room") << " slot " << go->integer("slot", 0, 64).value_or(-1) << " proposal "
+                        << text(*go, "proposal") << " ticket " << (text(*go, "ticket").empty() ? "absent" : "present") << ' ' << utc() << '\n';
+            else std::cout << "     go none " << utc() << '\n';
+            check("the go arrives for that proposal", go && text(*go, "proposal") == id && !text(*go, "room").empty());
+          }
+        }
+        if (conn) {
+          const std::string close = "yg " + Object().num("id", 4).str("type", "netClose").num("conn", conn).num("code", 1000).str("reason", "smoke").text() + "\n";
+          host->write(host->ctx, close.c_str(), close.size());
+          heardOne(loop, 5, [](const Value& v) { return v.integer("re", 4, 4).has_value(); });
+        }
+      }
+      for (auto& c : seed) c = 0;
+    }
     if (running) host->close(host->ctx);
   }
   std::filesystem::remove_all(state);

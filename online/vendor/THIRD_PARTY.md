@@ -7,4 +7,6 @@
   these sources (MPL-2.0 section 3.2).
 - `third_party/monocypher/`: Monocypher 4.0.2, unmodified (BSD-2-Clause, or CC0 at your choice;
   `LICENSE.md` beside it).
+- `third_party/omc/`: libomc's room relay (`room_relay.c` and the headers it needs), with a restart fix
+  (MIT OR Apache-2.0, both licences beside it; the commit is in its `README.md`).
 - `vendor/link/`: YouGame's direct-link code, MIT like the rest of this library.

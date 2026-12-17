@@ -197,6 +197,12 @@ typedef struct yg_host {
    * before the game has it. connects: 1 when this line of the game's is for write, 0 for the app. */
   void (*heard)(void *ctx, const char *line, size_t len);
   int (*connects)(void *ctx, const char *line, size_t len);
+  /* Started by the app over stdio (version 3; NULL in an older library): the library's own requests go to
+   * the app through this game's stdio, by to_app (thread-safe; 0 when sent), and heard gets every line the
+   * app sends before the game has it. The library's answers (ids from 0x100000000000) never reach the
+   * game. to_app NULL: the game is shutting down and to_app is not called after relay returns.
+   * Returns 1 when the library takes it. */
+  int (*relay)(void *ctx, int staging, int (*to_app)(void *to, const char *line, size_t len), void *to);
 } yg_host;
 
 typedef struct yg_config {
@@ -230,7 +236,8 @@ typedef struct yg_config {
    * feedback_site defaults to that site. A copy the app starts uses that app's site, whatever this says.
    * Set yg_start_options.staging (yougame_start.h) to the same value. */
   int staging;
-  /* NULL (the default): online play needs the YouGame app. Never called when the app started the game.
+  /* NULL (the default): online play needs the YouGame app. When the app started the game over stdio,
+   * only its relay and heard are called (the library then reaches the app through this game's stdio).
    * Must outlive yg_shutdown(). */
   const yg_host *host;
   /* What the game asks the app for, said once at the start (stdio only; NULL or "": nothing): names
@@ -1560,6 +1567,7 @@ static struct {
   int drop_wanted, stopping, io_dead;
   /* the thread */
   int thread_up;
+  const yg_host *relay_host; /* stdio: the online library hears the app's lines and sends through ours */
 #ifdef _WIN32
   HANDLE thread, wake;
 #else
@@ -1765,6 +1773,7 @@ static void yg__drop_out(yg__out *o) {
   yg__unlock();
 }
 
+static void yg__relay_line(void *h, char *line, size_t len);
 #ifdef _WIN32
 /* A write the app does not read blocks here; yg_shutdown ends it with CancelSynchronousIo. */
 static int yg__stdout_write(const char *d, size_t n) {
@@ -1815,7 +1824,7 @@ static unsigned __stdcall yg__stdio_main(void *arg) {
       closed = 1;
       break;
     }
-    yg__lines_feed(&lines, buf, got, yg__post_line, NULL);
+    yg__lines_feed(&lines, buf, got, yg__g.relay_host ? yg__relay_line : yg__post_line, (void *)yg__g.relay_host);
   }
 #else
 /* One loop waits on stdin, stdout and the wake together, so an app that stops reading never blocks
@@ -1892,7 +1901,8 @@ static void *yg__stdio_main(void *arg) {
       closed = 1; /* end of stdin */
       break;
     }
-    yg__lines_feed(&lines, buf, (size_t)got, yg__post_line, NULL);
+    yg__lines_feed(&lines, buf, (size_t)got, yg__g.relay_host ? yg__relay_line : yg__post_line,
+                   (void *)yg__g.relay_host);
   }
   if (cur) yg__drop_out(cur); /* stopping: a line part-written is dropped (README) */
 #endif
@@ -2346,6 +2356,21 @@ static void yg__host_say(void *to, const char *line, size_t len) {
 /* A line from the app: the online library hears it first (h, or NULL). */
 static void yg__app_line(void *h, char *line, size_t len) {
   if (h) ((const yg_host *)h)->heard(((const yg_host *)h)->ctx, line, len);
+  yg__post_line(NULL, line, len);
+}
+
+/* Stdio with the online library relaying (yg_host relay): it hears each app line first, and the answers
+ * to its own requests (ids from YG__RELAY_ID) are its alone. */
+#define YG__RELAY_ID 0x100000000000LL
+static int yg__relay_out(void *to, const char *line, size_t len) {
+  (void)to;
+  return yg_write_line(line, len);
+}
+static void yg__relay_line(void *h, char *line, size_t len) {
+  yg__host parsed;
+  ((const yg_host *)h)->heard(((const yg_host *)h)->ctx, line, len);
+  yg__parse_host(line, len, &parsed);
+  if (parsed.kind == YG__HOST_ANSWER && parsed.id >= YG__RELAY_ID) return;
   yg__post_line(NULL, line, len);
 }
 
@@ -3766,6 +3791,12 @@ int yg_init(const yg_config *config) {
   yg__g.inited = 1;
   yg__unlock();
 
+  /* Started by the app: the online library (Find, its connections) talks to the app through this same
+   * stdio, so it uses the app's session and site and never signs in on its own. */
+  if (yg__g.transport == YG_TRANSPORT_STDIO && yg__g.cfg.host && yg__g.cfg.host->relay && yg__g.cfg.host->heard &&
+      yg__g.cfg.host->relay(yg__g.cfg.host->ctx, yg__g.cfg.staging, yg__relay_out, NULL) == 1)
+    yg__g.relay_host = yg__g.cfg.host;
+
   if (yg__g.transport != YG_TRANSPORT_NONE) {
     int ok;
 #ifdef _WIN32
@@ -3825,6 +3856,9 @@ void yg_shutdown(void) {
   if (yg__g.in_update) {
     yg__g.shutdown_wanted = 1; /* inside a callback: done when yg_update returns */
     return;
+  }
+  if (yg__g.relay_host) {
+    yg__g.relay_host->relay(yg__g.relay_host->ctx, yg__g.cfg.staging, NULL, NULL);
   }
   yg__lock();
   yg__g.stopping = 1;

@@ -45,14 +45,14 @@ bool PlayerKeys::valid(const json::Value& m) {
   return !profile.empty() && profile.size() <= 63 && std::all_of(profile.begin(), profile.end(), [](unsigned char c) { return c >= 32 && c <= 126; }) && unhex(session, publicKey, 32);
 }
 
-void PlayerKeys::load(const std::string& name, std::function<void(std::shared_ptr<Key>)> done) {
+void PlayerKeys::load(const std::string& name, std::function<void(std::shared_ptr<Key>)> done, bool create) {
   if (const auto it = keys_.find(name); it != keys_.end()) return done(it->second);
   std::string lockName = name;
   // Windows reserves backslashes in mutex names. Sharing a lock only serializes two unrelated keys.
   std::replace(lockName.begin(), lockName.end(), '\\', '/');
   auto held = platform_.lock(lockName);
   if (!held) {
-    loop_.after(25, [this, alive = alive_, name, done] { if (*alive) load(name, done); });
+    loop_.after(25, [this, alive = alive_, name, done, create] { if (*alive) load(name, done, create); });
     return;
   }
   // Read while holding the lock: a second process must adopt the seed the first just saved.
@@ -60,6 +60,7 @@ void PlayerKeys::load(const std::string& name, std::function<void(std::shared_pt
   uint8_t seed[32]{};
   if (!unhex(kept, seed, sizeof seed)) {
     wipe(kept);
+    if (!create) { crypto_wipe(seed, sizeof seed); return done(nullptr); }
     std::string random = platform_.random(sizeof seed);
     if (random.size() != sizeof seed) { wipe(random); crypto_wipe(seed, sizeof seed); return done(nullptr); }
     std::copy(random.begin(), random.end(), seed);
@@ -75,14 +76,28 @@ void PlayerKeys::load(const std::string& name, std::function<void(std::shared_pt
   done(key);
 }
 
-void PlayerKeys::seat(const std::string& slug, const json::Value& m, const std::string& account, Fetch fetch, Answered done, int64_t wait) {
-  if (!valid(m)) return done(Answer::bad("badRequest", "Expected a profile and a session public key."));
+// A separate guest key per test scope. Only the replay uploader can ask for this signature.
+// Never generate a replacement key on retry: it would not hold the original seat.
+void PlayerKeys::testReplay(const std::string& scope, const std::string& receipt, const std::string& digest,
+                            const std::string& name, std::function<void(std::string)> done) {
+  const auto message = "yougame test replay1" + std::string(1, '\0') + scope + '\0' + receipt + '\0' + digest + '\0' + name;
+  load(site_ + "/test-replay/" + scope, [message, done](std::shared_ptr<Key> key) {
+    done(key ? key->sign(message) : "");
+  }, false);
+}
+
+void PlayerKeys::seat(const std::string& slug, const json::Value& m, const std::string& account, Fetch fetch, Answered done,
+                      int64_t wait, const std::string& testScope) {
+  if (!valid(m) || (!testScope.empty() && !account.empty()))
+    return done(Answer::bad("badRequest", "Expected a profile and a session public key."));
   const std::string profile = *m.str("profile"), session = *m.str("session");
   const auto alive = alive_;
-  load(site_ + "/player/" + slug + "/" + profile + "/" + (account.empty() ? "guest" : account), [this, done, profile, session, alive, account, fetch, wait](std::shared_ptr<Key> key) {
+  const auto name = testScope.empty() ? site_ + "/player/" + slug + "/" + profile + "/" + (account.empty() ? "guest" : account)
+                                      : site_ + "/test-replay/" + testScope;
+  load(name, [this, done, profile, session, alive, account, fetch, wait, test = !testScope.empty()](std::shared_ptr<Key> key) {
     if (!key) return done(Answer::bad("unavailable", "Couldn't make a player key."));
     auto finished = std::make_shared<bool>(false);
-    const auto finish = [this, alive, finished, session, profile, key, done] {
+    const auto finish = [this, alive, finished, session, profile, key, done, test] {
       if (!*alive || *finished) return;
       *finished = true;
       const int64_t notAfter = now() + 12 * 3600;
@@ -94,7 +109,8 @@ void PlayerKeys::seat(const std::string& slug, const json::Value& m, const std::
       for (int i = 7; i >= 0; --i) message += static_cast<char>(notAfter >> (i * 8));
       Object out;
       out.str("player", hex(key->publicKey, sizeof key->publicKey)).num("notAfter", notAfter).str("delegation", key->sign(message));
-      if (key->until > now() + 86400) out.str("voucher", key->voucher);
+      if (test) out.flag("testReplaySeat", true);
+      else if (key->until > now() + 86400) out.str("voucher", key->voucher);
       done(Answer::good(out.text()));
     };
     if (account.empty() || key->until > now() + 15 * 86400 || wait <= 0) return finish();

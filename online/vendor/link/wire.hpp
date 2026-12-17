@@ -18,6 +18,9 @@ constexpr uint8_t WIRE_MAGIC = 0xD7;  // never a STUN (0x00/0x01) or ChannelData
 
 // Byte 1 of a sealed datagram.
 enum class Kind : uint8_t { Data = 1, Confirm = 2, Ping = 3, Pong = 4, Bye = 5 };
+// A bye's one sealed payload byte: why the sender closed. Any other value (or none, from older
+// helpers) reads as BYE_LEFT.
+constexpr uint8_t BYE_LEFT = 0, BYE_ROOM_CLOSED = 1;
 
 using Key = std::array<uint8_t, 32>;
 using PublicKey = std::array<uint8_t, 32>;

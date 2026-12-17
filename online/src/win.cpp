@@ -1,4 +1,5 @@
 #include "win.hpp"
+#include "replays.hpp"
 #include <fstream>
 #include <filesystem>
 
@@ -8,6 +9,7 @@
 #include <wincred.h>
 #include <bcrypt.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <objbase.h>
 
 #include <algorithm>
@@ -21,9 +23,205 @@
 #include <mutex>
 #include <thread>
 
+#include "agent_test.hpp"
 #include "embed.hpp"
 #include "ring.hpp"
 
+namespace ygonline {
+namespace {
+struct ReplayHandle {
+  HANDLE h = INVALID_HANDLE_VALUE;
+  explicit ReplayHandle(HANDLE value = INVALID_HANDLE_VALUE) : h(value) {}
+  ~ReplayHandle() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+  ReplayHandle(const ReplayHandle&) = delete;
+  ReplayHandle& operator=(const ReplayHandle&) = delete;
+};
+// Create/open with an extended-length drive path too, before we have a
+// handle for GetFinalPathNameByHandleW. Keep the same local-only rule.
+std::wstring replayPath(const std::string& dir) {
+  if (dir.find('\0') != std::string::npos) return {};
+  auto path = std::filesystem::u8path(dir).lexically_normal().make_preferred().wstring();
+  if (path.compare(0, 4, L"\\\\?\\") == 0) path.erase(0, 4);
+  if (path.size() < 3 || path[1] != L':' || path[2] != L'\\' ||
+      !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'))) return {};
+  return L"\\\\?\\" + path;
+}
+std::wstring replayFinalPath(HANDLE h) {
+  std::wstring p(32768, L'\0');
+  const DWORD n = GetFinalPathNameByHandleW(h, p.data(), DWORD(p.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (!n || n >= p.size()) return {};
+  p.resize(n);
+  // Local drive paths only, like the app's handle-path proof; never UNC/device paths.
+  if (p.size() < 7 || p.compare(0, 4, L"\\\\?\\") || p[5] != L':' || p[6] != L'\\') return {};
+  return p;
+}
+bool replayPathSame(const std::wstring& a, const std::wstring& b) {
+  return a.size() == b.size() && CompareStringOrdinal(a.data(), int(a.size()), b.data(), int(b.size()), TRUE) == CSTR_EQUAL;
+}
+struct ReplayDir {
+  std::vector<std::unique_ptr<ReplayHandle>> held;
+  std::wstring path;
+  bool refused = false;
+  ReplayDir(const std::string& data, const std::string& folder) {
+    if (data.empty() || data.find('\0') != std::string::npos) { refused = true; return; }
+    const auto root = replayPath(data);
+    if (root.empty()) { refused = true; return; }
+    // No FILE_SHARE_DELETE: the pinned root and every child folder cannot be replaced during an operation.
+    auto h = std::make_unique<ReplayHandle>(CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (h->h == INVALID_HANDLE_VALUE) return;
+    path = replayFinalPath(h->h);
+    if (path.empty()) { refused = true; return; }
+    held.push_back(std::move(h));
+    for (size_t at = 0; at <= folder.size();) {
+      const auto end = std::min(folder.find('/', at), folder.size());
+      const auto name = folder.substr(at, end - at);
+      if (name.empty() || name == "." || name == ".." || name.find_first_of("\\:") != std::string::npos || name.find('\0') != std::string::npos) { refused = true; return; }
+      if (path.back() != L'\\') path += L'\\';
+      path += std::filesystem::u8path(name).wstring();
+      auto child = std::make_unique<ReplayHandle>(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      if (child->h == INVALID_HANDLE_VALUE) return;
+      BY_HANDLE_FILE_INFORMATION info{};
+      if (!GetFileInformationByHandle(child->h, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+          (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !replayPathSame(replayFinalPath(child->h), path)) {
+        refused = true; return;
+      }
+      held.push_back(std::move(child)); at = end + 1;
+    }
+  }
+  bool ok() const { return !refused && held.size() >= 2 && replayPathSame(replayFinalPath(held.back()->h), path); }
+};
+uint64_t replayTime(FILETIME t) { return uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime; }
+bool replayStat(HANDLE h, const std::string& name, ReplayFile& out) {
+  BY_HANDLE_FILE_INFORMATION s{};
+  if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &s) ||
+      (s.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+  out.plain = s.nNumberOfLinks == 1;
+  out.name = name;
+  out.id = std::to_string(s.dwVolumeSerialNumber) + ":" + std::to_string(uint64_t(s.nFileIndexHigh) << 32 | s.nFileIndexLow);
+  out.size = uint64_t(s.nFileSizeHigh) << 32 | s.nFileSizeLow;
+  out.modified = replayTime(s.ftLastWriteTime);
+  if (out.modified / 10000 >= 11644473600000ULL) out.written = int64_t(out.modified / 10000 - 11644473600000ULL);
+  const auto birth = replayTime(s.ftCreationTime) / 10000;
+  out.birth = birth >= 11644473600000ULL ? int64_t(birth - 11644473600000ULL) : 0;
+  out.id += ":" + std::to_string(replayTime(s.ftCreationTime));
+  return true;
+}
+bool replaySame(const ReplayFile& a, const ReplayFile& b) { return a.id == b.id && a.size == b.size && a.modified == b.modified; }
+bool replayBase(const std::string& name) {
+  return !name.empty() && name != "." && name != ".." && name.find_first_of("/\\:") == std::string::npos && name.find('\0') == std::string::npos;
+}
+}
+ReplayScan scanReplayFiles(const std::string& data, const std::string& folder, const ReplayExpired& expired) {
+  ReplayScan out;
+  ReplayDir dir(data, folder); out.refused = dir.refused;
+  if (!dir.ok()) return out;
+  WIN32_FIND_DATAW entry{};
+  const HANDLE find = FindFirstFileW((dir.path + L"\\*").c_str(), &entry);
+  if (find == INVALID_HANDLE_VALUE) { out.available = GetLastError() == ERROR_FILE_NOT_FOUND; return out; }
+  size_t count = 0;
+  bool more = true;
+  while (more) {
+    if (expired && expired()) { FindClose(find); return {}; }
+    if (++count > 20000) { out.refused = true; break; }
+    const std::string name = std::filesystem::path(entry.cFileName).u8string();
+    if (replayBase(name) && !(entry.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+      const auto path = dir.path + L"\\" + entry.cFileName;
+      ReplayHandle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      ReplayFile st;
+      if (file.h != INVALID_HANDLE_VALUE && replayStat(file.h, name, st) && replayPathSame(replayFinalPath(file.h), path))
+        out.files.push_back(std::move(st));
+      else out.inaccessible.push_back(name);
+    }
+    more = FindNextFileW(find, &entry) != 0;
+  }
+  const bool whole = !more && GetLastError() == ERROR_NO_MORE_FILES;
+  FindClose(find);
+  out.available = whole && !out.refused && dir.ok();
+  if (!out.available) out.files.clear();
+  return out;
+}
+bool readReplayFile(const std::string& data, const std::string& folder, const ReplayFile& expected, std::string& bytes, const ReplayExpired& expired) {
+  bytes.clear();
+  if (!replayBase(expected.name) || !finishedFits(recordFileName(expected.name), expected.size)) return false;
+  ReplayDir dir(data, folder);
+  if (!dir.ok()) return false;
+  const auto path = dir.path + L"\\" + std::filesystem::u8path(expected.name).wstring();
+  ReplayHandle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+  ReplayFile st;
+  if (file.h == INVALID_HANDLE_VALUE || !replayStat(file.h, expected.name, st) || !st.plain || !replaySame(st, expected) || !replayPathSame(replayFinalPath(file.h), path)) return false;
+  std::string out(size_t(st.size), '\0');
+  size_t at = 0;
+  while (at < out.size()) {
+    DWORD n = 0;
+    if (expired && expired()) return false;
+    if (!ReadFile(file.h, out.data() + at, DWORD(std::min<size_t>(out.size() - at, 256 * 1024)), &n, nullptr) || !n) return false;
+    at += n;
+  }
+  if (!replayStat(file.h, expected.name, st) || !st.plain || !replaySame(st, expected)) return false;
+  bytes = std::move(out); return true;
+}
+bool removeReplayFile(const std::string& data, const std::string& folder, const ReplayFile& expected) {
+  if (!replayBase(expected.name)) return false;
+  ReplayDir dir(data, folder);
+  if (!dir.ok()) return false;
+  const auto path = dir.path + L"\\" + std::filesystem::u8path(expected.name).wstring();
+  ReplayHandle file(CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  ReplayFile st;
+  if (file.h == INVALID_HANDLE_VALUE || !replayStat(file.h, expected.name, st) || !st.plain || !replaySame(st, expected) || !replayPathSame(replayFinalPath(file.h), path)) return false;
+  FILE_DISPOSITION_INFO disposition{}; disposition.DeleteFile = TRUE;
+  return SetFileInformationByHandle(file.h, FileDispositionInfo, &disposition, sizeof disposition) != 0;
+}
+ReplayJournalFile openReplayJournal(const std::string& dir, const std::string& key) {
+  if (dir.empty() || key.size() != 64 || key.find_first_not_of("0123456789abcdef") != std::string::npos) return {};
+  const auto path = replayPath(dir);
+  if (path.empty()) return {};
+  CreateDirectoryW(path.c_str(), nullptr);
+  auto root = std::make_shared<ReplayHandle>(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(root->h, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
+  const auto base = replayFinalPath(root->h);
+  if (base.empty()) return {};
+  const auto name = base + L"\\" + std::wstring(key.begin(), key.end()) + L".replays.json";
+  auto lock = std::make_shared<ReplayHandle>(CreateFileW((name + L".lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+    0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  ReplayJournalFile file;
+  if (lock->h == INVALID_HANDLE_VALUE) { file.busy = GetLastError() == ERROR_SHARING_VIOLATION; return file; }
+  ReplayHandle in(CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (in.h == INVALID_HANDLE_VALUE) {
+    if (GetLastError() != ERROR_FILE_NOT_FOUND) return {};
+  } else {
+    ReplayFile st;
+    if (!replayStat(in.h, "", st) || !st.plain || st.size > file.limit) return {};
+    file.text.resize(size_t(st.size));
+    DWORD got = 0;
+    if (!ReadFile(in.h, file.text.data(), DWORD(st.size), &got, nullptr) || got != st.size) return {};
+  }
+  file.replace = [root, lock, name](const std::string& text) {
+    const auto temp = name + L".tmp";
+    DeleteFileW(temp.c_str());
+    ReplayHandle out(CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (out.h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    const bool whole = WriteFile(out.h, text.data(), DWORD(text.size()), &wrote, nullptr) && wrote == text.size();
+    const bool closed = CloseHandle(out.h) != 0;
+    out.h = INVALID_HANDLE_VALUE;
+    if (whole && closed && MoveFileExW(temp.c_str(), name.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    DeleteFileW(temp.c_str());
+    return false;
+  };
+  return file;
+}
+} // namespace ygonline
+
+#ifndef YGONLINE_REPLAY_FILES_ONLY
 namespace {
 using namespace ygonline;
 constexpr size_t LIMIT = 1024 * 1024;
@@ -80,9 +278,13 @@ struct Internet {
 // Closing the request interrupts synchronous WinHTTP even if a peer keeps trickling bytes.
 class Deadline {
 public:
-  explicit Deadline(HINTERNET handle) : handle_(handle), timer_([this] {
+  explicit Deadline(HINTERNET handle, std::shared_ptr<std::atomic<bool>> cancelled = {})
+      : handle_(handle), timer_([this, cancelled] {
     std::unique_lock lock(m_);
-    if (!cv_.wait_for(lock, std::chrono::seconds(30), [this] { return done_; })) {
+    const auto until = Clock::now() + std::chrono::seconds(30);
+    while (!done_ && Clock::now() < until && (!cancelled || !*cancelled))
+      cv_.wait_until(lock, cancelled ? std::min(until, Clock::now() + std::chrono::milliseconds(100)) : until);
+    if (!done_) {
       expired_ = true;
       if (handle_) WinHttpCloseHandle(handle_);
       handle_ = nullptr;
@@ -119,9 +321,19 @@ struct Request {
   Internet session, connection;
   HINTERNET handle = nullptr;  // Deadline owns this handle as soon as prepare succeeds.
   bool prepare(const Url& url, const wchar_t* method, bool persistent = false) {
-    // Agents' test runs carry the app's own test mark, so the site queues them apart from players.
-    const bool agent = GetEnvironmentVariableW(L"YOUGAME_TEST_LABEL", nullptr, 0) > 0;
-    session.value = WinHttpOpen(agent ? L"YouGameOnline/1 YouGameAgentTest/1" : L"YouGameOnline/1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    // Agents' test runs carry the app's own test mark and their run's pool tag (agent_test.hpp onlineUserAgent).
+    static const std::wstring agent = [] {
+      const auto env = [](const char* name) {
+        char value[64] = {};
+        const DWORD n = GetEnvironmentVariableA(name, value, sizeof value);
+        // Too long for `value`: n is the size it needs. Kept as that many '?', set but never a valid tag.
+        return n < sizeof value ? std::string(value, n) : std::string(n, '?');
+      };
+      const std::string label = env("YOUGAME_TEST_LABEL"), pool = env("YOUGAME_TEST_POOL");
+      const std::string ua = onlineUserAgent(label.c_str(), pool.c_str());
+      return std::wstring(ua.begin(), ua.end());
+    }();
+    session.value = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session.value ||
         !WinHttpSetTimeouts(session.value, 10000, 10000, 30000, persistent ? 0 : 30000)) return false;
@@ -150,15 +362,17 @@ HttpReply fetch(const HttpRequest& input) {
       input.method.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") != std::string::npos ||
       input.type.find_first_of("\r\n") != std::string::npos ||
       input.bearer.find_first_of("\r\n") != std::string::npos ||
-      input.bearer.find('\0') != std::string::npos || input.type.find('\0') != std::string::npos) return out;
+      input.bearer.find('\0') != std::string::npos || input.type.find('\0') != std::string::npos ||
+      !headersOk(input.headers)) return out;
   Request request;
   const auto method = wide(input.method);
   if (!request.prepare(url, method.c_str())) return out;
-  Deadline deadline(request.handle);
+  Deadline deadline(request.handle, input.cancelled);
   std::wstring headers;
   if (!input.type.empty()) headers += L"Content-Type: " + wide(input.type) + L"\r\n";
   if (!input.bearer.empty()) headers += L"Authorization: Bearer " + wide(input.bearer) + L"\r\n";
-  const bool sent = WinHttpSendRequest(request.handle, headers.c_str(), DWORD(headers.size()),
+  for (const auto& [name, value] : input.headers) headers += wide(name) + L": " + wide(value) + L"\r\n";
+  const bool sent = (!input.cancelled || !*input.cancelled) && WinHttpSendRequest(request.handle, headers.c_str(), DWORD(headers.size()),
       input.body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(input.body.data()),
       DWORD(input.body.size()), DWORD(input.body.size()), 0) != 0;
   if (!headers.empty()) SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
@@ -236,6 +450,8 @@ struct SocketState : std::enable_shared_from_this<SocketState> {
   Clock::time_point closeAt{};
   std::deque<std::string> queue;
   size_t waiting = 0, maximum;
+  std::wstring extra;  // more upgrade header lines, each ending in \r\n; set before read
+  bool usable = true;  // false: a header can't be sent, so it fails without connecting
 
   SocketState(std::shared_ptr<Dispatch> d, size_t limit, WsHandlers on)
       : dispatch(std::move(d)), callbacks(std::move(on)), maximum(limit) {}
@@ -345,7 +561,7 @@ struct SocketState : std::enable_shared_from_this<SocketState> {
       timer = std::thread([self = shared_from_this()] { self->watch(); });
       auto receive = [&] {
         Url url;
-        if (!url.parse(address, true) || !request.prepare(url, L"GET", true)) return;
+        if (!usable || !url.parse(address, true) || !request.prepare(url, L"GET", true)) return;
         {
           auto deadline = std::make_shared<Deadline>(request.handle);
           {
@@ -354,8 +570,21 @@ struct SocketState : std::enable_shared_from_this<SocketState> {
             if (finished) return;
           }
           if (!WinHttpSetOption(request.handle, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) ||
-              !WinHttpSendRequest(request.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA,
-                                  0, 0, 0) || !WinHttpReceiveResponse(request.handle, nullptr)) return;
+              !WinHttpSendRequest(request.handle, extra.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : extra.c_str(),
+                                  extra.empty() ? 0 : DWORD(extra.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+              !WinHttpReceiveResponse(request.handle, nullptr)) return;
+          DWORD status = 0, size = sizeof status;
+          if (WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                  WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) &&
+              status >= 200 && status <= 599) {  // answered with a status instead: tell the game what it said
+            std::string body;
+            char buffer[4096];
+            DWORD got = 0;
+            while (body.size() < sizeof buffer && WinHttpReadData(request.handle, buffer, DWORD(sizeof buffer - body.size()), &got) && got)
+              body.append(buffer, got);
+            deliver([status, body = std::move(body)](WsHandlers& on) { auto callback = on.refused; if (callback) callback(int(status), body); });
+            return;
+          }
           HINTERNET upgraded = WinHttpWebSocketCompleteUpgrade(request.handle, 0);
           if (!upgraded) return;
           std::lock_guard lock(mutex);
@@ -496,7 +725,12 @@ public:
     }).detach();
   }
   std::unique_ptr<Ws> connect(const std::string& url, size_t maximum, WsHandlers on) override {
+    return connectWith(url, maximum, std::move(on), {});
+  }
+  std::unique_ptr<Ws> connectWith(const std::string& url, size_t maximum, WsHandlers on, const Headers& headers) override {
     auto state = std::make_shared<SocketState>(dispatch_, maximum, std::move(on));
+    for (const auto& [name, value] : headers) state->extra += wide(name) + L": " + wide(value) + L"\r\n";
+    state->usable = headersOk(headers);
     auto socket = std::make_unique<WinSocket>(state);
     sockets_.erase(std::remove_if(sockets_.begin(), sockets_.end(), [](const auto& one) { return one.expired(); }), sockets_.end());
     sockets_.push_back(state);
@@ -571,6 +805,31 @@ public:
     std::string text(65537,'\0'); file.read(text.data(),std::streamsize(text.size()));
     if (file.gcount()>65536) return "{}";
     text.resize(size_t(file.gcount())); return text;
+  }
+  std::string replayDataDir(const std::string& overrideDir) override {
+    wchar_t path[32768];
+    const DWORD n = GetModuleFileNameW(nullptr, path, DWORD(std::size(path)));
+    if (!n || n >= std::size(path)) return {};
+    const auto exe = std::filesystem::path(path).parent_path().u8string();
+    wchar_t data[32768];
+    const DWORD count = GetEnvironmentVariableW(L"YOUGAME_DATA", data, DWORD(std::size(data)));
+    if (count >= std::size(data)) return {};
+    return replayRoot(exe, count ? std::filesystem::path(data).u8string() : "", overrideDir);
+  }
+  ReplayScan scanReplays(const std::string& d, const std::string& f, const ReplayExpired& expired) override { return scanReplayFiles(d, f, expired); }
+  bool readReplay(const std::string& d, const std::string& f, const ReplayFile& s, std::string& b, const ReplayExpired& expired) override { return readReplayFile(d, f, s, b, expired); }
+  bool removeReplay(const std::string& d, const std::string& f, const ReplayFile& s) override { return removeReplayFile(d, f, s); }
+  ReplayJournalFile replayJournal(const std::string& key) override {
+    if (GetEnvironmentVariableW(L"YOUGAME_DATA", nullptr, 0)) {
+      const auto root = replayDataDir("");
+      return root.empty() ? ReplayJournalFile{} : openReplayJournal(root + "/.yougame-online", key);
+    }
+    return replayWatch(key);
+  }
+  ReplayJournalFile replayWatch(const std::string& key) override {
+    wchar_t state[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, state))) return {};
+    return openReplayJournal((std::filesystem::path(state) / L"yougame-online").u8string(), key);
   }
   std::string programSha256() override {
     std::wstring path(512, L'\0');
@@ -690,4 +949,5 @@ std::unique_ptr<ygonline::Platform> makePlatform(
     ygonline::Loop& loop, std::function<void(const std::string&)> log) {
   return std::make_unique<WinPlatform>(loop, std::move(log));
 }
-#endif
+#endif // YGONLINE_REPLAY_FILES_ONLY
+#endif // _WIN32

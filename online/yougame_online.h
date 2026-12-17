@@ -46,6 +46,10 @@
  * and deletes them (data dir: "omc_data_dir" in yougame-native.json, else $OMC_DATA_DIR). */
 /* find()'s modes. Anything else fails at once (FAILED, and the log names the mode), with no sign-in.
  *   QUEUE  "{}" (or {"mode":"ranked"|"unranked","ranked":true|false}): matchmaking;
+ *          {"ask_sign_in":false} returns signed-out failures without opening a browser.
+ *          {"guest":true} (or "guest": true in yougame-native.json): a guest search of the shared pool, no YouGame
+ *          account and no sign-in: POST /api/omc/queue signed by the search's session key, then the same queue,
+ *          proposal, accept and go. Needs omc_fingerprint; takes "channel" and "own_mm". A refusal is FAILED at once.
  *   FRIEND {"name":"Ada"}: both players name each other;  ROOM {"room":"abcdef"}: join that room;
  *   INVITE "{}": the app's friend picker (needs the YouGame app). */
 #define YG_MATCH_MODE_QUEUE "queue"
@@ -55,7 +59,7 @@
 enum { YG_MATCH_NOTHING = 0, YG_MATCH_STATUS = 1, YG_MATCH_READY = 2, YG_MATCH_FAILED = 3 };
 typedef struct yg_match_event {
   int kind;
-  char phase[16];   /* idle, signing_in, queue, room, matched */
+  char phase[16];   /* idle, signing_in, queue, proposed, room, matched */
   char text[512];   /* UTF-8, NUL-terminated */
   size_t ticket_len;
   char ticket[8192]; /* YG_MATCH_READY: NAME=value lines, not NUL-terminated */
@@ -71,9 +75,14 @@ typedef struct yg_match_api {
   void (*match_over)(void);
   /* Version 2; NULL from an older library. link_out: an omc_link (or any {ctx, send, read, done}). */
   int (*next)(yg_match_event *ev, void *link_out);
+  /* Version 3; NULL from an older library. A game whose own matchmaker searches beside this queue (the
+   * dual queue: the first proposal pauses the other queue) holds it: 1 pauses the queue ticket (it keeps its
+   * place and gets no proposal), 0 resumes it. While this queue's own proposal is pending, status/next report
+   * phase "proposed"; one that falls through goes back to "queue". */
+  void (*hold)(int paused);
 } yg_match_api;
 
-/* Both entry points resolve the identical library, from the game's folder only. Never unload:
+/* All entry points resolve the identical library, from the game's folder only. Never unload:
  * a driver's link may outlive a header/host session. */
 static inline void *yg_online_symbol(const char *name) {
 #ifdef _WIN32
@@ -110,6 +119,16 @@ static inline void *yg_online_symbol(const char *name) {
 #endif
   { void *symbol = NULL; memcpy(&symbol, &entry, sizeof symbol); return symbol; }
 }
+/* Optional absolute UTF-8 replay data root, before yg_init. A replays_dir in the
+ * native config still wins. Older libraries use their normal default. */
+static inline void yg_online_replay_root(const char *path) {
+  typedef void (*set_root)(const char *);
+  set_root call;
+  void *entry = yg_online_symbol("yougame_online_replay_root");
+  if (!entry) return;
+  memcpy(&call, &entry, sizeof call);
+  call(path);
+}
 static inline const yg_host *yg_online_host(void) {
   typedef const yg_host *(*yg_online_entry)(int version);
   yg_online_entry call;
@@ -118,11 +137,16 @@ static inline const yg_host *yg_online_host(void) {
   const yg_host *host;
   if (!entry) return NULL;
   memcpy(&call, &entry, sizeof call);
-  host = call(2);
+  host = call(3);
   if (host) return host;
-  host = call(1); /* an older library: its yg_host ends at close */
-  if (!host) return NULL;
   memset(&older, 0, sizeof older);
+  host = call(2); /* an older library: its yg_host ends at connects (no stdio relay) */
+  if (host) {
+    memcpy(&older, host, offsetof(yg_host, relay));
+    return &older;
+  }
+  host = call(1); /* older still: its yg_host ends at close */
+  if (!host) return NULL;
   memcpy(&older, host, offsetof(yg_host, heard));
   return &older;
 }
@@ -134,11 +158,16 @@ static inline const yg_match_api *yg_online_match(void) {
   static yg_match_api older;
   const yg_match_api *api;
   memcpy(&call, &entry, sizeof call);
-  api = call(2);
+  api = call(3);
   if (api) return api;
-  api = call(1); /* an older library: its table ends at match_over */
-  if (!api) return NULL;
   memset(&older, 0, sizeof older);
+  api = call(2); /* an older library: its table ends at next */
+  if (api) {
+    memcpy(&older, api, offsetof(yg_match_api, hold));
+    return &older;
+  }
+  api = call(1); /* older still: its table ends at match_over */
+  if (!api) return NULL;
   memcpy(&older, api, offsetof(yg_match_api, next));
   return &older;
 }

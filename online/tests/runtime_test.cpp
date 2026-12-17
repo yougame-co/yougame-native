@@ -6,7 +6,9 @@
 #undef main
 #include "../src/online.cpp"
 
-std::unique_ptr<ygonline::Platform> makePlatform(ygonline::Loop&,std::function<void(const std::string&)>) {return {};}
+std::unique_ptr<ygonline::Platform> makePlatform(ygonline::Loop&,std::function<void(const std::string&)>) {
+  return std::make_unique<Site>("alice");
+}
 namespace {
 struct DelayedSite:Site {
   using Site::Site;
@@ -21,7 +23,8 @@ struct DelayedSite:Site {
 std::shared_ptr<Session> fixture(MatchConfig cfg={},std::unique_ptr<Platform> platform={}) {
   auto s=std::make_shared<Session>();s->platform=platform?std::move(platform):std::make_unique<Site>("alice");s->config=cfg;s->makeHost(cfg);
   s->match=std::make_unique<Match>(s->loop,*s->platform,cfg,[p=s.get()](const std::string& line){p->outgoing.push_back(line);return true;});
-  s->privateHost={s.get(),privateOpen,privateWrite,privateClose,privateHeard,privateConnects};
+  s->match->localSend=[p=s.get()](const std::string& text){p->localLine(text);return true;};
+  s->privateHost={s.get(),privateOpen,privateWrite,privateClose,privateHeard,privateConnects,nullptr};
   *current=s;return s;
 }
 void gameSay(void*,const char*,size_t) {}
@@ -39,6 +42,14 @@ void retiredCallbacks() {
   s->host->line("yg {\"id\":3,\"type\":\"signIn\"}");assert(site->waiting.size()==1);
   s->route(cfg);s->loop.turn();assert(s->retired.empty());
   const auto before=site->requests.size();site->flush();assert(site->requests.size()==before+1); // no device request from the dead Host
+  // A durable receipt request can outlive a retired Host too.
+  site->path="/api/results/receipts";
+  s->host->line("yg {\"id\":5,\"type\":\"matchReceipt\",\"receipt\":\"00\"}");
+  assert(site->waiting.size()==1);
+  s->match->receipt("final");
+  assert(site->waiting.size()==2 && site->waiting.back().first.body=="final"); // no SDK pump
+  auto changed=s->routed;changed.staging=!changed.staging;s->route(changed);s->loop.turn();
+  assert(s->retired.empty());site->flush();
   *current={};s->loop.clear();
   Clock clock;Site fake("alice");auto h=std::make_unique<Host>(clock,fake,true,[](const std::string&){});
   h->line(hello);h->line("yg {\"id\":4,\"type\":\"signIn\"}");h->end();h.reset();
@@ -46,6 +57,10 @@ void retiredCallbacks() {
 }
 void routing() {
   auto s=fixture();auto* original=s->host.get();
+  const std::string receipt="yg {\"id\":7,\"type\":\"matchReceipt\",\"receipt\":\"00\"}";
+  assert(!s->own && !s->privateOwn);
+  assert(connects(nullptr,receipt.data(),receipt.size())==1);
+  assert(privateConnects(s.get(),receipt.data(),receipt.size())==1);
   auto& site=static_cast<Site&>(*s->platform);
   site.secrets["https://yougame.co/game"]=R"({"refresh":"fixture","client":"fixture","id":"u-alice","name":"alice"})";
   std::vector<std::string> replies;
@@ -107,19 +122,95 @@ void unknownMode() {
   assert(knownMode(YG_MATCH_MODE_INVITE) && !knownMode("1v1") && !knownMode("") && !knownMode("Queue"));
   *current={};s->loop.clear();
 }
+void appInvite(bool launchRoom) {
+  MatchConfig cfg; cfg.slug="game"; auto s=fixture(cfg); apiEnabled=true;
+  std::vector<std::string> lines;
+  relay(nullptr,0,[](void* out,const char* data,size_t len) {
+    static_cast<std::vector<std::string>*>(out)->emplace_back(data,len); return 0;
+  },&lines);
+  const std::string hello=launchRoom ?
+    R"(yg {"re":1,"ok":true,"result":{"netBroker":{"mode":"internet"},"app":true,"room":"abcdef"}})" :
+    R"(yg {"re":1,"ok":true,"result":{"netBroker":{"mode":"internet"},"app":true}})";
+  const std::string join=R"(yg {"push":{"type":"join","room":"abcdef"}})";
+  heard(nullptr,hello.data(),hello.size());
+  if (!launchRoom) heard(nullptr,join.data(),join.size());
+  s->loop.turn(); s->pump();
+  assert(s->relayed && !s->client && lines.size()==1);
+  const auto request=value(lines.front().substr(3));
+  assert(str(request,"type")=="mpFriendRoom" && str(request,"room")=="abcdef");
+  s->match->cancel();
+  heard(nullptr,hello.data(),hello.size()); s->loop.turn(); s->pump();
+  assert(lines.size()==1); // cached hello never resurrects a cancelled invitation
+  heard(nullptr,join.data(),join.size()); s->loop.turn(); s->pump();
+  assert(lines.size()==2); // a new explicit join still works
+  *current={}; relay(nullptr,0,nullptr,nullptr); s->loop.clear();
+}
+void firstInvitation() {
+  apiEnabled=true;
+  std::promise<std::string> message;
+  auto result=message.get_future();
+  relay(nullptr,0,[](void* out,const char* bytes,size_t n) {
+    static_cast<std::promise<std::string>*>(out)->set_value(std::string(bytes,n)); return 0;
+  },&message);
+  const std::string hello=R"(yg {"re":1,"ok":true,"result":{"game":{"slug":"game"},"netBroker":{"mode":"internet"},"app":true}})";
+  heard(nullptr,hello.data(),hello.size());
+  assert(!get()); // no worker for the ordinary launch hello
+  const std::string join=R"(yg {"push":{"type":"join","room":"abcdef"}})";
+  heard(nullptr,join.data(),join.size());
+  assert(result.wait_for(std::chrono::seconds(3))==std::future_status::ready);
+  const auto request=value(result.get().substr(3));
+  assert(str(request,"type")=="mpFriendRoom" && str(request,"room")=="abcdef");
+  relay(nullptr,0,nullptr,nullptr);
+  close(nullptr);
+}
+void relayReceiptShutdown() {
+  for (bool queued : {false,true}) {
+    yg_config cfg{}; cfg.game_slug=""; cfg.log=[](void*,int,const char*){};
+    assert(yg_init(&cfg)==0 && !yg__g.thread_up);
+    auto s=fixture();
+    auto& site=static_cast<Site&>(*s->platform);
+    site.failUploads=true;
+    assert(relay(nullptr,0,[](void*,const char*,size_t){assert(false);return 1;},nullptr)==1);
+    yg__g.relay_host=&HOST;
+    s->relayed=true;
+    s->loop.turn();
+    MATCH.receipt("last",4);
+    if (queued) {
+      s->loop.turn();
+      assert(s->outgoing.size()==1 && !site.uploadAttempts);
+    }
+    // No pump in between. Stdio shutdown only calls relay(NULL), never host.close.
+    std::thread worker([s]{ s->loop.run(); s->stopped.set_value(); });
+    yg_shutdown();
+    worker.join();
+    assert(!relayUp() && !get() && site.uploadAttempts==1 && site.journal.size()==2);
+    assert(site.requests.back().body=="last");
+    s->loop.clear(); shuttingDown=false; // normally reset by ensure's worker
+  }
+}
 void shutdown() {
-  auto s=fixture();std::weak_ptr<Session> weak=s;
-  s->thread=std::thread([p=s.get()]{p->loop.after(60000,[keep=get()]{});p->loop.run();});s.reset();
-  // end stops during a turn, leaving these Session captures queued after the final batch swap.
-  auto held=get();held->loop.post([p=held.get()]{p->loop.post([keep=get()]{});});held.reset();
-  close(nullptr);assert(weak.expired());
+  yougame_online_replay_root("first");
+  auto s=ensure();assert(s);std::weak_ptr<Session> weak=s;
+  yougame_online_replay_root("late");
+  assert(s->platform->replayBase=="first");
+  // Exercise the real worker. Pending timers and tasks must release their
+  // Session captures even when close stops the loop during the first turn.
+  s->loop.post([s]{
+    s->loop.after(60000,[keep=s]{});
+    s->loop.post([keep=s]{});
+  });
+  s.reset();
+  close(nullptr);
+  // The worker can drop its own reference just after signalling completion.
+  for (int i=0; !weak.expired() && i<100; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  assert(weak.expired() && !shuttingDown);
 }
 void runtime(bool app) {
   Session s;apiEnabled=true; // this game called yougame_online_match()
   auto site=std::make_unique<Site>("alice");auto* fake=site.get();
   fake->secrets["https://staging.yougame.co/game"]=R"({"refresh":"fixture","client":"fixture","id":"u-alice","name":"alice"})";
   s.platform=std::move(site);s.config.slug="game";s.config.version="v1";s.config.staging=true;
-  s.privateHost={&s,privateOpen,privateWrite,privateClose,privateHeard,privateConnects};
+  s.privateHost={&s,privateOpen,privateWrite,privateClose,privateHeard,privateConnects,nullptr};
   s.makeHost(s.config);
   s.match=std::make_unique<Match>(s.loop,*s.platform,s.config,[&](const std::string& line){s.outgoing.push_back(line);return true;});
   std::vector<std::string> heardByGame;
@@ -173,4 +264,4 @@ void untouchedWithoutApi() { // a game that never called yougame_online_match() 
   char text[1024];assert(s.match->status(text,sizeof text)>0 && str(value(text),"phase")!="room");
   assert(s.outgoing.empty() && heard.size()==1);
 }
-int main() {untouchedWithoutApi();runtime(false);runtime(true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();shutdown();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}
+int main() {untouchedWithoutApi();runtime(false);runtime(true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();shutdown();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}

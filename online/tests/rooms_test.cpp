@@ -1122,6 +1122,28 @@ void compatibility() {
   fingerprint("close", f.events("direct", "close").front());
 }
 } // namespace
+void replayRooms() {
+  Fixture f;
+  assert(f.rooms.recordRoom().code.empty());
+  f.open("alice", true); // queue is never a replay room
+  assert(f.rooms.recordRoom().code.empty());
+  const auto conn = f.open();
+  assert(f.rooms.recordRoom().code == "abcdef" && !f.rooms.recordRoom().over);
+  assert(f.ask("netClose", value(Object().num("conn", conn).text())).ok);
+  assert(f.rooms.recordRoom().code == "abcdef" && f.rooms.recordRoom().over);
+  f.loop.advance(900000);
+  assert(f.rooms.recordRoom().code == "abcdef");
+  f.loop.advance(1);
+  assert(f.rooms.recordRoom().code.empty());
+  f.open("alice", false, R"({"c":"ghijkl","exp":3000})");
+  assert(f.rooms.recordRoom().code == "ghijkl" && !f.rooms.recordRoom().over);
+  f.wire()->drop(); f.loop.pump();
+  assert(f.rooms.recordRoom().code == "ghijkl" && !f.rooms.recordRoom().over); // reconnect is not match end
+  f.open("alice", false, R"({"c":"mnopqr","exp":3000})");
+  assert(f.rooms.recordRoom().code == "mnopqr" && !f.rooms.recordRoom().over);
+  f.rooms.end();
+  assert(f.rooms.recordRoom().code == "mnopqr" && f.rooms.recordRoom().over);
+}
 int main(int argc, char **argv) {
   if (argc == 2 && std::string(argv[1]) == "--compat") {
     compatibility();
@@ -1139,5 +1161,6 @@ int main(int argc, char **argv) {
   faultsAndReentrancy();
   rosterTransitions();
   pairTest();
-  std::cout << "rooms: 12 test groups passed\n";
+  replayRooms();
+  std::cout << "rooms: 13 test groups passed\n";
 }

@@ -70,6 +70,8 @@ if (await fs.stat(path.join(here, "vendor")).then(s => s.isDirectory(), () => fa
     "  these sources (MPL-2.0 section 3.2).\n" +
     "- `third_party/monocypher/`: Monocypher 4.0.2, unmodified (BSD-2-Clause, or CC0 at your choice;\n" +
     "  `LICENSE.md` beside it).\n" +
+    "- `third_party/omc/`: libomc's room relay (`room_relay.c` and the headers it needs), with a restart fix\n" +
+    "  (MIT OR Apache-2.0, both licences beside it; the commit is in its `README.md`).\n" +
     "- `vendor/link/`: YouGame's direct-link code, MIT like the rest of this library.\n");
   const patch = path.join(vendor, "apply-patch.cmake");
   const cmakePath = p => p.split(path.sep).join("/");

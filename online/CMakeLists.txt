@@ -45,6 +45,13 @@ target_include_directories(ygonline_monocypher BEFORE PUBLIC "${CMAKE_CURRENT_SO
 set_target_properties(ygonline_monocypher PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON
   C_VISIBILITY_PRESET hidden)
 
+# libomc's room relay (third_party/omc/README.md): a match over the room's socket when its direct link fails.
+add_library(ygonline_omc STATIC third_party/omc/room_relay.c)
+target_include_directories(ygonline_omc BEFORE PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/omc/include")
+target_link_libraries(ygonline_omc PRIVATE Threads::Threads)
+set_target_properties(ygonline_omc PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON
+  C_VISIBILITY_PRESET hidden)
+
 if(WIN32)
   set(online_platform src/win.cpp)
   set(online_system winhttp bcrypt advapi32 shell32 ole32 ws2_32 iphlpapi)
@@ -57,7 +64,7 @@ else()
     list(APPEND online_system "-framework CoreFoundation" "-framework Security")
   endif()
 endif()
-add_library(yougame_online SHARED src/online.cpp src/match.cpp src/match_link.cpp src/player_key.cpp src/host.cpp src/rooms.cpp src/together.cpp src/links.cpp ${online_platform}
+add_library(yougame_online SHARED src/receipts.cpp src/online.cpp src/match.cpp src/match_link.cpp src/player_key.cpp src/host.cpp src/rooms.cpp src/together.cpp src/links.cpp src/replays.cpp ${online_platform}
   "${online_link}/main.cpp" "${online_link}/channel.cpp" "${online_link}/netinfo.cpp"
   "${online_link}/wire.cpp" "${online_link}/policy.cpp" "${online_link}/json.cpp"
   "${online_link}/random.cpp")
@@ -66,7 +73,7 @@ target_compile_features(yougame_online PRIVATE cxx_std_17)
 target_include_directories(yougame_online BEFORE PRIVATE src .. "${online_link}"
   "${online_juice}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher")
 target_compile_definitions(yougame_online PRIVATE YG_LINK_EMBED)
-target_link_libraries(yougame_online PRIVATE ygonline_juice ygonline_monocypher Threads::Threads ${online_system})
+target_link_libraries(yougame_online PRIVATE ygonline_juice ygonline_monocypher ygonline_omc Threads::Threads ${online_system})
 if(WIN32)
   set_target_properties(yougame_online PROPERTIES PREFIX "")
 else()
@@ -76,7 +83,7 @@ set_target_properties(yougame_online PROPERTIES OUTPUT_NAME "yougame_online"
   CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
   WINDOWS_EXPORT_ALL_SYMBOLS OFF CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
-foreach(online_target yougame_online ygonline_juice ygonline_monocypher)
+foreach(online_target yougame_online ygonline_juice ygonline_monocypher ygonline_omc)
   if(WIN32)
     target_compile_definitions(${online_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
   endif()
@@ -101,13 +108,13 @@ if(MINGW)
   target_link_options(yougame_online PRIVATE -Wl,--exclude-all-symbols)
 elseif(UNIX AND NOT APPLE)
   # Hidden visibility leaves the C++ library's own templates exported, where they could mix with the game's.
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/online.map" "{ global: yougame_online_host; yougame_online_match; local: *; };\n")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/online.map" "{ global: yougame_online_host; yougame_online_match; yougame_online_replay_root; local: *; };\n")
   target_link_options(yougame_online PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/online.map")
 endif()
 
 option(YGONLINE_WIN_SMOKE "Build the Windows online smoke program" OFF)
 if(WIN32 AND YGONLINE_WIN_SMOKE)
-  add_executable(win_smoke tests/win_smoke.cpp src/win.cpp
+  add_executable(win_smoke tests/win_smoke.cpp src/win.cpp src/replays.cpp src/player_key.cpp src/match.cpp src/match_link.cpp
     "${online_link}/main.cpp" "${online_link}/channel.cpp" "${online_link}/netinfo.cpp"
     "${online_link}/wire.cpp" "${online_link}/policy.cpp" "${online_link}/json.cpp"
     "${online_link}/random.cpp")
@@ -116,7 +123,7 @@ if(WIN32 AND YGONLINE_WIN_SMOKE)
   target_compile_definitions(win_smoke PRIVATE YG_LINK_EMBED NOMINMAX WIN32_LEAN_AND_MEAN)
   target_include_directories(win_smoke BEFORE PRIVATE src "${online_link}"
     "${online_juice}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher")
-  target_link_libraries(win_smoke PRIVATE ygonline_juice ygonline_monocypher Threads::Threads
+  target_link_libraries(win_smoke PRIVATE ygonline_juice ygonline_monocypher ygonline_omc Threads::Threads
     ${online_system})
   if(MINGW)
     target_compile_options(win_smoke PRIVATE -Wall -Wextra -Werror)
@@ -126,7 +133,8 @@ endif()
 
 option(YGONLINE_POSIX_SMOKE "Build the macOS and Linux smoke program (the library then keeps secrets in files)" OFF)
 if(NOT WIN32 AND YGONLINE_POSIX_SMOKE)
-  add_executable(posix_smoke tests/posix_smoke.cpp src/posix.cpp
+  # match.cpp holds Platform's file defaults (listFiles, readFile, removeFile) that posix.cpp's vtable needs.
+  add_executable(posix_smoke tests/posix_smoke.cpp src/posix.cpp src/match.cpp src/match_link.cpp src/replays.cpp src/player_key.cpp
     "${online_link}/main.cpp" "${online_link}/channel.cpp" "${online_link}/netinfo.cpp"
     "${online_link}/wire.cpp" "${online_link}/policy.cpp" "${online_link}/json.cpp"
     "${online_link}/random.cpp")
@@ -136,5 +144,11 @@ if(NOT WIN32 AND YGONLINE_POSIX_SMOKE)
   target_compile_definitions(yougame_online PRIVATE YGONLINE_FILE_SECRETS)
   target_include_directories(posix_smoke BEFORE PRIVATE src .. . "${online_link}"
     "${online_juice}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher" ${CURL_INCLUDE_DIR})
-  target_link_libraries(posix_smoke PRIVATE ygonline_juice ygonline_monocypher Threads::Threads ${online_system})
+  target_link_libraries(posix_smoke PRIVATE ygonline_juice ygonline_monocypher ygonline_omc Threads::Threads ${online_system})
+endif()
+
+option(YGONLINE_OFFLINE_TESTS "Build the Windows offline library suites" OFF)
+if(WIN32 AND YGONLINE_OFFLINE_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
 endif()

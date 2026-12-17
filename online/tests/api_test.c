@@ -3,22 +3,28 @@
 #include <stdio.h>
 int main(int argc,char** argv) {
   const yg_match_api* m=yg_online_match();
-  (void)argv;
+  yg_online_replay_root(NULL); /* safe with an old or absent library */
+  if (argc>1 && argv[1][0]=='v') {
+    assert(m && m->cancel && !m->hold);
+    if (argv[1][1]=='1') assert(!m->next);
+    else assert(m->next && m->next(NULL,NULL)==17);
+    return 0;
+  }
   if (argc>1) {assert(!m);puts("match loader without library: ok");return 0;}
-  assert(m && yg_online_host());
+  assert(m && yg_online_host() && yg_online_symbol("yougame_online_replay_root"));
   {
     typedef const yg_match_api* (*entry_fn)(int);
     entry_fn entry;
     void* symbol=yg_online_symbol("yougame_online_match");
     memcpy(&entry,&symbol,sizeof entry);
-    assert(entry(2)==m && entry(1)==m && !entry(0) && !entry(3));
+    assert(entry(3)==m && entry(2)==m && entry(1)==m && !entry(0) && !entry(4));
   }
-  assert(m->find && m->cancel && m->take_match && m->link && m->status && m->receipt && m->match_over && m->next);
+  assert(m->find && m->cancel && m->take_match && m->link && m->status && m->receipt && m->match_over && m->next && m->hold);
   {
     char text[1024];
     assert(m->status(text,sizeof text)>0 && strstr(text,"\"phase\":\"idle\""));
     assert(m->status(text,1)<0 && !m->take_match(text,sizeof text) && !m->link(text));
-    m->cancel();m->match_over();m->receipt(NULL,0);
+    m->hold(1);m->hold(0);m->cancel();m->match_over();m->receipt(NULL,0);
   }
   {
     static yg_match_event ev;

@@ -268,6 +268,7 @@ struct Link {
   PongReplies pongReplies;
 
   bool proven = false, up = false, upEmitted = false, byeReceived = false;
+  uint8_t byeWhy = BYE_LEFT;  // the sealed reason byte of the peer's bye (older helpers send none)
   int64_t provenAt = 0, lastValid = 0, firstHandshake = 0, lastConfirm = 0, lastPing = 0;
   int64_t lastAlive = 0, lastStats = 0;
   bool validSinceAlive = false;
@@ -714,6 +715,7 @@ struct Helper {
           break;
         case Kind::Bye:
           l->byeReceived = true;
+          l->byeWhy = n >= 1 ? plain[0] : BYE_LEFT;
           wakePump = true;
           break;
       }
@@ -728,7 +730,9 @@ struct Helper {
   void answer(const std::string& line) { emit(line); }
 
   // Tears a link down. `code`: a helper-initiated close the app hears about (stats, then close).
-  void closeLink(uint16_t id, const char* code) {
+  // `why`: the reason byte the bye carries inside its sealed payload (BYE_ROOM_CLOSED when the app
+  // closed the room, else BYE_LEFT).
+  void closeLink(uint16_t id, const char* code, uint8_t why = BYE_LEFT) {
     std::shared_ptr<Link> l;
     juice_agent_t* agent = nullptr;
     AgentContext* context = nullptr;
@@ -746,7 +750,7 @@ struct Helper {
       if (l->agent && l->keyed && l->up && l->proven)
         for (int i = 0; i < 3; ++i) {
           std::vector<uint8_t> b(MAX_SEALED);
-          const size_t n = sealFor(*l, Kind::Bye, nullptr, 0, b.data(), now);
+          const size_t n = sealFor(*l, Kind::Bye, &why, 1, b.data(), now);
           if (n) byes.emplace_back(b.begin(), b.begin() + long(n));
         }
       agent = l->agent;
@@ -1455,7 +1459,7 @@ struct Helper {
           l.lastStats = now;
           events.push_back(stats(l));
         }
-        if (l.byeReceived) closes.emplace_back(id, "peer_left");
+        if (l.byeReceived) closes.emplace_back(id, l.byeWhy == BYE_ROOM_CLOSED ? "room_closed" : "peer_left");
         else if (l.up && now - l.lastValid >= LOST_AFTER) closes.emplace_back(id, "lost");
         else if (!l.up && setup_expired(l, now)) {
           if (l.turnAllocation == 1) l.turnAllocation = -1;
@@ -1612,7 +1616,10 @@ struct Helper {
         else if (*op == "candidates") candidates(c);
         else if (*op == "lan") lanOff(c);
         else if (*op == "close") {
-          if (const auto link = c.integer("link", 1, 65534)) closeLink(uint16_t(*link), nullptr);
+          if (const auto link = c.integer("link", 1, 65534)) {
+            const auto why = c.str("why");
+            closeLink(uint16_t(*link), nullptr, why && *why == "room_closed" ? BYE_ROOM_CLOSED : BYE_LEFT);
+          }
         } else if (id) {
           answer(answer_error(*id, "bad_request"));
         }

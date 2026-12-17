@@ -54,6 +54,11 @@ public:
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
   }
+  // Milliseconds since 1970, for what is kept between starts.
+  virtual int64_t wall() const {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+  }
 
   // Everything that is due now. The real thread and the tests both go through it.
   void turn() {

@@ -1,19 +1,26 @@
 /* Decision-table tests for yougame_start.h: no app, browser, socket, registry, file or window is
  * touched. The header's YOUGAME_START_TESTING seam swaps every system call for the fakes below,
- * and yg__start_test_windows / yg__start_test_macos select each platform's path.
+ * and yg__start_test_windows / yg__start_test_macos / yg__start_test_linux select each platform's
+ * path (all 0: a system with no tray start, which keeps the small-window-only rules covered).
  *
  *   clang -std=c99 -Wall -Wextra -Wpedantic tests/yougame_start_test.c -o yougame_start_test
  *   clang++ -x c++ -std=c++11 -Wall -Wextra -Wpedantic tests/yougame_start_test.c -o yougame_start_test_cpp
  */
 #define YOUGAME_START_TESTING
 #define YOUGAME_START_IMPLEMENTATION
+/* The Linux tray floors, settable per case (0.0.0: no floor, so the tray_from tables apply as written). */
+static const char *test_linux_floor = "0.0.0", *test_linux_floor_staging = "0.0.0";
+#define YG__START_LINUX_TRAY_FLOOR test_linux_floor
+#define YG__START_LINUX_TRAY_FLOOR_STAGING test_linux_floor_staging
 #include "../yougame_start.h"
 #include <limits.h>
 
 /* What the fake system answers. */
 static int running, after, installed, quiet_env, finds, version_reads, signed_ok, launches;
 static int up_after_launch; /* nonzero: running once this many launches were made */
-static int raised;          /* the game runs as administrator */
+static const char *steam_env[4]; /* the fake environment's Steam markers (yg__start_steam_markers) */
+static unsigned steam_calls, raised_calls;
+static int raised; /* Windows administrator or Linux setuid/setgid */
 /* The program the fake registry points at: its file name and version resource texts (NULL = missing). */
 typedef struct program {
   const wchar_t *file, *product, *description, *internal, *company, *original;
@@ -49,6 +56,7 @@ static void reset(void) {
   running_calls = installed_calls = find_calls = named_calls = version_calls = signed_calls = launch_calls = 0;
   close_calls = offer_calls = download_calls = sleeps = open_finds = marker_calls = installed_version_calls = 0;
   offline_reads = offline_notes = offline_seen = 0; /* each call starts with no note; set it after */
+  steam_calls = raised_calls = 0;
   slept = 0;
   last_sleep_ok = 1;
   offer_text = offer_on_use = -1;
@@ -59,7 +67,6 @@ static int yg__start_running(int staging) {
   if (up_after_launch && launch_calls >= up_after_launch) return ++running_calls, 1;
   return ++running_calls == 1 ? running : after;
 }
-static int yg__start_raised(void) { return raised; }
 static int yg__start_installed(int staging) {
   CHECK(staging == want_staging);
   ++installed_calls;
@@ -165,6 +172,18 @@ static int fake_get_launch(void) {
   return worker_launches;
 }
 static int yg__start_quiet_env(void) { return quiet_env; }
+static int yg__start_raised(void) {
+  ++raised_calls;
+  return raised;
+}
+/* The real Linux check, over the fake environment. */
+static int yg__start_from_steam(void) {
+  size_t i;
+  ++steam_calls;
+  for (i = 0; i < sizeof yg__start_steam_markers / sizeof *yg__start_steam_markers; ++i)
+    if (yg__start_linux_steam_value(steam_env[i])) return 1;
+  return 0;
+}
 static int yg__start_marker(int staging, yg__start_mark *mark, char to[YG__START_TO_CAP]) {
   int valid;
   CHECK(staging == want_staging);
@@ -1062,12 +1081,13 @@ static void mac_adapter_tests(void) {
 }
 
 /* Mac takes the same find/identity/version/signature/launch sequence, but never reads a Windows
-   update marker, even when one is present before launch and at every poll. Linux stays disabled. */
+   update marker, even when one is present before launch and at every poll. The Linux path is tested separately. */
 static void macos_tests(void) {
   unsigned flavour, tray, mask;
   yg_start_options o;
   yg__start_test_windows = 0;
   yg__start_test_macos = 1;
+  steam_env[1] = "480"; /* Steam markers never matter off Linux */
   marker = marker_later = 1;
   marker_cost = 0;
   picks_get = download = 0;
@@ -1115,7 +1135,7 @@ static void macos_tests(void) {
         if (offers) CHECK(offer_text == text && offer_on_use == (ask == YG_START_ASK_ON_USE));
         CHECK(sleeps == (started && o.open_wait_ms ? (after ? 1 : 3) : 0));
         CHECK(slept == (started && o.open_wait_ms ? (after ? 500u : 1200u) : 0u) && last_sleep_ok);
-        CHECK(running_calls == 1 + sleeps);
+        CHECK(running_calls == 1 + sleeps && steam_calls == 0 && raised_calls == 0);
       }
   /* Feed each helper deadline into the real decision flow. A timed-out signature check must
      never reach launch. An open timeout counts as started only if the channel now answers. */
@@ -1152,6 +1172,580 @@ static void macos_tests(void) {
       CHECK(mask == 1 ? sleeps == 2 && slept == 500 : sleeps == 0);
     }
   yg__start_test_macos = 0;
+  steam_env[0] = steam_env[1] = NULL;
+  raised = 0;
+}
+
+/* The Linux tray start's pure checks: the desktop entry the app writes, the Exec it may hold, the
+   AppImage path rules, the argv and environment it is started with, and the file owner/mode and
+   magic rules. No file is read and nothing is started. */
+static char linux_text[8192];
+/* The entry exactly as desktop/src/linux-desktop.ts desktopEntry writes it (Icon optional). */
+static const char *linux_entry(int staging, const char *exec, const char *version, int icon) {
+  snprintf(linux_text, sizeof linux_text,
+    "[Desktop Entry]\nType=Application\nName=YouGame\n"
+    "Comment=Play games from YouGame, Brawl and Project+ in YG Dolphin included\n"
+    "Exec=%s\n%sTerminal=false\nCategories=Game;\nMimeType=x-scheme-handler/%s;\n%s%s%s",
+    exec, icon ? "Icon=/home/p/.config/yougame-desktop/yougame.png\n" : "",
+    staging ? "yougame-staging" : "yougame", version ? "X-YouGame-Version=" : "", version ? version : "",
+    version ? "\n" : "");
+  return linux_text;
+}
+static int linux_read(const char *text, int staging, yg__start_linux_entry *e) {
+  yg__start_linux_entry_read(text, strlen(text), staging, e);
+  return e->named;
+}
+
+static void linux_adapter_tests(void) {
+  static const char *good_paths[] = {
+    "/home/p/Applications/YouGame-0.13.1500-linux-x86_64.AppImage",
+    "/home/p/Downloads/YouGame Staging-0.13.1500-linux-x86_64.AppImage", /* a space: quoted */
+    "/home/p/yougame.appimage", "/x.AppImage", "/opt/YOUGAME.APPIMAGE",
+    "/home/p/Desktop/Release/YouGame.AppImage", /* the repo's desktop/release only, as spelled */
+    "/home/p/linux-unpacked-x/YouGame.AppImage", /* not the --dir pattern */
+    "/home/p/winx-unpacked/YouGame.AppImage", "/home/p/release/YouGame.AppImage",
+    "/home/p/.claude2/YouGame.AppImage", "/home/p/a.b/YouGame.AppImage", "/home/p/...x/Y.AppImage"};
+  static const char *bad_paths[] = {
+    "", "YouGame.AppImage", "./YouGame.AppImage", "~/YouGame.AppImage", "home/p/YouGame.AppImage",
+    "/home/p/.AppImage", "/home/p/YouGame", "/home/p/YouGame.AppImage.sh", "/home/p/YouGame.sh",
+    "/usr/bin/yougame", "/home/p/YouGame.AppImag", "/home/p/YouGame.AppImage/",
+    "//home/p/YouGame.AppImage", "/home//p/YouGame.AppImage", "/home/./p/YouGame.AppImage",
+    "/home/p/../p/YouGame.AppImage", "/home/p/./YouGame.AppImage", "/home/p/../YouGame.AppImage",
+    "/home/p/$HOME.AppImage", "/home/p/`id`.AppImage", "/home/p/a\\\\b.AppImage", "/home/p/a\"b.AppImage",
+    "/home/p/100%.AppImage", "/home/p/a\tb.AppImage", "/home/p/a\nb.AppImage", "/home/p/a\x7f.AppImage",
+    "/home/p/MyWorktrees/x/YouGame.AppImage", "/home/p/agent-worktrees/YouGame.AppImage",
+    "/home/p/my-WORKTREE/YouGame.AppImage", "/home/p/YouGame/desktop/release/YouGame.AppImage",
+    "/home/p/release/mac/YouGame.AppImage", "/home/p/RELEASE/Mac-Arm64/YouGame.AppImage",
+    "/home/p/release/linux-unpacked/YouGame.AppImage", "/home/p/release/Linux-X64-unpacked/YouGame.AppImage",
+    "/home/p/win-arm64-unpacked/YouGame.AppImage", "/home/p/release-staging/YouGame.AppImage",
+    "/home/p/.claude/YouGame.AppImage", "/home/p/.Claude/YouGame.AppImage",
+    "/home/p/worktrees/YouGame.AppImage"};
+  static const struct { const char *exec, *path; int x11; } good_execs[] = {
+    {"\"/home/p/Applications/YouGame-0.13.1500-linux-x86_64.AppImage\" \"--ozone-platform=x11\" %U",
+     "/home/p/Applications/YouGame-0.13.1500-linux-x86_64.AppImage", 1},
+    {"\"/home/p/Downloads/YouGame Staging.AppImage\" \"--ozone-platform=x11\" %U",
+     "/home/p/Downloads/YouGame Staging.AppImage", 1},
+    {"\"/home/p/YouGame.AppImage\" %U", "/home/p/YouGame.AppImage", 0}}; /* before 10-22 */
+  static const char *bad_execs[] = {
+    "/home/p/YouGame.AppImage %U",                                   /* unquoted */
+    "\"/home/p/YouGame.AppImage\"",                                  /* no %U */
+    "\"/home/p/YouGame.AppImage\" %u", "\"/home/p/YouGame.AppImage\" %F",
+    "\"/home/p/YouGame.AppImage\"  %U", "\"/home/p/YouGame.AppImage\" %U ",
+    "\"/home/p/YouGame.AppImage\"\t%U", " \"/home/p/YouGame.AppImage\" %U",
+    "\"/home/p/YouGame.AppImage\" %U --evil",
+    "\"/home/p/YouGame.AppImage\" \"--no-sandbox\" %U",
+    "\"/home/p/YouGame.AppImage\" --ozone-platform=x11 %U",           /* the switch unquoted */
+    "\"/home/p/YouGame.AppImage\" \"--ozone-platform=x11\" \"--ozone-platform=x11\" %U",
+    "\"/home/p/YouGame.AppImage\" \"--ozone-platform=wayland\" %U",
+    "\"/bin/sh\" \"-c\" \"/home/p/YouGame.AppImage\" %U",              /* a shell wrapper */
+    "sh -c '/home/p/YouGame.AppImage %U'", "\"/bin/sh\" %U", "\"/usr/bin/env\" \"/home/p/YouGame.AppImage\" %U",
+    "env FOO=1 \"/home/p/YouGame.AppImage\" %U", "\"/home/p/run.sh\" %U",
+    "\"/home/p/a\\\\\\\\b.AppImage\" %U",                             /* an escaped backslash */
+    "\"/home/p/a\\\\\\\"b.AppImage\" %U",                             /* an escaped quote */
+    "\"/home/p/100%%.AppImage\" %U", "\"/home/p/$X.AppImage\" %U", "\"YouGame.AppImage\" %U",
+    "\"/home/p/worktrees/YouGame.AppImage\" %U", "\"/home/p/YouGame.AppImage %U", "\"\" %U", "", "\"",
+    "'/home/p/YouGame.AppImage' %U"};
+  static const char *drop[] = {
+    "YOUGAME_X11_RELAUNCH=1", "YOUGAME_TEST_LABEL=x", "YOUGAME_=", "ELECTRON_RUN_AS_NODE=1",
+    "ELECTRON_ENABLE_LOGGING=1", "NODE_OPTIONS=--require /x.js", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS=/x.pem",
+    "LD_PRELOAD=/home/p/.steam/gameoverlayrenderer.so", "LD_LIBRARY_PATH=/steam-runtime/lib",
+    "SteamAppId=480", "SteamGameId=480", "SteamClientLaunch=1", "SteamOverlayGameId=480",
+    "APPIMAGE=/home/p/Game.AppImage", "APPDIR=/tmp/.mount_Game", "ARGV0=Game", "OWD=/home/p", "OWD=",
+    "LD_AUDIT=/x.so", "LD_BIND_NOW=1", "LD_=", "LD_PRELOADX=1", "STEAM_RUNTIME=/s", "STEAM_RUNTIME_LIBRARY_PATH=/s",
+    "PRESSURE_VESSEL_RUNTIME=x", "ENABLE_VK_LAYER_VALVE_steam_overlay_1=1",
+    "SDL_GAMECONTROLLER_IGNORE_DEVICES=0x28de/0x1142", "SDL_GAMECONTROLLERCONFIG=x", "SDL_JOYSTICK_HIDAPI=0",
+    "DESKTOP_STARTUP_ID=x", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN=x", "APPIMAGELAUNCHER_DISABLE=0",
+    "TARGET_APPIMAGE=/home/p/Game.AppImage", "TARGET_APPIMAGE="};
+  static const char *keep[] = {
+    "DISPLAY=:0", "WAYLAND_DISPLAY=wayland-0", "XDG_RUNTIME_DIR=/run/user/1000", "HOME=/home/p",
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus", "XDG_CURRENT_DESKTOP=gamescope",
+    "GAMESCOPE_WAYLAND_DISPLAY=gamescope-0", "PATH=/usr/bin", "LANG=C.UTF-8", "yougame_x=1",
+    "Yougame_X=1", "ELECTRON=1", "NODE_OPTIONSX=1", "LD=1", "LDX=1", "XLD_PRELOAD=1", "ld_preload=1", "steamappid=1",
+    "STEAM_COMPAT_DATA_PATH=/c", "SDL_VIDEODRIVER=x11", "SDL_GAMECONTROLLE=1", "ENABLE_VK=1", "steam_runtime=1",
+    "DESKTOP_STARTUP_IDX=1", "XDG_ACTIVATION_TOKENS=1", "XDG_SESSION_TYPE=wayland",
+    "SteamAppIdX=1", "APPIMAGEX=1", "OWDX=1", "XOWD=1", "TARGET_APPIMAGEX=1", "XTARGET_APPIMAGE=1", "=", ""};
+  yg__start_linux_entry e;
+  char path[YG__START_LINUX_PATH_CAP], longpath[YG__START_LINUX_PATH_CAP + 16], exec[YG__START_LINUX_PATH_CAP + 64];
+  char *argv[4];
+  unsigned char head[16];
+  size_t i, k;
+  int f, x11;
+
+  ++cases;
+  for (i = 0; i < sizeof good_paths / sizeof *good_paths; ++i) CHECK(yg__start_linux_path_ok(good_paths[i]));
+  for (i = 0; i < sizeof bad_paths / sizeof *bad_paths; ++i) {
+    if (!yg__start_linux_path_ok(bad_paths[i])) { ++checks; continue; }
+    fprintf(stderr, "accepted bad path %s\n", bad_paths[i]);
+    CHECK(0);
+  }
+  CHECK(!yg__start_linux_path_ok(NULL));
+  /* the cap: 1023 characters fit, 1024 do not */
+  memset(longpath, 'a', sizeof longpath);
+  longpath[0] = '/';
+  memcpy(longpath + YG__START_LINUX_PATH_CAP - 1 - 9, ".AppImage", 10);
+  CHECK(strlen(longpath) == YG__START_LINUX_PATH_CAP - 1 && yg__start_linux_path_ok(longpath));
+  memset(longpath, 'a', sizeof longpath);
+  longpath[0] = '/';
+  memcpy(longpath + YG__START_LINUX_PATH_CAP - 9, ".AppImage", 10);
+  CHECK(strlen(longpath) == YG__START_LINUX_PATH_CAP && !yg__start_linux_path_ok(longpath));
+  /* electron-builder's --dir folders, as os-handlers.ts devPathReason's pattern */
+  CHECK(yg__start_build_folder("linux-unpacked", 14, 0) && yg__start_build_folder("win-unpacked", 12, 0));
+  CHECK(yg__start_build_folder("linux-arm64-unpacked", 20, 0) && yg__start_build_folder("WIN-ia32-x-unpacked", 19, 0));
+  CHECK(!yg__start_build_folder("linux--unpacked", 15, 0) && !yg__start_build_folder("linux-unpacked2", 15, 0));
+  CHECK(!yg__start_build_folder("mac-unpacked", 12, 0) && !yg__start_build_folder("linux-x_y-unpacked", 18, 0));
+  CHECK(!yg__start_build_folder("linux", 5, 0) && !yg__start_build_folder("win-", 4, 0));
+
+  ++cases;
+  for (i = 0; i < sizeof good_execs / sizeof *good_execs; ++i) {
+    x11 = -1;
+    CHECK(yg__start_linux_exec_parse(good_execs[i].exec, path, sizeof path, &x11));
+    CHECK(!strcmp(path, good_execs[i].path) && x11 == good_execs[i].x11);
+  }
+  for (i = 0; i < sizeof bad_execs / sizeof *bad_execs; ++i) {
+    x11 = -1;
+    if (!yg__start_linux_exec_parse(bad_execs[i], path, sizeof path, &x11) && x11 == -1) { ++checks; continue; }
+    fprintf(stderr, "accepted bad Exec %s\n", bad_execs[i]);
+    CHECK(0);
+  }
+  /* the longest path the entry can hold, quoted */
+  memset(longpath, 'a', sizeof longpath);
+  longpath[0] = '/';
+  memcpy(longpath + YG__START_LINUX_PATH_CAP - 1 - 9, ".AppImage", 10);
+  snprintf(exec, sizeof exec, "\"%s\" %%U", longpath);
+  CHECK(yg__start_linux_exec_parse(exec, path, sizeof path, &x11) && !strcmp(path, longpath));
+  CHECK(!yg__start_linux_exec_parse(exec, path, strlen(longpath), &x11));
+
+  /* The entry the app writes, for each flavour, with and without its icon and the X11 switch. */
+  ++cases;
+  for (f = 0; f < 2; ++f) {
+    const char *own = good_execs[0].exec;
+    CHECK(linux_read(linux_entry(f, own, "0.13.1500", 1), f, &e));
+    CHECK(e.versioned && e.version[0] == 0 && e.version[1] == 13 && e.version[2] == 1500 && e.x11 == 1);
+    CHECK(!strcmp(e.path, good_execs[0].path));
+    CHECK(linux_read(linux_entry(f, good_execs[2].exec, "1.2.3", 0), f, &e) && e.x11 == 0 && e.versioned);
+    /* the other flavour's entry */
+    CHECK(!linux_read(linux_entry(!f, own, "0.13.1500", 1), f, &e) && !e.path[0]);
+    /* no version, or not three numbers: the app's entry, version unreadable */
+    CHECK(linux_read(linux_entry(f, own, NULL, 1), f, &e) && !e.versioned);
+    CHECK(linux_read(linux_entry(f, own, "0.13", 1), f, &e) && !e.versioned);
+    CHECK(linux_read(linux_entry(f, own, "0.13.1500-beta", 1), f, &e) && !e.versioned);
+    CHECK(linux_read(linux_entry(f, own, "0.13.65536", 1), f, &e) && !e.versioned);
+    /* a refused Exec refuses the entry */
+    for (i = 0; i < sizeof bad_execs / sizeof *bad_execs; ++i)
+      CHECK(!linux_read(linux_entry(f, bad_execs[i], "0.13.1500", 1), f, &e) && !e.path[0]);
+  }
+  {
+    static const char *const bad_entries[] = {
+      /* missing or wrong keys */
+      "[Desktop Entry]\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\nMimeType=x-scheme-handler/yougame;\n",
+      "[Desktop Entry]\nType=Link\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\nMimeType=x-scheme-handler/yougame;\n",
+      "[Desktop Entry]\nType=Application\nName=Other\nExec=\"/h/Y.AppImage\" %U\nMimeType=x-scheme-handler/yougame;\n",
+      "[Desktop Entry]\nType=Application\nName=YouGame\nMimeType=x-scheme-handler/yougame;\n",
+      "[Desktop Entry]\nType=Application\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\n",
+      "[Desktop Entry]\nType=Application\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\n"
+        "MimeType=x-scheme-handler/yougame;x-scheme-handler/other;\n",
+      "[Desktop Entry]\nType=Application\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\nMimeType=x-scheme-handler/yougame\n",
+      /* a key twice (a second Exec could be read by a desktop instead of the first) */
+      "[Desktop Entry]\nType=Application\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\nExec=\"/h/Y.AppImage\" %U\n"
+        "MimeType=x-scheme-handler/yougame;\n",
+      "[Desktop Entry]\nType=Application\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\nExec=/bin/sh\n"
+        "MimeType=x-scheme-handler/yougame;\n",
+      "[Desktop Entry]\nType=Application\nType=Application\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\n"
+        "MimeType=x-scheme-handler/yougame;\n",
+      /* keys outside [Desktop Entry]: before any group, or only in a later group */
+      "Type=Application\n[Desktop Entry]\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\nMimeType=x-scheme-handler/yougame;\n",
+      "[Desktop Entry]\nType=Application\nName=YouGame\nMimeType=x-scheme-handler/yougame;\n"
+        "[Desktop Action x]\nExec=\"/h/Y.AppImage\" %U\n",
+      "[Other]\n[Desktop Entry]\nType=Application\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\n"
+        "MimeType=x-scheme-handler/yougame;\n",
+      "[Desktop Entry] \nType=Application\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\nMimeType=x-scheme-handler/yougame;\n",
+      /* line endings and spacing the app never writes */
+      "[Desktop Entry]\r\nType=Application\r\nName=YouGame\r\nExec=\"/h/Y.AppImage\" %U\r\n"
+        "MimeType=x-scheme-handler/yougame;\r\n",
+      "[Desktop Entry]\nType = Application\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\nMimeType=x-scheme-handler/yougame;\n",
+      "[Desktop Entry]\nType=Application\nName=YouGame\nExec= \"/h/Y.AppImage\" %U\nMimeType=x-scheme-handler/yougame;\n",
+      "", "\n\n", "[Desktop Entry]\n"};
+    static const char *const good_entries[] = {
+      /* comments and blank lines before the group; a later group's keys are not read */
+      "# written by YouGame\n\n[Desktop Entry]\nType=Application\nName=YouGame\nExec=\"/h/Y.AppImage\" %U\n"
+        "MimeType=x-scheme-handler/yougame;\n[Desktop Action x]\nExec=/bin/sh\nType=Link\n",
+      /* localized and unknown keys are skipped; no newline at the end */
+      "[Desktop Entry]\nName[fr]=Autre\nType=Application\nTryExec=/bin/sh\nName=YouGame\nX-Other=1\n"
+        "Exec=\"/h/Y.AppImage\" %U\nMimeType=x-scheme-handler/yougame;"};
+    ++cases;
+    for (i = 0; i < sizeof bad_entries / sizeof *bad_entries; ++i) {
+      if (!linux_read(bad_entries[i], 0, &e) && !e.path[0] && !e.versioned) { ++checks; continue; }
+      fprintf(stderr, "accepted bad entry %u\n", (unsigned)i);
+      CHECK(0);
+    }
+    for (i = 0; i < sizeof good_entries / sizeof *good_entries; ++i)
+      CHECK(linux_read(good_entries[i], 0, &e) && !strcmp(e.path, "/h/Y.AppImage") && !e.x11);
+    /* a NUL byte inside the text, and a text over 4 KiB, are refused */
+    yg__start_linux_entry_read(good_entries[0], strlen(good_entries[0]) + 1, 0, &e);
+    CHECK(!e.named);
+    memset(linux_text, '#', sizeof linux_text);
+    memcpy(linux_text, good_entries[0], strlen(good_entries[0]));
+    linux_text[YG__START_LINUX_ENTRY_CAP] = 0;
+    yg__start_linux_entry_read(linux_text, YG__START_LINUX_ENTRY_CAP, 0, &e);
+    CHECK(e.named); /* exactly 4096 bytes: read (the rest is a comment line) */
+    linux_text[YG__START_LINUX_ENTRY_CAP + 1] = 0;
+    linux_text[YG__START_LINUX_ENTRY_CAP] = '#';
+    yg__start_linux_entry_read(linux_text, YG__START_LINUX_ENTRY_CAP + 1, 0, &e);
+    CHECK(!e.named);
+  }
+
+  /* argv: the AppImage itself, the entry's X11 switch when it had one, the tray link; nothing else. */
+  ++cases;
+  strcpy(path, good_execs[0].path);
+  yg__start_linux_launch_argv(path, 1, 0, argv);
+  CHECK(argv[0] == path && !strcmp(argv[1], "--ozone-platform=x11") && !strcmp(argv[2], "yougame://tray") && !argv[3]);
+  yg__start_linux_launch_argv(path, 0, 1, argv);
+  CHECK(argv[0] == path && !strcmp(argv[1], "yougame-staging://tray") && !argv[2]);
+
+  ++cases;
+  for (i = 0; i < sizeof drop / sizeof *drop; ++i) {
+    if (yg__start_linux_env_drop(drop[i], NULL)) { ++checks; continue; }
+    fprintf(stderr, "kept %s\n", drop[i]);
+    CHECK(0);
+  }
+  for (i = 0; i < sizeof keep / sizeof *keep; ++i) {
+    if (!yg__start_linux_env_drop(keep[i], NULL)) { ++checks; continue; }
+    fprintf(stderr, "dropped %s\n", keep[i]);
+    CHECK(0);
+  }
+  CHECK(!yg__start_linux_env_drop(NULL, NULL));
+  CHECK(!yg__start_linux_env_drop(NULL, "/tmp/.mount_GameAb12"));
+
+  /* An AppImage game's mount: a variable that is not a path list goes whole when a ':'-part of its
+     value is APPDIR or inside it; path lists are never dropped here (child_env filters them part by
+     part); names alone never count; an APPDIR that is empty, "/" or relative drops nothing more. */
+  ++cases;
+  {
+    static const char *const into[] = {"GDK_PIXBUF_MODULE_FILE=/tmp/.mount_GameAb12/usr/lib/loaders.cache",
+      "GIO_MODULE_DIR=/tmp/.mount_GameAb12/usr/lib/gio", "GSETTINGS_SCHEMA_DIR=/tmp/.mount_GameAb12/usr/share/s",
+      "PYTHONHOME=/tmp/.mount_GameAb12/usr", "X=/tmp/.mount_GameAb12", "Y=/opt/a:/tmp/.mount_GameAb12/b",
+      "Z=/tmp/.mount_GameAb12/"};
+    static const char *const outside[] = {"PATH=/tmp/.mount_GameAb12/usr/bin:/usr/bin",
+      "XDG_DATA_DIRS=/usr/share:/tmp/.mount_GameAb12/usr/share", "GTK_PATH=/tmp/.mount_GameAb12/usr/lib/gtk-3.0",
+      "QT_PLUGIN_PATH=/tmp/.mount_GameAb12/usr/plugins", "PERL5LIB=/tmp/.mount_GameAb12/perl",
+      "GST_PLUGIN_SYSTEM_PATH_1_0=/tmp/.mount_GameAb12/gst", "GIO_EXTRA_MODULES=/tmp/.mount_GameAb12/gio",
+      "HOME=/home/p", "DISPLAY=:0", "TMP_mount_GameAb12=1", "/tmp/.mount_GameAb12=x",
+      "OLD=/tmp/.mount_GameAb1", "NEW=/tmp/.mount_GameAb123", "IN=x/tmp/.mount_GameAb12", "Y="};
+    static const char *const no_mount[] = {"", "/", "//", "tmp", NULL};
+    const char *mount = "/tmp/.mount_GameAb12";
+    for (i = 0; i < sizeof into / sizeof *into; ++i) {
+      CHECK(yg__start_linux_env_drop(into[i], mount));
+      CHECK(yg__start_linux_env_drop(into[i], "/tmp/.mount_GameAb12/"));
+      CHECK(!yg__start_linux_env_drop(into[i], NULL));
+      CHECK(!yg__start_linux_env_drop(into[i], "/opt/other"));
+      for (k = 0; k < sizeof no_mount / sizeof *no_mount; ++k)
+        CHECK(!yg__start_linux_env_drop(into[i], no_mount[k]));
+    }
+    for (i = 0; i < sizeof outside / sizeof *outside; ++i) CHECK(!yg__start_linux_env_drop(outside[i], mount));
+  }
+
+  /* Path lists by name: PATH and names ending in PATH, _DIRS or _PATH_1_0, PERLLIB, PERL5LIB and
+     GIO_EXTRA_MODULES; nothing else. */
+  ++cases;
+  {
+    static const char *const lists[] = {"PATH", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS", "GTK_PATH",
+      "QT_PLUGIN_PATH", "PYTHONPATH", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0",
+      "GST_PLUGIN_PATH_1_0", "PERLLIB", "PERL5LIB", "GIO_EXTRA_MODULES", "MANPATH", "LIBRARY_PATH"};
+    static const char *const singles[] = {"GDK_PIXBUF_MODULE_FILE", "GIO_MODULE_DIR", "GSETTINGS_SCHEMA_DIR",
+      "PYTHONHOME", "HOME", "PAT", "PATHX", "PERL5LIBX", "XDG_DATA_DIR", "_DIR", "", "PERL"};
+    for (i = 0; i < sizeof lists / sizeof *lists; ++i) CHECK(yg__start_linux_env_list(lists[i], strlen(lists[i])));
+    for (i = 0; i < sizeof singles / sizeof *singles; ++i)
+      CHECK(!yg__start_linux_env_list(singles[i], strlen(singles[i])));
+    CHECK(!yg__start_linux_env_list("PATHS=x", 5) && yg__start_linux_env_list("PATH=x", 4));
+  }
+
+  /* APPDIR itself or below it ("dir" or "dir/..."), never a lookalike or a relative/root APPDIR. */
+  ++cases;
+  {
+    CHECK(yg__start_linux_in_appdir("/tmp/gameapp", 12, "/tmp/gameapp"));
+    CHECK(yg__start_linux_in_appdir("/tmp/gameapp/usr/bin", 20, "/tmp/gameapp"));
+    CHECK(yg__start_linux_in_appdir("/tmp/gameapp/", 13, "/tmp/gameapp"));
+    CHECK(yg__start_linux_in_appdir("/tmp/gameapp/usr", 16, "/tmp/gameapp/"));
+    CHECK(yg__start_linux_in_appdir("/tmp/gameapp:/usr/bin", 12, "/tmp/gameapp")); /* only n bytes count */
+    CHECK(!yg__start_linux_in_appdir("/tmp/gameapp2", 13, "/tmp/gameapp"));
+    CHECK(!yg__start_linux_in_appdir("/tmp/gameapp2/bin", 17, "/tmp/gameapp"));
+    CHECK(!yg__start_linux_in_appdir("/tmp/game", 9, "/tmp/gameapp"));
+    CHECK(!yg__start_linux_in_appdir("/tmp/gameapp", 11, "/tmp/gameapp"));
+    CHECK(!yg__start_linux_in_appdir("", 0, "/tmp/gameapp"));
+    CHECK(!yg__start_linux_in_appdir("x/tmp/gameapp", 13, "/tmp/gameapp"));
+    CHECK(!yg__start_linux_in_appdir("/usr/bin", 8, "/"));
+    CHECK(!yg__start_linux_in_appdir("/usr/bin", 8, "//"));
+    CHECK(!yg__start_linux_in_appdir("/", 1, "//") && !yg__start_linux_in_appdir("//x", 3, "//"));
+    CHECK(!yg__start_linux_in_appdir("tmp/x", 5, "tmp"));
+    CHECK(!yg__start_linux_in_appdir("/tmp/x", 6, ""));
+    CHECK(!yg__start_linux_in_appdir("/tmp/x", 6, NULL));
+  }
+
+  /* The child's whole environment: the drops above, path lists filtered part by part (gone when
+     nothing is left), PATH defaulted when missing or empty, the launch tokens gone, and AppImageLauncher
+     kept away (a game's own value replaced by ours). */
+  ++cases;
+  {
+    char *src[] = {(char *)"HOME=/home/p", (char *)"APPDIR=/tmp/.mount_GameAb12",
+      (char *)"PATH=/tmp/.mount_GameAb12/usr/bin:/usr/bin", (char *)"DISPLAY=:0",
+      (char *)"DESKTOP_STARTUP_ID=game-1234_TIME5", (char *)"XDG_ACTIVATION_TOKEN=abc",
+      (char *)"APPIMAGELAUNCHER_DISABLE=0", (char *)"XDG_DATA_DIRS=/tmp/.mount_GameAb12/usr/share:/usr/share",
+      (char *)"LD_PRELOAD=/x.so", (char *)"APPDIR=/second", (char *)"OTHER=/second/x",
+      (char *)"GTK_PATH=/tmp/.mount_GameAb12/usr/lib/gtk-3.0", (char *)"GIO_MODULE_DIR=/tmp/.mount_GameAb12/gio",
+      NULL};
+    static const char *const want[] = {"HOME=/home/p", "PATH=/usr/bin", "DISPLAY=:0", "XDG_DATA_DIRS=/usr/share",
+      "OTHER=/second/x", "APPIMAGELAUNCHER_DISABLE=1"};
+    char **out = yg__start_linux_child_env(src);
+    CHECK(out != NULL);
+    if (out) {
+      for (i = 0; i < sizeof want / sizeof *want; ++i) CHECK(out[i] && !strcmp(out[i], want[i]));
+      CHECK(out[sizeof want / sizeof *want] == NULL);
+      free(out);
+    }
+  }
+  /* Seam cases: one list at a time, APPDIR=/tmp/gameapp. */
+  ++cases;
+  {
+    static const struct { const char *in, *want; } lists[] = {
+      /* a mixed PATH keeps the rest */
+      {"PATH=/tmp/gameapp/usr/bin:/usr/bin:/bin", "PATH=/usr/bin:/bin"},
+      /* a PATH entirely inside APPDIR becomes the default */
+      {"PATH=/tmp/gameapp/usr/bin:/tmp/gameapp/bin", YG__START_DEFAULT_PATH},
+      {"PATH=/tmp/gameapp", YG__START_DEFAULT_PATH},
+      {"PATH=", YG__START_DEFAULT_PATH},
+      /* an APPDIR lookalike stays */
+      {"PATH=/tmp/gameapp2/bin:/tmp/gameapp/bin:/usr/bin", "PATH=/tmp/gameapp2/bin:/usr/bin"},
+      {"PATH=/usr/bin:/bin", "PATH=/usr/bin:/bin"},
+      /* empty parts (the current folder) go too once a part is taken out, else stay */
+      {"PATH=/usr/bin::/tmp/gameapp/x:", "PATH=/usr/bin"},
+      {"PATH=:/tmp/gameapp/bin:", YG__START_DEFAULT_PATH},
+      {"PATH=/tmp/gameapp/bin::", YG__START_DEFAULT_PATH},
+      {"PATH=/usr/bin::/bin:", "PATH=/usr/bin::/bin:"},
+      {"XDG_DATA_DIRS=:/usr/share::/tmp/gameapp/s", "XDG_DATA_DIRS=/usr/share"},
+      /* XDG_DATA_DIRS the same way */
+      {"XDG_DATA_DIRS=/usr/local/share:/tmp/gameapp/usr/share:/usr/share", "XDG_DATA_DIRS=/usr/local/share:/usr/share"},
+      {"XDG_DATA_DIRS=/tmp/gameapp2/share:/tmp/gameapp/share", "XDG_DATA_DIRS=/tmp/gameapp2/share"},
+      {"XDG_CONFIG_DIRS=/tmp/gameapp/etc/xdg:/etc/xdg", "XDG_CONFIG_DIRS=/etc/xdg"},
+      {"PYTHONPATH=/tmp/gameapp/lib:/opt/py", "PYTHONPATH=/opt/py"},
+      {"PERL5LIB=/tmp/gameapp/perl:/usr/share/perl5", "PERL5LIB=/usr/share/perl5"},
+      {"GST_PLUGIN_SYSTEM_PATH_1_0=/usr/lib/gst:/tmp/gameapp/gst", "GST_PLUGIN_SYSTEM_PATH_1_0=/usr/lib/gst"},
+      /* single values inside APPDIR go whole, even list-shaped ones; outside stay */
+      {"VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/a.json:/tmp/gameapp/icd.json", NULL},
+      {"GDK_PIXBUF_MODULE_FILE=/tmp/gameapp/loaders.cache", NULL},
+      {"GSETTINGS_SCHEMA_DIR=/tmp/gameapp/share/glib-2.0/schemas", NULL},
+      {"GIO_MODULE_DIR=/tmp/gameapp2/gio", "GIO_MODULE_DIR=/tmp/gameapp2/gio"}};
+    static const char *const gone[] = {"XDG_DATA_DIRS=/tmp/gameapp/share", "GTK_PATH=/tmp/gameapp/gtk:/tmp/gameapp",
+      "QT_PLUGIN_PATH=/tmp/gameapp/plugins", "PERLLIB=/tmp/gameapp/p"};
+    for (i = 0; i < sizeof lists / sizeof *lists; ++i) {
+      int is_path = !strncmp(lists[i].in, "PATH=", 5);
+      char *src[] = {(char *)"APPDIR=/tmp/gameapp", (char *)lists[i].in, (char *)"PATH=/x", NULL};
+      char **out;
+      if (is_path) src[2] = NULL;
+      out = yg__start_linux_child_env(src);
+      CHECK(out != NULL);
+      if (!out) continue;
+      if (lists[i].want && strcmp(lists[i].want, YG__START_DEFAULT_PATH)) {
+        CHECK(out[0] && !strcmp(out[0], lists[i].want));
+        k = 1;
+      } else {
+        k = 0;
+      }
+      if (!is_path) { CHECK(out[k] && !strcmp(out[k], "PATH=/x")); ++k; }
+      else if (!lists[i].want || !strcmp(lists[i].want, YG__START_DEFAULT_PATH)) {
+        CHECK(out[k] && !strcmp(out[k], YG__START_DEFAULT_PATH)); ++k;
+      }
+      CHECK(out[k] && !strcmp(out[k], "APPIMAGELAUNCHER_DISABLE=1") && out[k + 1] == NULL);
+      free(out);
+    }
+    for (i = 0; i < sizeof gone / sizeof *gone; ++i) {
+      char *src[] = {(char *)"APPDIR=/tmp/gameapp/", (char *)gone[i], (char *)"PATH=/usr/bin", NULL};
+      char **out = yg__start_linux_child_env(src);
+      CHECK(out && !strcmp(out[0], "PATH=/usr/bin") && !strcmp(out[1], "APPIMAGELAUNCHER_DISABLE=1") && !out[2]);
+      free(out);
+    }
+  }
+  /* Two PATHs: the first, all inside the mount, goes; the second is kept and no default is added.
+     An APPDIR holding ':' never matches (parts are split there). */
+  ++cases;
+  {
+    char *two[] = {(char *)"APPDIR=/tmp/gameapp", (char *)"PATH=/tmp/gameapp/bin", (char *)"PATH=/usr/bin", NULL};
+    char *colon[] = {(char *)"APPDIR=/tmp/a:b", (char *)"PATH=/tmp/a:b/bin:/usr/bin", NULL};
+    char **out = yg__start_linux_child_env(two);
+    CHECK(out && !strcmp(out[0], "PATH=/usr/bin") && !strcmp(out[1], "APPIMAGELAUNCHER_DISABLE=1") && !out[2]);
+    free(out);
+    out = yg__start_linux_child_env(colon);
+    CHECK(out && out[0] == colon[1] && !strcmp(out[1], "APPIMAGELAUNCHER_DISABLE=1") && !out[2]);
+    free(out);
+  }
+  /* No APPDIR: lists stay as they are; PATH still defaulted when missing or empty. */
+  ++cases;
+  {
+    char *keep[] = {(char *)"PATH=/tmp/gameapp/bin:/usr/bin", (char *)"XDG_DATA_DIRS=/tmp/gameapp/share", NULL};
+    char *none[] = {NULL};
+    char *empty[] = {(char *)"PATH=", (char *)"HOME=/h", NULL};
+    char **out = yg__start_linux_child_env(keep);
+    CHECK(out && out[0] == keep[0] && out[1] == keep[1] && !strcmp(out[2], "APPIMAGELAUNCHER_DISABLE=1") && !out[3]);
+    free(out);
+    out = yg__start_linux_child_env(none);
+    CHECK(out && !strcmp(out[0], YG__START_DEFAULT_PATH) && !strcmp(out[1], "APPIMAGELAUNCHER_DISABLE=1") && !out[2]);
+    free(out);
+    out = yg__start_linux_child_env(empty);
+    CHECK(out && !strcmp(out[0], "HOME=/h") && !strcmp(out[1], YG__START_DEFAULT_PATH) &&
+          !strcmp(out[2], "APPIMAGELAUNCHER_DISABLE=1") && !out[3]);
+    free(out);
+  }
+
+  /* Owner and mode: this user or root, never writable by others; group-writable only for the
+     user's own primary group (uid 1000, gid 1000 here). */
+  ++cases;
+  CHECK(yg__start_linux_mode_ok(1000, 1000, 0100755, 1000, 1000));
+  CHECK(yg__start_linux_mode_ok(1000, 1000, 0100775, 1000, 1000)); /* Ubuntu's umask 002 */
+  CHECK(yg__start_linux_mode_ok(0, 0, 0100755, 1000, 1000));
+  CHECK(yg__start_linux_mode_ok(1000, 50, 040700, 1000, 1000));
+  CHECK(!yg__start_linux_mode_ok(1001, 1000, 0100755, 1000, 1000)); /* another user's */
+  CHECK(!yg__start_linux_mode_ok(1000, 1000, 0100777, 1000, 1000)); /* anyone may write */
+  CHECK(!yg__start_linux_mode_ok(1000, 1000, 0100757, 1000, 1000));
+  CHECK(!yg__start_linux_mode_ok(1000, 100, 0100775, 1000, 1000));  /* a shared group may write */
+  CHECK(!yg__start_linux_mode_ok(1000, 100, 0100775, 1000, 100));   /* primary, but shared (users) */
+  CHECK(yg__start_linux_mode_ok(1000, 100, 0100755, 1000, 100));    /* ... fine when it cannot write */
+  CHECK(!yg__start_linux_mode_ok(0, 0, 041777, 1000, 1000));        /* /tmp */
+  CHECK(!yg__start_linux_mode_ok(0, 0, 0100775, 1000, 1000));       /* root's, group root writes */
+
+  ++cases;
+  memset(head, 0, sizeof head);
+  memcpy(head, "\x7f" "ELF\x02\x01\x01\x00" "AI\x02", 11);
+  CHECK(yg__start_appimage_magic(head, 16) && yg__start_appimage_magic(head, 11));
+  CHECK(!yg__start_appimage_magic(head, 10));
+  head[10] = 1; /* a type 1 AppImage */
+  CHECK(!yg__start_appimage_magic(head, 16));
+  head[10] = 2;
+  head[9] = 'X';
+  CHECK(!yg__start_appimage_magic(head, 16)); /* a plain ELF program */
+  memcpy(head, "#!/bin/sh\nexec x", 16);
+  CHECK(!yg__start_appimage_magic(head, 16)); /* a script */
+
+  /* Steam's markers count when set and not blank (desktop/src/steam-input.ts trims the same way). */
+  ++cases;
+  CHECK(!yg__start_linux_steam_value(NULL));
+  CHECK(!yg__start_linux_steam_value(""));
+  CHECK(!yg__start_linux_steam_value(" "));
+  CHECK(!yg__start_linux_steam_value(" \t\r\n\v\f"));
+  CHECK(yg__start_linux_steam_value("0")); /* a non-Steam shortcut's SteamAppId */
+  CHECK(yg__start_linux_steam_value(" 480 "));
+  CHECK(yg__start_linux_steam_value("x"));
+  CHECK(sizeof yg__start_steam_markers / sizeof *yg__start_steam_markers == 4);
+  CHECK(!strcmp(yg__start_steam_markers[0], "SteamAppId") && !strcmp(yg__start_steam_markers[1], "SteamGameId"));
+  CHECK(!strcmp(yg__start_steam_markers[2], "SteamClientLaunch") && !strcmp(yg__start_steam_markers[3], "SteamOverlayGameId"));
+}
+
+/* Linux takes the same find/identity/version/check/launch sequence as Mac (the file checks stand
+   where the signature is), never reads a Windows update marker, and shows the same texts. */
+static void linux_tests(void) {
+  unsigned flavour, tray, mask;
+  yg_start_options o;
+  yg__start_test_windows = yg__start_test_macos = 0;
+  yg__start_test_linux = 1;
+  marker = marker_later = 1;
+  marker_cost = 0;
+  download = 0;
+  for (flavour = 0; flavour < 2; ++flavour)
+    for (tray = 0; tray < TRAYS; ++tray)
+      for (mask = 0; mask < 8192 * 3; ++mask) {
+        int ask = (int)(mask / 8192);
+        int tried, found, named, fresh, launch, started, quiet, offers, text, steam;
+        yg_start_result expected;
+        ++cases;
+        memset(&o, 0, sizeof o);
+        o.game = "start-test";
+        o.staging = want_staging = (int)flavour;
+        o.tray_from = trays[tray].tray_from;
+        memcpy(have_version, trays[tray].have, sizeof have_version);
+        version_reads = !!(mask & 1);
+        signed_ok = !!(mask & 2);
+        launches = !!(mask & 4);
+        after = !!(mask & 8);
+        o.open_wait_ms = (mask & 16) ? 1200 : 0;
+        o.no_open = !!(mask & 32);
+        o.quiet = !!(mask & 64);
+        quiet_env = !!(mask & 128);
+        finds = !!(mask & 256);
+        program_now = (mask & 512) ? &genuine[flavour] : &uninstaller[flavour];
+        picks_get = !!(mask & 1024);
+        o.ask = ask;
+        steam = !!(mask & 2048);
+        memset(steam_env, 0, sizeof steam_env);
+        if (steam) steam_env[tray % 4] = tray < 4 ? "480" : " 0"; /* each marker; a shortcut's 0 */
+        raised = !!(mask & 4096);
+        running = 0;
+        installed = 1;
+        quiet = o.quiet || quiet_env;
+        tried = !quiet && !o.no_open && !steam && !raised && trays[tray].valid;
+        found = tried && finds;
+        named = found && (mask & 512);
+        fresh = named && version_reads && trays[tray].new_enough;
+        launch = fresh && signed_ok;
+        started = launch && launches;
+        offers = !quiet && ask != YG_START_ASK_LATER && !(started && (!o.open_wait_ms || after));
+        text = !named ? YG__START_TEXT_NOT_RUNNING : !fresh ? YG__START_TEXT_UPDATE :
+          !signed_ok ? YG__START_TEXT_NOT_RUNNING : YG__START_TEXT_DIDNT_OPEN;
+        expected = !offers ? (started && (!o.open_wait_ms || after) ? YG_START_OPENED : YG_START_INSTALLED) :
+          picks_get ? YG_START_UNAVAILABLE : YG_START_DECLINED;
+        reset();
+        CHECK(yg_start(&o) == expected);
+        CHECK(find_calls == tried && named_calls == found && close_calls == found && open_finds == 0);
+        CHECK(version_calls == named && signed_calls == fresh && launch_calls == launch);
+        CHECK(marker_calls == 0 && installed_version_calls == 0);
+        /* Raised rights, or Steam started the game: never started here */
+        CHECK(raised_calls == (!quiet && !o.no_open) && steam_calls == (!quiet && !o.no_open && !raised));
+        CHECK(offer_calls == offers && download_calls == (offers && picks_get));
+        if (offers) CHECK(offer_text == text && offer_on_use == (ask == YG_START_ASK_ON_USE));
+        if (launch_calls) CHECK(program_now == &genuine[flavour] && trays[tray].new_enough && signed_calls);
+        CHECK(sleeps == (started && o.open_wait_ms ? (after ? 1 : 3) : 0));
+        CHECK(slept == (started && o.open_wait_ms ? (after ? 500u : 1200u) : 0u) && last_sleep_ok);
+        CHECK(running_calls == 1 + sleeps);
+      }
+  /* The Linux tray floor raises a lower tray_from: an app older than the floor is never started (it would
+     open its whole window over the game) and the window says it needs an update; at the floor it starts.
+     Each flavour reads its own floor. */
+  for (flavour = 0; flavour < 2; ++flavour) {
+    unsigned at;
+    for (at = 0; at < 2; ++at) {
+      ++cases;
+      memset(&o, 0, sizeof o);
+      o.game = "start-test";
+      o.staging = want_staging = (int)flavour;
+      o.tray_from = "0.13.1407";
+      test_linux_floor = flavour ? "0.0.0" : "0.13.2000";
+      test_linux_floor_staging = flavour ? "0.13.2000" : "0.0.0";
+      have_version[0] = 0, have_version[1] = 13, have_version[2] = at ? 2000 : 1999;
+      version_reads = signed_ok = launches = finds = 1;
+      after = picks_get = raised = quiet_env = 0;
+      o.open_wait_ms = 0;
+      o.ask = 0;
+      memset(steam_env, 0, sizeof steam_env);
+      program_now = &genuine[flavour];
+      running = 0;
+      installed = 1;
+      reset();
+      (void)yg_start(&o);
+      CHECK(version_calls == 1 && launch_calls == at);
+      if (!at) CHECK(offer_calls == 1 && offer_text == YG__START_TEXT_UPDATE);
+    }
+  }
+  test_linux_floor = test_linux_floor_staging = "0.0.0";
+  /* Not installed: never looked for, the small window offers YouGame. */
+  ++cases;
+  memset(&o, 0, sizeof o);
+  o.game = "start-test";
+  o.tray_from = "0.13.1407";
+  want_staging = running = quiet_env = picks_get = 0;
+  installed = 0;
+  reset();
+  CHECK(yg_start(&o) == YG_START_DECLINED && !find_calls && offer_text == YG__START_TEXT_MISSING);
+  memset(steam_env, 0, sizeof steam_env);
+  raised = 0;
+  yg__start_test_linux = 0;
+  marker = marker_later = 0;
 }
 
 /* Decision 5 ("once, then at the button"): Play offline pressed in the window at start is
@@ -2190,6 +2784,7 @@ int main(void) {
      Get YouGame, download page opens, the program is the YouGame app (else the uninstaller), a valid
      update marker at the first look, one appearing while the hook waits, the marker's version
      already installed (a leftover); times seven tray_from cases. */
+  steam_env[0] = "480"; /* Steam markers never matter off Linux */
   /* ...and when the game asks: at start, later (start quietly, never a window), on use, and a value
      the header doesn't know (taken as at start). */
   for (ask_i = 0; ask_i < 4; ++ask_i)
@@ -2293,7 +2888,7 @@ int main(void) {
       } else {
         CHECK(sleeps == 0);
       }
-      CHECK(running_calls == 1 + sleeps);
+      CHECK(running_calls == 1 + sleeps && steam_calls == 0);
       /* The marker is read once after the first look, then at each poll the channel did not answer;
          never on macOS or Linux. */
       CHECK(marker_calls == (!running && yg__start_test_windows) + (waits && !after ? sleeps : 0));
@@ -2591,6 +3186,8 @@ int main(void) {
   offline_tests();
   mac_adapter_tests();
   macos_tests();
+  linux_adapter_tests();
+  linux_tests();
   background_tests();
   box_tests();
   printf("yougame_start_test: %u cases, %u checks passed\n", cases, checks);

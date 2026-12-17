@@ -41,12 +41,21 @@
  *      macOS checks its bundle identity, version and Developer ID signature, then uses
  *      /usr/bin/open -g -j -a <bundle> --args --yougame-tray: hidden, in the background, menu bar
  *      icon only (Dock icon kept). The update-marker branch remains Windows-only.
+ *      Linux reads the desktop entry the app writes for itself
+ *      ($XDG_DATA_HOME/applications/yougame[-staging].desktop, the link type's handler), takes its
+ *      Exec only in the exact shape the app writes (one quoted absolute .AppImage path, optionally
+ *      "--ozone-platform=x11", then %U), its version from X-YouGame-Version, checks the file is a
+ *      type 2 AppImage that only this user (or root) can change, then starts that file directly
+ *      (posix_spawn, an argv array, never a shell) with the tray link, in a session (or process group) of its own,
+ *      without the game's Steam, loader or Electron settings: no window, tray icon only.
+ *      Not when Steam started the game (SteamAppId, SteamGameId, SteamClientLaunch or
+ *      SteamOverlayGameId set): Steam would hold YouGame with the game, so the normal offer
+ *      applies instead; the same for a game running setuid or setgid.
  *      YG_START_OPENED. With `open_wait_ms` set and YouGame not up in that time, the small window
  *      below says "YouGame didn't open".
- *      Otherwise nothing is started and the small window says why: "YouGame needs an update" when
+ *      Otherwise nothing is started and the small window says "Update YouGame to play online" when
  *      the installed version is older than `tray_from` (or its file version cannot be read), else
- *      "YouGame isn't running" (also when its identity cannot be read). Linux always takes this
- *      path: a Linux desktop may have no tray.
+ *      "Open YouGame to play online" (also when its identity cannot be read).
  *   3. YouGame is not on this computer: the small window says "Play online with YouGame"
  *      ("Play <game> online" with a name), with "Get YouGame" and the brand "YouGame".
  * The small window is YouGame's own, with two buttons. On Windows, for a first install, pressing
@@ -85,7 +94,8 @@
  * %LOCALAPPDATA%\YouGame Start, removed after it ran. The only programs it starts, after the
  * player's answer or the checks above: on Windows the signed YouGame program at its install location,
  * with the tray link (not when the game runs as administrator), and that installer once its
- * Fluo Inc. signature checks out, with /S; on Mac codesign and open for the verified bundle; everywhere the system's opener for one fixed https address (the
+ * Fluo Inc. signature checks out, with /S; on Mac codesign and open for the verified bundle; on Linux the checked AppImage;
+ * everywhere the system's opener for one fixed https address (the
  * download page); on Linux also zenity or kdialog (the small window). All by absolute path. On macOS and Linux a game
  * that ignores SIGCHLD or reaps every child itself makes those answers read as failures.
  *
@@ -111,11 +121,14 @@
  * MIT licence (see LICENSE beside this file).
  */
 /* Strict C (-std=c99) hides glibc's POSIX declarations, which the implementation needs: include this
-   header before libc headers in that one file. Only then, and only in strict mode, is the feature
-   macro set, so a gnu/C++ build and every other file keep glibc's defaults untouched. */
+   header before libc headers in that one file. Only then, and only in strict mode, are the feature
+   macros set, so a gnu/C++ build and every other file keep glibc's defaults untouched. XSI (700)
+   as well as POSIX 2008: realpath is XSI in glibc's headers (a strict -std=c99 build on Ubuntu 24.04
+   failed on it, 11-17). */
 #if defined(__linux__) && defined(YOUGAME_START_IMPLEMENTATION) && defined(__STRICT_ANSI__) && \
-    !defined(_POSIX_C_SOURCE)
+    !defined(_POSIX_C_SOURCE) && !defined(_XOPEN_SOURCE)
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #endif
 #ifndef YOUGAME_START_H
 #define YOUGAME_START_H
@@ -128,7 +141,7 @@ extern "C" {
 
 typedef enum yg_start_result {
   YG_START_RUNNING = 0,     /* YouGame is running: nothing was shown */
-  YG_START_OPENED = 1,      /* Windows/macOS: installed YouGame was started quietly */
+  YG_START_OPENED = 1,      /* Installed YouGame was started quietly */
   YG_START_OFFERED = 2,     /* the small window was shown and the player pressed Get YouGame;
                                the download page is open */
   YG_START_DECLINED = 3,    /* the small window was shown and the player pressed Play offline (or closed
@@ -161,12 +174,12 @@ typedef struct yg_start_options {
   const char *game;      /* required: the game's slug, a-z 0-9 and '-', at most 80 characters */
   int staging;           /* 1 = YouGame's staging app and site (test builds); 0 = YouGame */
   int quiet;             /* 1 = never show a window and never start anything; only report */
-  unsigned open_wait_ms; /* Windows, after starting YouGame in the tray: wait up to this long for it
+  unsigned open_wait_ms; /* After starting YouGame in the tray: wait up to this long for it
                             to be running (0 = return at once, the usual choice; at most 60000). If it
                             is not running by then, the small window says "YouGame didn't open". */
   int no_open;           /* 1 = never start an installed YouGame on its own; show the small window
                             instead (Windows: its Open YouGame button still starts it, the player's choice) */
-  const char *tray_from; /* Windows: the first YouGame version that starts hidden in the tray, as
+  const char *tray_from; /* First YouGame version with tray start on the target OS, e.g.
                             "0.13.1407". An installed YouGame older than this is never started (it
                             would show its whole window); the small window says it needs an update.
                             NULL (or not three dot-separated numbers) = never start it on its own
@@ -402,7 +415,7 @@ static int yg__start_compose(int which, int on_use, const char *name, int needs,
 #define YG__START_WIDE_(s) L##s
 #define YG__START_WIDE(s) YG__START_WIDE_(s)
 
-/* What a tray start attempt came to (Windows and macOS; the test seam drives it everywhere). */
+/* What a tray start attempt came to (Windows, macOS and Linux; the test seam drives it everywhere). */
 #define YG__START_TRAY_STARTED 0 /* the verified app was started with the tray link or Mac flag */
 #define YG__START_TRAY_OLD 1     /* its version is older than tray_from, or could not be read */
 #define YG__START_TRAY_REFUSED 2 /* no usable program, not the YouGame app, or not signed */
@@ -424,6 +437,16 @@ static int yg__start_slug_ok(const char *s) {
 
 /* "0.13.1407" -> {0, 13, 1407}: exactly three dot-separated numbers, each 0..65535 (a Windows file
    version's first three parts). Anything else is refused. */
+/* The first YouGame Linux app that treats the tray link as a quiet start (desktop main.ts). A game's
+   tray_from below it is raised to it on Linux. Placeholders above every published Linux app until that
+   release ships; lower them to its real versions then. */
+#ifndef YG__START_LINUX_TRAY_FLOOR
+#define YG__START_LINUX_TRAY_FLOOR "0.13.54"
+#endif
+#ifndef YG__START_LINUX_TRAY_FLOOR_STAGING
+#define YG__START_LINUX_TRAY_FLOOR_STAGING "0.13.99999"
+#endif
+
 static int yg__start_version_parse(const char *s, unsigned out[3]) {
   int part = 0, digits = 0;
   if (!s) return 0;
@@ -1114,13 +1137,369 @@ static int yg__start_get_begin(int staging, const char *game);
 static int yg__start_download_page(int staging, const char *game);
 #endif
 
+#if defined(__linux__) || defined(YOUGAME_START_TESTING)
+/* THE LINUX TRAY START's pure checks (the seam tests run them on any system). An AppImage has no
+   installer: the app writes its own desktop entry at each start (desktop/src/linux-desktop.ts
+   desktopEntry, main.ts linuxDesktopEntry), only for an AppImage started as one
+   (os-handlers.ts linuxInstalled). It is the only program the hook starts on Linux, and only when
+   that entry has exactly the shape the app writes:
+     [Desktop Entry]
+     Type=Application
+     Name=YouGame
+     Exec="<absolute path to the .AppImage>" "--ozone-platform=x11" %U   (before 10-22: no switch)
+     MimeType=x-scheme-handler/yougame[-staging];
+     X-YouGame-Version=<version>
+   Anything else (an unquoted path, a shell or env wrapper, another argument or field code, an
+   escape) is not the app's entry, and nothing is started. */
+#define YG__START_LINUX_PATH_CAP 1024
+#define YG__START_LINUX_ENTRY_CAP 4096
+#define YG__START_X11_SWITCH "--ozone-platform=x11"
+
+typedef struct yg__start_linux_entry {
+  char path[YG__START_LINUX_PATH_CAP]; /* the AppImage, from Exec */
+  int x11;                             /* Exec carries the X11 switch */
+  int named;                           /* the app's own entry, for this flavour */
+  int versioned;                       /* X-YouGame-Version is three numbers */
+  unsigned version[3];
+} yg__start_linux_entry;
+
+static char yg__start_lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c; }
+
+/* A folder or file name of `path` (from `at`, `n` characters) is `word`, ASCII letters in any case. */
+static int yg__start_seg_is(const char *at, size_t n, const char *word) {
+  size_t i;
+  for (i = 0; i < n; ++i)
+    if (!word[i] || yg__start_lower(at[i]) != word[i]) return 0;
+  return !word[i];
+}
+
+/* electron-builder output: (win|linux)(-[a-z0-9]+)*-unpacked or, under release, mac(-[a-z0-9]+)*. */
+static int yg__start_build_folder(const char *at, size_t n, int mac) {
+  size_t i = 0, run;
+  if (mac) {
+    if (n < 3 || !yg__start_seg_is(at, 3, "mac")) return 0;
+    i = 3;
+    if (n == 3) return 1;
+  } else if (n >= 4 && yg__start_seg_is(at, 3, "win")) i = 3;
+  else if (n >= 6 && yg__start_seg_is(at, 5, "linux")) i = 5;
+  else return 0;
+  for (;;) {
+    if (i >= n || at[i] != '-') return 0;
+    ++i;
+    for (run = 0; i + run < n && at[i + run] != '-'; ++run) {
+      char c = yg__start_lower(at[i + run]);
+      if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return 0;
+    }
+    if (!run) return 0;
+    if (i + run == n) return mac || yg__start_seg_is(at + i, run, "unpacked");
+    i += run;
+  }
+}
+
+/* The AppImage path the entry names. Absolute, under the cap, plain text (no control character and
+   none of " \ ` $ %, which the app would have escaped: refused rather than unescaped), no empty, "."
+   or ".." part, a file name ending in .AppImage (any letter case, as os-handlers.ts linuxInstalled),
+   and none of the build or worktree folders os-handlers.ts devPathReason refuses: a part containing
+   "worktree", (win|linux)-*-unpacked, release-staging, .claude, or desktop/release. */
+static int yg__start_linux_path_ok(const char *path) {
+  const char *seg, *prev = NULL;
+  size_t n, prev_n = 0, i;
+  if (!path || path[0] != '/') return 0;
+  n = strlen(path);
+  if (n >= YG__START_LINUX_PATH_CAP) return 0;
+  for (i = 0; i < n; ++i) {
+    unsigned char c = (unsigned char)path[i];
+    if (c < 32 || c == 127 || c == '"' || c == '\\' || c == '`' || c == '$' || c == '%') return 0;
+  }
+  if (n < 10 || !yg__start_seg_is(path + n - 9, 9, ".appimage") || path[n - 10] == '/') return 0;
+  for (seg = path + 1;; seg += n + 1) {
+    const char *end = strchr(seg, '/');
+    n = end ? (size_t)(end - seg) : strlen(seg);
+    if (!n || (n == 1 && seg[0] == '.') || (n == 2 && seg[0] == '.' && seg[1] == '.')) return 0;
+    for (i = 0; i + 8 <= n; ++i)
+      if (yg__start_seg_is(seg + i, 8, "worktree")) return 0;
+    if (yg__start_build_folder(seg, n, 0) || yg__start_seg_is(seg, n, "release-staging") ||
+        yg__start_seg_is(seg, n, ".claude")) return 0;
+    if (prev && yg__start_seg_is(prev, prev_n, "release") && yg__start_build_folder(seg, n, 1)) return 0;
+    if (prev && prev_n == 7 && !memcmp(prev, "desktop", 7) && n == 7 && !memcmp(seg, "release", 7))
+      return 0;
+    if (!end) return 1;
+    prev = seg;
+    prev_n = n;
+  }
+}
+
+/* Exec's value, exactly as the app writes it: "<path>" %U, or "<path>" "--ozone-platform=x11" %U,
+   single spaces, nothing after. The path itself must pass yg__start_linux_path_ok. */
+static int yg__start_linux_exec_parse(const char *exec, char *path, size_t cap, int *x11) {
+  const char *close;
+  size_t n;
+  if (exec[0] != '"' || !(close = strchr(exec + 1, '"'))) return 0;
+  n = (size_t)(close - exec - 1);
+  if (n >= cap) return 0;
+  memcpy(path, exec + 1, n);
+  path[n] = 0;
+  if (!yg__start_linux_path_ok(path)) return 0;
+  if (!strcmp(close + 1, " %U")) *x11 = 0;
+  else if (!strcmp(close + 1, " \"" YG__START_X11_SWITCH "\" %U")) *x11 = 1;
+  else return 0;
+  return 1;
+}
+
+/* Reads the entry's text (n bytes, no NUL). Its first group must be [Desktop Entry] (blank lines and
+   # comments before it allowed); only that group is read. Type, Name, Exec, MimeType and
+   X-YouGame-Version each at most once (a second one refuses the entry), as Key=value with no space;
+   any other key is skipped. named: Type=Application, Name=YouGame, the flavour's MimeType alone,
+   and an Exec yg__start_linux_exec_parse takes. versioned: X-YouGame-Version is three numbers
+   (yg__start_version_parse). */
+static void yg__start_linux_entry_read(const char *text, size_t n, int staging, yg__start_linux_entry *e) {
+  static const char *const keys[5] = {"Type=", "Name=", "Exec=", "MimeType=", "X-YouGame-Version="};
+  const char *mime = staging ? "x-scheme-handler/yougame-staging;" : "x-scheme-handler/yougame;";
+  char line[YG__START_LINUX_ENTRY_CAP + 1];
+  int seen[5] = {0, 0, 0, 0, 0}, ok[5] = {0, 0, 0, 0, 0}, group = 0, twice = 0;
+  size_t at = 0;
+  memset(e, 0, sizeof *e);
+  if (n > YG__START_LINUX_ENTRY_CAP || memchr(text, 0, n)) return;
+  while (at < n && group >= 0) {
+    const char *nl = (const char *)memchr(text + at, '\n', n - at);
+    size_t len = nl ? (size_t)(nl - text - at) : n - at, k;
+    memcpy(line, text + at, len);
+    line[len] = 0;
+    at += len + 1;
+    if (!len || line[0] == '#') continue;
+    if (line[0] == '[') {
+      if (group || strcmp(line, "[Desktop Entry]")) group = -1;
+      else group = 1;
+      continue;
+    }
+    if (!group) return; /* a key before any group */
+    for (k = 0; k < 5; ++k) {
+      size_t kn = strlen(keys[k]);
+      const char *v = line + kn;
+      if (strncmp(line, keys[k], kn)) continue;
+      if (seen[k]++) twice = 1;
+      if (k == 0) ok[k] = !strcmp(v, "Application");
+      else if (k == 1) ok[k] = !strcmp(v, "YouGame");
+      else if (k == 2) ok[k] = yg__start_linux_exec_parse(v, e->path, sizeof e->path, &e->x11);
+      else if (k == 3) ok[k] = !strcmp(v, mime);
+      else ok[k] = yg__start_version_parse(v, e->version);
+      break;
+    }
+  }
+  if (twice) {
+    memset(e, 0, sizeof *e);
+    return;
+  }
+  e->named = ok[0] && ok[1] && ok[2] && ok[3];
+  e->versioned = ok[4];
+  if (!e->named) e->path[0] = 0;
+}
+
+/* The argv the hook starts: the AppImage, the entry's X11 switch when it has one, the tray link. */
+static void yg__start_linux_launch_argv(char *path, int x11, int staging, char *argv[4]) {
+  int i = 0;
+  argv[i++] = path;
+  if (x11) argv[i++] = (char *)YG__START_X11_SWITCH;
+  argv[i++] = (char *)(staging ? "yougame-staging://tray" : "yougame://tray");
+  argv[i] = NULL;
+}
+
+/* Environment entries ("NAME=value", exact case) the started YouGame does not get from the game:
+   YouGame's own and Electron's switches (YOUGAME_*, ELECTRON_*: ELECTRON_RUN_AS_NODE would run it as
+   plain Node), Node's preload and extra-CA settings, every loader setting (LD_*: Steam's overlay
+   LD_PRELOAD and runtime LD_LIBRARY_PATH are the game's, not YouGame's), Steam's launch markers
+   (YouGame would read itself as started by Steam: desktop/src/steam-input.ts) and the rest of what
+   Steam sets for the game alone (STEAM_RUNTIME*, PRESSURE_VESSEL_*, its overlay's Vulkan layer
+   ENABLE_VK_LAYER_VALVE*, its controller hiding SDL_GAMECONTROLLER* and SDL_JOYSTICK*: YouGame
+   outlives the game and sets its own for its children), and an AppImage game's own APPIMAGE,
+   APPDIR, ARGV0 and OWD (YouGame's AppImage sets its own), the desktop's launch feedback tokens
+   (DESKTOP_STARTUP_ID, XDG_ACTIVATION_TOKEN: the game's own start), and any APPIMAGELAUNCHER_DISABLE
+   (yg__start_linux_child_env sets its own). With `appdir` (APPDIR's value, or NULL) also any other
+   variable that is not a path list (yg__start_linux_env_list) and points into that game's mount: a
+   ':'-separated part of its value inside `appdir` (GDK_PIXBUF_MODULE_FILE, GIO_MODULE_DIR,
+   GSETTINGS_SCHEMA_DIR and the like); path lists are filtered part by part instead
+   (yg__start_linux_child_env). Everything else is kept: DISPLAY, WAYLAND_DISPLAY, XDG_*,
+   DBUS_SESSION_BUS_ADDRESS, HOME and the rest of the session. */
+static int yg__start_linux_in_appdir(const char *s, size_t n, const char *dir);
+static int yg__start_linux_env_list(const char *entry, size_t n);
+static int yg__start_linux_env_drop(const char *entry, const char *appdir) {
+  static const char *const names[] = {"NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "SteamAppId",
+    "SteamGameId", "SteamClientLaunch", "SteamOverlayGameId", "APPIMAGE", "APPDIR", "ARGV0", "OWD",
+    "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN", "APPIMAGELAUNCHER_DISABLE",
+    /* An AppImage runtime mounts and runs the image TARGET_APPIMAGE names instead of its own file: a game
+       started through a wrapper would otherwise have YouGame's runtime start the game's image. */
+    "TARGET_APPIMAGE"};
+  static const char *const starts[] = {"YOUGAME_", "ELECTRON_", "LD_", "STEAM_RUNTIME",
+    "PRESSURE_VESSEL_", "ENABLE_VK_LAYER_VALVE", "SDL_GAMECONTROLLER", "SDL_JOYSTICK"};
+  size_t n = 0, i;
+  if (!entry) return 0;
+  while (entry[n] && entry[n] != '=') ++n;
+  for (i = 0; i < sizeof starts / sizeof *starts; ++i)
+    if (!strncmp(entry, starts[i], strlen(starts[i])) && n >= strlen(starts[i])) return 1;
+  for (i = 0; i < sizeof names / sizeof *names; ++i)
+    if (strlen(names[i]) == n && !strncmp(entry, names[i], n)) return 1;
+  if (appdir && entry[n] == '=' && !yg__start_linux_env_list(entry, n)) {
+    const char *c = entry + n + 1, *e;
+    for (;;) {
+      e = strchr(c, ':');
+      if (!e) e = c + strlen(c);
+      if (yg__start_linux_in_appdir(c, (size_t)(e - c), appdir)) return 1;
+      if (!*e) break;
+      c = e + 1;
+    }
+  }
+  return 0;
+}
+
+/* The n bytes at s name `dir` itself or something inside it ("dir" or "dir/..."; "dir2" is not), with
+   `dir` an absolute path longer than "/" (anything else never matches). */
+static int yg__start_linux_in_appdir(const char *s, size_t n, const char *dir) {
+  size_t d;
+  if (!dir || dir[0] != '/' || !dir[1]) return 0;
+  d = strlen(dir);
+  while (d > 1 && dir[d - 1] == '/') --d; /* "/tmp/gameapp/" is "/tmp/gameapp" */
+  if (d < 2) return 0;
+  return n >= d && !strncmp(s, dir, d) && (n == d || s[d] == '/');
+}
+
+/* The variable (its name the first n bytes of entry) is a ':'-separated path list: PATH, a name
+   ending in PATH (GTK_PATH, QT_PLUGIN_PATH, PYTHONPATH, MANPATH...), in _DIRS (XDG_DATA_DIRS,
+   XDG_CONFIG_DIRS) or in _PATH_1_0 (GST_PLUGIN_SYSTEM_PATH_1_0), PERLLIB, PERL5LIB or
+   GIO_EXTRA_MODULES. */
+static int yg__start_linux_env_list(const char *entry, size_t n) {
+  static const char *const names[] = {"PERLLIB", "PERL5LIB", "GIO_EXTRA_MODULES"};
+  static const char *const ends[] = {"PATH", "_DIRS", "_PATH_1_0"};
+  size_t i, k;
+  for (i = 0; i < sizeof names / sizeof *names; ++i)
+    if (strlen(names[i]) == n && !strncmp(entry, names[i], n)) return 1;
+  for (i = 0; i < sizeof ends / sizeof *ends; ++i) {
+    k = strlen(ends[i]);
+    if (n >= k && !strncmp(entry + n - k, ends[i], k)) return 1;
+  }
+  return 0;
+}
+
+/* When a ':'-separated part of entry's value is inside `dir`: "NAME=" and the other parts, in order,
+   into out (at least strlen(entry) + 1 bytes), leaving out empty parts too (the current folder, so
+   ":/mount/bin:" leaves nothing), and returns 1. Returns 0, out untouched, when no part is inside.
+   Parts are split at every ':', so a mount whose own path holds ':' never matches. */
+static int yg__start_linux_list_filter(const char *entry, size_t n, const char *dir, char *out) {
+  const char *c, *e;
+  char *w = out;
+  int pass, inside = 0;
+  for (pass = 0; pass < 2; ++pass) {
+    c = entry + n + 1;
+    if (pass) {
+      memcpy(w, entry, n + 1);
+      w += n + 1;
+    }
+    for (;;) {
+      size_t len;
+      e = strchr(c, ':');
+      if (!e) e = c + strlen(c);
+      len = (size_t)(e - c);
+      if (yg__start_linux_in_appdir(c, len, dir)) {
+        inside = 1;
+      } else if (pass && len) {
+        if (w > out + n + 1) *w++ = ':';
+        memcpy(w, c, len);
+        w += len;
+      }
+      if (!*e) break;
+      c = e + 1;
+    }
+    if (!inside) return 0;
+  }
+  *w = 0;
+  return 1;
+}
+
+/* AppImageLauncher (if installed) offers to integrate an AppImage it sees start; this keeps its
+   window from showing over the game. */
+#define YG__START_APPIMAGELAUNCHER_OFF "APPIMAGELAUNCHER_DISABLE=1"
+
+/* PATH when the game's is missing or nothing of it is left. */
+#define YG__START_DEFAULT_PATH "PATH=/usr/local/bin:/usr/bin:/bin"
+
+/* The started YouGame's environment from `src` (NULL-ended): without yg__start_linux_env_drop's
+   entries; each path list (yg__start_linux_env_list) without its parts inside the game's mount
+   (APPDIR's value, its first entry as getenv reads it), and gone when nothing is left of it;
+   YG__START_DEFAULT_PATH when PATH is missing or empty; then YG__START_APPIMAGELAUNCHER_OFF. One
+   allocation (free it), or NULL when out of memory. */
+static char **yg__start_linux_child_env(char *const *src) {
+  const char *appdir = NULL;
+  size_t i, n = 0, bytes = 0, kept = 0, name;
+  int path = 0;
+  char **out, *at;
+  for (i = 0; src[i]; ++i) {
+    ++n;
+    bytes += strlen(src[i]) + 1;
+    if (!appdir && !strncmp(src[i], "APPDIR=", 7)) appdir = src[i] + 7;
+  }
+  out = (char **)malloc((n + 3) * sizeof *out + bytes);
+  if (!out) return NULL;
+  at = (char *)(out + n + 3);
+  for (i = 0; src[i]; ++i) {
+    char *entry = src[i];
+    if (yg__start_linux_env_drop(entry, appdir)) continue;
+    name = 0;
+    while (entry[name] && entry[name] != '=') ++name;
+    if (appdir && entry[name] == '=' && yg__start_linux_env_list(entry, name) &&
+        yg__start_linux_list_filter(entry, name, appdir, at)) {
+      if (!at[name + 1]) continue; /* nothing left of it */
+      entry = at;
+      at += strlen(at) + 1;
+    }
+    if (name == 4 && !strncmp(entry, "PATH=", 5)) {
+      if (!entry[5]) continue;
+      path = 1;
+    }
+    out[kept++] = entry;
+  }
+  if (!path) out[kept++] = (char *)YG__START_DEFAULT_PATH;
+  out[kept++] = (char *)YG__START_APPIMAGELAUNCHER_OFF;
+  out[kept] = NULL;
+  return out;
+}
+
+/* Owner and mode of the AppImage or its folder: this user's or root's, never writable by others; a
+   group may write only when it is this user's own primary group and that group's number is the
+   user's own (a private group: Ubuntu's umask 002 makes downloads group-writable for it). A shared
+   primary group such as users (100) never may. */
+static int yg__start_linux_mode_ok(unsigned long owner, unsigned long group, unsigned mode,
+                                   unsigned long uid, unsigned long gid) {
+  if (owner != uid && owner != 0) return 0;
+  if (mode & 0002u) return 0;
+  return !(mode & 0020u) || (group == gid && gid == uid);
+}
+
+/* An ELF file with the AppImage type 2 magic ("AI" 0x02 at byte 8): not a script, not a type 1. */
+static int yg__start_appimage_magic(const unsigned char *head, size_t n) {
+  return n >= 11 && head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F' &&
+         head[8] == 'A' && head[9] == 'I' && head[10] == 2;
+}
+
+/* Steam's launch markers, the ones desktop/src/steam-input.ts reads as "launched by Steam": a game
+   Steam started (a Steam game or a non-Steam shortcut) has at least one of them set and not blank. */
+static const char *const yg__start_steam_markers[] = {"SteamAppId", "SteamGameId", "SteamClientLaunch",
+  "SteamOverlayGameId"};
+static int yg__start_linux_steam_value(const char *v) {
+  if (!v) return 0;
+  while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r' || *v == '\v' || *v == '\f') ++v;
+  return *v != 0;
+}
+#endif
+
 #ifdef YOUGAME_START_TESTING
 /* The test translation unit defines these; no OS calls, apps or windows in seam builds. */
 typedef struct yg__start_app { int id; } yg__start_app;
 static int yg__start_test_windows; /* Windows tray and update-marker path */
-static int yg__start_test_macos; /* macOS tray path, without update markers; both 0 = Linux */
-#define YG__START_TRAY_SYSTEM (yg__start_test_windows || yg__start_test_macos)
+static int yg__start_test_macos; /* macOS tray path, without update markers */
+static int yg__start_test_linux; /* Linux tray path, without update markers; all 0 = no tray start */
+#define YG__START_TRAY_SYSTEM (yg__start_test_windows || yg__start_test_macos || yg__start_test_linux)
 #define YG__START_UPDATE_SYSTEM yg__start_test_windows
+#define YG__START_LINUX_HOLDS yg__start_test_linux
+static int yg__start_from_steam(void);
 static int yg__start_running(int staging);
 static int yg__start_installed(int staging);
 static int yg__start_app_find(int staging, yg__start_app *app);
@@ -3096,14 +3475,19 @@ static int yg__start_offer(const yg__start_win *win) {
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__GLIBC__) && !defined(POSIX_SPAWN_SETSID)
+/* glibc 2.26+ has it but shows it only to _GNU_SOURCE builds; an older glibc refuses the flag with
+   EINVAL, and yg__start_app_launch then takes a process group of its own instead. */
+#define POSIX_SPAWN_SETSID 0x80
+#endif
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreServices/CoreServices.h>
 #include <crt_externs.h>
 #include <pwd.h>
 #include <sys/mount.h>
-#include <time.h>
 #define YG__START_ENVIRON (*_NSGetEnviron())
 #else
 #include <dirent.h>
@@ -3111,14 +3495,17 @@ extern char **environ;
 #define YG__START_ENVIRON environ
 #endif
 
-/* A Mac has a menu bar; a Linux desktop need not have a tray. */
-#ifdef __APPLE__
+/* A Mac has a menu bar. A Linux desktop need not have a tray: the app then still starts with no
+   window (desktop/src/main.ts ensureTray), and the game reaches it over its channel. */
 #define YG__START_TRAY_SYSTEM 1
-#else
-#define YG__START_TRAY_SYSTEM 0
-#endif
 
 static void yg__start_sleep(unsigned ms) { poll(NULL, 0, (int)ms); }
+
+static unsigned long yg__start_ms(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+  return ((unsigned long)now.tv_sec * 1000UL + (unsigned long)now.tv_nsec / 1000000UL) & 0xFFFFFFFFUL;
+}
 
 static int yg__start_quiet_env(void) {
   const char *v = getenv("YOUGAME_START_QUIET");
@@ -3222,16 +3609,17 @@ static int yg__start_close_others(posix_spawn_file_actions_t *fa) {
 
 /* Absolute executables and argv arrays only (posix_spawn, never a shell or a PATH search), with
    stdin, stdout and stderr on /dev/null. The child inherits none of the game's other descriptors and
-   starts with no blocked signals and default handling for the common ones. */
-static int yg__start_spawn(const char *prog, char *const argv[], pid_t *pid) {
+   starts with no blocked signals and default handling for the common ones. `extra` adds spawn
+   flags (a new session or process group); with POSIX_SPAWN_SETPGROUP the group is the child's own.
+   0 when started, else the error. */
+static int yg__start_spawn_in(const char *prog, char *const argv[], char *const envp[], short extra,
+                              pid_t *pid) {
   posix_spawn_file_actions_t fa;
   posix_spawnattr_t attr;
   sigset_t none, dflt;
   int rc, attr_ok = 0;
-  short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+  short flags = (short)(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | extra);
 #ifdef __APPLE__
-  char **filtered = yg__start_mac_environment(YG__START_ENVIRON);
-  if (!filtered) return 0;
   flags |= POSIX_SPAWN_CLOEXEC_DEFAULT; /* only the descriptors the actions name reach the child */
 #endif
   sigemptyset(&none);
@@ -3248,6 +3636,7 @@ static int yg__start_spawn(const char *prog, char *const argv[], pid_t *pid) {
     rc = posix_spawnattr_setflags(&attr, flags);
     if (!rc) rc = posix_spawnattr_setsigmask(&attr, &none);
     if (!rc) rc = posix_spawnattr_setsigdefault(&attr, &dflt);
+    if (!rc && (extra & POSIX_SPAWN_SETPGROUP)) rc = posix_spawnattr_setpgroup(&attr, 0);
   }
   if (!rc) rc = posix_spawn_file_actions_init(&fa);
   if (!rc) {
@@ -3257,20 +3646,26 @@ static int yg__start_spawn(const char *prog, char *const argv[], pid_t *pid) {
 #ifdef __linux__
     if (!rc && !yg__start_close_others(&fa)) rc = EMFILE;
 #endif
-    if (!rc) rc = posix_spawn(pid, prog, &fa, &attr, argv,
-#ifdef __APPLE__
-                             filtered
-#else
-                             YG__START_ENVIRON
-#endif
-                             );
+    if (!rc) rc = posix_spawn(pid, prog, &fa, &attr, argv, envp);
     posix_spawn_file_actions_destroy(&fa);
   }
   if (attr_ok) posix_spawnattr_destroy(&attr);
+  return rc;
+}
+
+/* Every helper: Mac children get the filtered environment (yg__start_mac_environment), Linux
+   helpers (zenity, kdialog, xdg-open) the game's own. */
+static int yg__start_spawn(const char *prog, char *const argv[], pid_t *pid) {
 #ifdef __APPLE__
+  char **filtered = yg__start_mac_environment(YG__START_ENVIRON);
+  int rc;
+  if (!filtered) return 0;
+  rc = yg__start_spawn_in(prog, argv, filtered, 0, pid);
   free(filtered);
-#endif
   return rc == 0;
+#else
+  return yg__start_spawn_in(prog, argv, YG__START_ENVIRON, 0, pid) == 0;
+#endif
 }
 
 #ifdef __APPLE__
@@ -3305,12 +3700,26 @@ static int yg__start_wait(pid_t pid) { return yg__start_wait_code(pid) == 0; }
 #endif
 
 #ifdef __linux__
-/* xdg-open may live until a browser closes; reap it without holding up the game. */
+/* xdg-open may live until a browser closes, and YouGame for the whole session; reap them without
+   holding up the game. 1 when a detached thread waits for the child. */
 static void *yg__start_reap(void *arg) {
   pid_t pid = *(pid_t *)arg;
   free(arg);
   (void)yg__start_wait(pid);
   return NULL;
+}
+
+static int yg__start_reap_later(pid_t pid) {
+  pthread_t thread;
+  pid_t *job = (pid_t *)malloc(sizeof *job);
+  if (!job) return 0;
+  *job = pid;
+  if (pthread_create(&thread, NULL, yg__start_reap, job) == 0) {
+    pthread_detach(thread);
+    return 1;
+  }
+  free(job);
+  return 0;
 }
 #endif
 
@@ -3330,29 +3739,18 @@ static int yg__start_shell_open(const char *url) {
 #ifdef __APPLE__
   return yg__start_wait(pid, YG__START_OPEN_MS) == 1;
 #else
-  {
-    pthread_t thread;
-    pid_t *job = (pid_t *)malloc(sizeof *job);
-    if (job) {
-      *job = pid;
-      if (pthread_create(&thread, NULL, yg__start_reap, job) == 0) {
-        pthread_detach(thread);
-        return 1; /* dispatched, as with ShellExecute */
-      }
-      free(job);
-    }
-    return yg__start_wait(pid);
-  }
+  if (yg__start_reap_later(pid)) return 1; /* dispatched, as with ShellExecute */
+  return yg__start_wait(pid);
 #endif
 }
 
 #ifdef __linux__
-/* Whether one of the desktop's MIME association files names a .desktop handler for `key`
-   ("x-scheme-handler/yougame"), in a section that adds one (never "[Removed Associations]"). */
-static int yg__start_list_names(const char *file, const char *key) {
+/* An association or cache entry suffices for install detection. For a launch (name supplied)
+   require the first handler in [Default Applications], even if [Added Associations] came first. */
+static int yg__start_list_names(const char *file, const char *key, char *name, size_t cap) {
   char line[1024];
   size_t k = strlen(key);
-  int fd = open(file, O_RDONLY | O_CLOEXEC), take = 0, found = 0;
+  int fd = open(file, O_RDONLY | O_CLOEXEC | O_NONBLOCK), take = 0, found = 0;
   FILE *f;
   if (fd < 0) return 0;
   f = fdopen(fd, "r");
@@ -3366,12 +3764,18 @@ static int yg__start_list_names(const char *file, const char *key) {
     }
     while (n && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = 0;
     if (line[0] == '[') {
-      take = !strcmp(line, "[Default Applications]") || !strcmp(line, "[Added Associations]") ||
-             !strcmp(line, "[MIME Cache]");
+      take = !strcmp(line, "[Default Applications]") ||
+             (!name && (!strcmp(line, "[Added Associations]") || !strcmp(line, "[MIME Cache]")));
     } else if (take && !strncmp(line, key, k) && line[k] == '=') {
       const char *v = line + k + 1, *semi = strchr(v, ';');
       size_t len = semi ? (size_t)(semi - v) : strlen(v);
       found = len > 8 && !memcmp(v + len - 8, ".desktop", 8) && !memchr(v, '/', len);
+      if (name) {
+        if (!found || len >= cap) len = 0; /* too long to be YouGame's: an empty name matches nothing */
+        memcpy(name, v, len);
+        name[len] = 0;
+        found = 1; /* A malformed default must not fall through to a different file. */
+      }
     }
   }
   fclose(f);
@@ -3382,8 +3786,176 @@ static int yg__start_list_names(const char *file, const char *key) {
 static void yg__start_xdg(const char *var, const char *fallback, char *out, size_t cap) {
   const char *v = getenv(var), *home = getenv("HOME");
   out[0] = 0;
-  if (v && v[0] == '/' && strlen(v) < cap) strcpy(out, v);
+  if (v && v[0] == '/') {
+    if (strlen(v) < cap) strcpy(out, v);
+  }
   else if (home && home[0] == '/' && (size_t)snprintf(out, cap, "%s/%s", home, fallback) >= cap) out[0] = 0;
+}
+
+/* The link type's handler, as xdg-mime finds it: the first of these files that names one (the
+   app's own xdg-settings call writes the first), then the caches a packaged install's desktop entry
+   lands in. Its name goes to `name` when given. Only read: nothing is opened or started. */
+static int yg__start_handler(int staging, char *name, size_t cap) {
+  const char *key = staging ? "x-scheme-handler/yougame-staging" : "x-scheme-handler/yougame";
+  char config[256], data[256], path[320];
+  yg__start_xdg("XDG_CONFIG_HOME", ".config", config, sizeof config);
+  yg__start_xdg("XDG_DATA_HOME", ".local/share", data, sizeof data);
+  if (config[0]) {
+    snprintf(path, sizeof path, "%s/mimeapps.list", config);
+    if (yg__start_list_names(path, key, name, cap)) return 1;
+  }
+  if (data[0]) {
+    snprintf(path, sizeof path, "%s/applications/mimeapps.list", data);
+    if (yg__start_list_names(path, key, name, cap)) return 1;
+  }
+  if (name) return 0;
+  if (data[0]) {
+    snprintf(path, sizeof path, "%s/applications/mimeinfo.cache", data);
+    if (yg__start_list_names(path, key, NULL, 0)) return 1;
+  }
+  return yg__start_list_names("/usr/local/share/applications/mimeinfo.cache", key, name, cap) ||
+         yg__start_list_names("/usr/share/applications/mimeinfo.cache", key, name, cap);
+}
+
+/* The app's own desktop entry, read (yg__start_linux_entry_read) but not yet trusted. */
+typedef struct yg__start_app {
+  yg__start_linux_entry entry;
+} yg__start_app;
+
+/* A regular file of this user's that no one else can write, read whole into buf (cap - 1 bytes at
+   most, terminated): never through a link, never a FIFO or device. Its length, or -1. */
+static long yg__start_read_own(const char *path, char *buf, size_t cap) {
+  struct stat st;
+  size_t got = 0;
+  ssize_t r;
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return -1;
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0022) ||
+      st.st_size < 0 || (unsigned long)st.st_size >= cap) {
+    close(fd);
+    return -1;
+  }
+  while (got < cap - 1) {
+    r = read(fd, buf + got, cap - 1 - got);
+    if (r == 0) break;
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return -1;
+    }
+    got += (size_t)r;
+  }
+  close(fd);
+  buf[got] = 0;
+  return (long)got;
+}
+
+/* Only the entry the app writes for itself: the link type's handler must be yougame.desktop
+   (yougame-staging.desktop), and that file in $XDG_DATA_HOME/applications (where
+   desktop/src/linux-desktop.ts writes it) must be this user's, not writable by others, at most
+   4 KiB. Never an entry from another folder, whatever names it. */
+static int yg__start_app_find(int staging, yg__start_app *app) {
+  const char *want = staging ? "yougame-staging.desktop" : "yougame.desktop";
+  char name[64], data[256], path[320], text[YG__START_LINUX_ENTRY_CAP + 1];
+  long n;
+  memset(app, 0, sizeof *app);
+  if (!yg__start_handler(staging, name, sizeof name) || strcmp(name, want)) return 0;
+  yg__start_xdg("XDG_DATA_HOME", ".local/share", data, sizeof data);
+  if (!data[0] || (size_t)snprintf(path, sizeof path, "%s/applications/%s", data, want) >= sizeof path)
+    return 0;
+  n = yg__start_read_own(path, text, sizeof text);
+  if (n < 0) return 0;
+  yg__start_linux_entry_read(text, (size_t)n, staging, &app->entry);
+  return 1;
+}
+
+static void yg__start_app_close(yg__start_app *app) { (void)app; }
+
+static int yg__start_app_named(yg__start_app *app, int staging) {
+  (void)staging; /* the entry was read for this flavour */
+  return app->entry.named;
+}
+
+/* The version the app wrote into its entry (X-YouGame-Version, app.getVersion() at its last start). */
+static int yg__start_app_version(yg__start_app *app, unsigned have[3]) {
+  if (!app->entry.versioned) return 0;
+  have[0] = app->entry.version[0];
+  have[1] = app->entry.version[1];
+  have[2] = app->entry.version[2];
+  return 1;
+}
+
+/* Linux AppImages carry no signature to check. Instead the file is checked as it is now: realpath
+   gives the entry's path back unchanged (no link or ".." on the way), the file is a regular file this
+   user may run, it and its folder pass yg__start_linux_mode_ok, and it starts with the AppImage
+   type 2 magic (so not a script). Opened without following a link, never written. */
+static int yg__start_app_signed(yg__start_app *app) {
+  char resolved[PATH_MAX], folder[YG__START_LINUX_PATH_CAP], *slash;
+  const char *path = app->entry.path;
+  unsigned char head[16];
+  unsigned long uid = (unsigned long)getuid(), gid = (unsigned long)getgid();
+  struct stat st;
+  ssize_t got;
+  int fd, ok;
+  if (!path[0] || !realpath(path, resolved) || strcmp(resolved, path)) return 0;
+  strcpy(folder, path); /* under YG__START_LINUX_PATH_CAP: yg__start_linux_path_ok */
+  slash = strrchr(folder, '/');
+  if (slash == folder) slash[1] = 0;
+  else *slash = 0;
+  if (lstat(folder, &st) || !S_ISDIR(st.st_mode) ||
+      !yg__start_linux_mode_ok((unsigned long)st.st_uid, (unsigned long)st.st_gid,
+                               (unsigned)st.st_mode, uid, gid)) return 0;
+  fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return 0;
+  ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && !(st.st_mode & (S_ISUID | S_ISGID)) &&
+       yg__start_linux_mode_ok((unsigned long)st.st_uid, (unsigned long)st.st_gid,
+                               (unsigned)st.st_mode, uid, gid);
+  if (ok) {
+    do got = read(fd, head, sizeof head); while (got < 0 && errno == EINTR);
+    ok = got > 0 && yg__start_appimage_magic(head, (size_t)got);
+  }
+  close(fd);
+  return ok && access(path, X_OK) == 0;
+}
+
+/* The game was started by Steam (yg__start_steam_markers). Steam's launcher is a subreaper that a
+   new session does not leave, so a YouGame the game started would stay under it: Steam would show
+   the game running until YouGame quit, and Stop in Steam would end YouGame too. The normal offer
+   applies instead. */
+#define YG__START_LINUX_HOLDS 1
+static int yg__start_from_steam(void) {
+  size_t i;
+  for (i = 0; i < sizeof yg__start_steam_markers / sizeof *yg__start_steam_markers; ++i)
+    if (yg__start_linux_steam_value(getenv(yg__start_steam_markers[i]))) return 1;
+  return 0;
+}
+
+/* The game runs with raised rights (setuid or setgid: effective ids not its real ones). YouGame is
+   never started from such a process. */
+static int yg__start_raised(void) { return geteuid() != getuid() || getegid() != getgid(); }
+
+/* Started directly by its path (yg__start_linux_launch_argv), never through a shell, with the
+   environment yg__start_linux_child_env makes from the game's, stdio on /dev/null, none of the
+   game's other descriptors, and in a session of its own (POSIX_SPAWN_SETSID: glibc 2.26+ and musl,
+   strict C99 builds included; else a process group of its own), so a terminal's hang-up or Ctrl+C meant for the game never
+   reaches it. Not waited for: a detached thread reaps it whenever it ends. */
+static int yg__start_app_launch(yg__start_app *app, int staging) {
+  char *argv[4];
+  char **env;
+  pid_t pid;
+  int rc = EINVAL;
+  yg__start_linux_launch_argv(app->entry.path, app->entry.x11, staging, argv);
+  env = yg__start_linux_child_env(environ);
+  if (!env) return 0;
+#ifdef POSIX_SPAWN_SETSID
+  rc = yg__start_spawn_in(argv[0], argv, env, POSIX_SPAWN_SETSID, &pid);
+#endif
+  if (rc == EINVAL) /* no POSIX_SPAWN_SETSID here, or a C library older than its headers */
+    rc = yg__start_spawn_in(argv[0], argv, env, POSIX_SPAWN_SETPGROUP, &pid);
+  free(env);
+  if (rc) return 0;
+  (void)yg__start_reap_later(pid);
+  return 1;
 }
 #endif
 
@@ -3515,12 +4087,6 @@ static int yg__start_app_launch(yg__start_app *app, int staging) {
   if (!yg__start_spawn(argv[0], argv, &pid)) return 0;
   return yg__start_mac_opened(yg__start_wait(pid, YG__START_OPEN_MS), staging);
 }
-
-static unsigned long yg__start_ms(void) {
-  struct timespec now;
-  if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
-  return ((unsigned long)now.tv_sec * 1000UL + (unsigned long)now.tv_nsec / 1000000UL) & 0xFFFFFFFFUL;
-}
 #endif
 
 /* Installed = a Mac bundle of this flavour, or an app registered for YouGame's link type. Only looked up: nothing is opened or
@@ -3532,24 +4098,7 @@ static int yg__start_installed(int staging) {
   yg__start_app_close(&app);
   return 1;
 #else
-  /* The files xdg-mime and the desktops read for a user's handler (the app's own xdg-settings call
-     writes the first), then the caches a packaged install's desktop entry lands in. */
-  const char *key = staging ? "x-scheme-handler/yougame-staging" : "x-scheme-handler/yougame";
-  char config[256], data[256], path[320];
-  yg__start_xdg("XDG_CONFIG_HOME", ".config", config, sizeof config);
-  yg__start_xdg("XDG_DATA_HOME", ".local/share", data, sizeof data);
-  if (config[0]) {
-    snprintf(path, sizeof path, "%s/mimeapps.list", config);
-    if (yg__start_list_names(path, key)) return 1;
-  }
-  if (data[0]) {
-    snprintf(path, sizeof path, "%s/applications/mimeapps.list", data);
-    if (yg__start_list_names(path, key)) return 1;
-    snprintf(path, sizeof path, "%s/applications/mimeinfo.cache", data);
-    if (yg__start_list_names(path, key)) return 1;
-  }
-  return yg__start_list_names("/usr/local/share/applications/mimeinfo.cache", key) ||
-         yg__start_list_names("/usr/share/applications/mimeinfo.cache", key);
+  return yg__start_handler(staging, NULL, 0);
 #endif
 }
 
@@ -3683,9 +4232,9 @@ int yg_start_get_progress(int *percent) {
 #endif
 }
 
-#if defined(_WIN32) || defined(__APPLE__) || defined(YOUGAME_START_TESTING)
-/* Windows and macOS: find the app, check its identity, version and signature, then launch it
-   quietly. Windows additionally holds and binds the executable throughout these checks. */
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__) || defined(YOUGAME_START_TESTING)
+/* Find the app, check its identity, version and signature (Linux: its AppImage file checks), then
+   launch it quietly. Windows additionally holds and binds the executable throughout these checks. */
 static int yg__start_tray(int staging, const unsigned want[3], unsigned have[3]) {
   yg__start_app app;
   int r, signature;
@@ -5162,7 +5711,7 @@ static yg_start_result yg__start_updating(const yg_start_options *o, const char 
 
 #endif
 
-#if defined(_WIN32) || defined(__APPLE__) || defined(YOUGAME_START_TESTING)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__) || defined(YOUGAME_START_TESTING)
 /* After a tray start: wait up to open_wait_ms (at most 60 s) for YouGame to be running. Polled every
    500 ms: the channel first, then (Windows only) the update marker. The wait is bounded by the clock as
    well as by the sleeps it adds up, so slow checks never stretch it. YG_START_OPENED, YG_START_UPDATING,
@@ -5205,7 +5754,7 @@ static int yg__start_wait_up(const yg_start_options *o, int staging, const unsig
 
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__) || defined(YOUGAME_START_TESTING)
 yg_start_result yg_start(const yg_start_options *o) {
-  int staging, quiet, installed, text, answer, ask, at_start, open_ok;
+  int staging, quiet, installed, text, answer, ask, at_start, open_ok, tray_ok;
   yg__start_win win;
 #if defined(_WIN32) || defined(YOUGAME_START_TESTING)
   char to[YG__START_TO_CAP];
@@ -5236,11 +5785,29 @@ yg_start_result yg_start(const yg_start_options *o) {
 #endif
   if (quiet) return installed ? YG_START_INSTALLED : YG_START_MISSING;
   text = installed ? YG__START_TEXT_NOT_RUNNING : YG__START_TEXT_MISSING;
-#if defined(_WIN32) || defined(__APPLE__) || defined(YOUGAME_START_TESTING)
-  if (installed && YG__START_TRAY_SYSTEM && !o->no_open) {
+  tray_ok = installed && YG__START_TRAY_SYSTEM && !o->no_open;
+#if defined(__linux__) || defined(YOUGAME_START_TESTING)
+  /* Linux: never started from a game with raised rights (yg__start_raised), nor from one Steam
+     started, so Steam never holds YouGame (yg__start_from_steam). */
+  if (tray_ok && YG__START_LINUX_HOLDS && (yg__start_raised() || yg__start_from_steam())) tray_ok = 0;
+#endif
+  if (tray_ok) {
     unsigned want[3], have[3] = {0, 0, 0};
     if (yg__start_version_parse(o->tray_from, want)) {
-      int tray = yg__start_tray(staging, want, have);
+      int tray;
+#if defined(__linux__) || defined(YOUGAME_START_TESTING)
+      /* Linux: an app older than the first one that takes the tray link would open its whole window over
+         the game, so tray_from (often set for Windows or Mac) is raised to that release here. */
+      if (YG__START_LINUX_HOLDS) {
+        unsigned floor[3];
+        if (yg__start_version_parse(staging ? YG__START_LINUX_TRAY_FLOOR_STAGING : YG__START_LINUX_TRAY_FLOOR,
+                                    floor) &&
+            !yg__start_version_at_least(want, floor)) {
+          want[0] = floor[0], want[1] = floor[1], want[2] = floor[2];
+        }
+      }
+#endif
+      tray = yg__start_tray(staging, want, have);
       if (tray == YG__START_TRAY_OLD) text = YG__START_TEXT_UPDATE;
       else if (tray == YG__START_TRAY_FAILED) text = YG__START_TEXT_DIDNT_OPEN;
       else if (tray == YG__START_TRAY_STARTED) {
@@ -5250,12 +5817,6 @@ yg_start_result yg_start(const yg_start_options *o) {
       }
     }
   }
-#else
-  /* Linux: no tray start, so these go unused there. */
-  (void)yg__start_version_parse;
-  (void)yg__start_version_at_least;
-  (void)yg__start_sleep;
-#endif
 #if defined(_WIN32) || defined(YOUGAME_START_TESTING)
   /* Run as administrator: no tray start was tried, and Open could not work either. */
   if (installed && YG__START_UPDATE_SYSTEM && yg__start_raised()) text = YG__START_TEXT_RAISED;

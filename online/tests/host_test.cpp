@@ -5,62 +5,13 @@
 #include <cstdlib>
 #include <map>
 
+#include "agent_test.hpp"
 #include "host.hpp"
 
 using namespace ygonline;
 #define CHECK(x) do { if (!(x)) { std::printf("FAILED line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
-struct Clock : Loop {
-  int64_t at = 1000;
-  int64_t now() const override { return at; }
-  void pass(int64_t ms) {
-    for (turn(); ms > 0; ms -= 500) { at += 500; turn(); }
-  }
-};
-
-struct Site : Platform {
-  std::map<std::string, HttpReply> replies;  // by the part of the address after the host
-  std::vector<HttpRequest> asked;
-  std::map<std::string, std::string> secrets;
-  std::vector<std::string> opened;
-  bool browser = true;
-
-  bool slow = false;  // keep the answers until answer()
-  std::vector<std::function<void()>> later;
-  void answer() {
-    auto all = std::move(later);
-    later.clear();
-    for (auto& one : all) one();
-  }
-
-  void http(HttpRequest r, std::function<void(HttpReply)> done) override {
-    asked.push_back(r);
-    if (slow) {
-      later.push_back([this, r, done] { slow = false; asked.pop_back(); http(r, done); slow = true; });
-      return;
-    }
-    std::string path = r.url.substr(r.url.find('/', 8));
-    path = path.substr(0, path.find('?'));
-    if (path == "/oauth/token") path += r.body.find("refresh_token") == std::string::npos ? "#code" : "#refresh";
-    done(replies.count(path) ? replies[path] : HttpReply{});
-  }
-  std::unique_ptr<Ws> connect(const std::string&, size_t, WsHandlers) override { return nullptr; }
-  bool openBrowser(const std::string& url) override { opened.push_back(url); return browser; }
-  std::string random(size_t n) override { return std::string(n, '\x5a'); }
-  std::string loadSecret(const std::string& name) override { return secrets[name]; }
-  void saveSecret(const std::string& name, const std::string& value) override { secrets[name] = value; }
-  std::map<std::string, std::weak_ptr<void>> held;
-  std::shared_ptr<void> lock(const std::string& name) override {
-    if (held[name].lock()) return nullptr;
-    auto one = std::make_shared<int>(0);
-    held[name] = one;
-    return one;
-  }
-  std::string programSha256() override { return std::string(64, 'a'); }
-  bool startLinks(Handles*, Handles*, std::function<void(std::string)>) override { return false; }
-  void links(const std::string&) override {}
-  void log(const std::string&) override {}
-};
+#include "host_fixture.hpp"
 
 static HttpReply reply(int status, const char* body) { HttpReply r; r.status = status; r.body = body; return r; }
 
@@ -75,6 +26,11 @@ int main() {
   const std::string SEAT = "yg " + Object().num("id", 20).str("type", "playerSeat").str("profile", "toy@0").str("session", std::string(64, 'a')).text();
   {
     Host host(loop, site, true, say);
+    host.line(R"(yg {"id":90,"type":"matchFailed","reason":"peer_no"})");
+    host.line(R"(yg {"id":91,"type":"replayDrain"})");
+    CHECK(has(R"("re":90,"ok":true)") && has(R"("re":91,"ok":true)") && site.asked.empty());
+    CHECK(said.find("\"re\":90") < said.find("\"re\":91"));
+    said.clear();
     host.line(HELLO);
     CHECK(has("\"re\":1,\"ok\":true") && has("\"signedIn\":false") && has("\"player\":null") && has("\"netBroker\":{"));
     said.clear();
@@ -92,10 +48,11 @@ int main() {
     site.replies["/api/results/receipts"] = reply(503, "");
     said.clear();
     host.line("yg {\"id\":22,\"type\":\"matchReceipt\",\"receipt\":\"00ff41\"}\n");
-    CHECK(said.empty() && site.asked.size() == 1 && site.asked[0].body == std::string("\0\xff\x41", 3) && site.asked[0].bearer.empty());
+    CHECK(has("\"code\":\"unavailable\"") && site.asked.size() == 1 && site.asked[0].body == std::string("\0\xff\x41", 3) && site.asked[0].bearer.empty());
+    CHECK(site.receiptFiles.size() == 2); // index and one payload
     site.replies["/api/results/receipts"] = reply(201, R"({"ok":true})");
-    loop.pass(6000);
-    CHECK(has("\"re\":22,\"ok\":true") && has("\"added\":true") && site.asked.size() == 2);
+    loop.pass(31'000);
+    CHECK(site.receiptFiles.empty() && site.asked.size() == 2);
     site.replies["/api/results/receipts"] = reply(400, R"({"error":"no"})");
     said.clear();
     host.line("yg {\"id\":23,\"type\":\"matchReceipt\",\"receipt\":\"00\"}\n");
@@ -147,6 +104,37 @@ int main() {
     const HttpRequest& r = site.asked.back();
     CHECK(r.bearer == "a1" && r.body.find(R"("native_build":"b1")") != std::string::npos && r.body.find(R"("lobby":{"version":1})") != std::string::npos);
     CHECK(r.body.find(R"("copy_version":"1.0.5-omc.2")") != std::string::npos);
+    CHECK(r.body.find("omc_fingerprint") == std::string::npos);
+    // The copy's omc name tag goes on the ticket (the site finds its equivalence group by it); a malformed one doesn't.
+    const std::string tag(64, 'a');
+    host.line("yg {\"id\":10,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"omc_fingerprint\":\"" + tag + "\"}\n");
+    CHECK(site.asked.back().body.find(R"("omc_fingerprint":")" + tag + "\"") != std::string::npos);
+    host.line("yg {\"id\":11,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"omc_fingerprint\":\"" + std::string(64, 'A') + "\"}\n");
+    CHECK(site.asked.back().body.find("omc_fingerprint") == std::string::npos);
+    // The game's own matchmaker goes on (rooms never pairs two seats with it); a malformed one doesn't.
+    host.line("yg {\"id\":30,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"own_mm\":\"brawlonline\"}\n");
+    CHECK(site.asked.back().body.find(R"("own_mm":"brawlonline")") != std::string::npos);
+    host.line("yg {\"id\":31,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"own_mm\":\"Brawl Online\"}\n");
+    CHECK(site.asked.back().body.find("own_mm") == std::string::npos);
+    // A queue Find's session public key goes on too (the site signs it into the go); a malformed one doesn't.
+    const std::string session(64, 'b');
+    host.line("yg {\"id\":13,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"omc_session\":\"" + session + "\"}\n");
+    CHECK(site.asked.back().body.find(R"("omc_session":")" + session + "\"") != std::string::npos);
+    host.line("yg {\"id\":14,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"omc_session\":\"" + std::string(63, 'b') + "\"}\n");
+    CHECK(site.asked.back().body.find("omc_session") == std::string::npos);
+    // For the pool's build-pair record: this program's hash always, the game's omc HELLO name when the find gave one.
+    CHECK(site.asked.back().body.find(R"("copy_sha256":")" + std::string(64, 'a') + "\"") != std::string::npos);
+    CHECK(site.asked.back().body.find("copy_build") == std::string::npos);
+    host.line("yg {\"id\":12,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"copy_build\":\"Brawl Online v0.2.15\"}\n");
+    CHECK(site.asked.back().body.find(R"("copy_build":"Brawl Online v0.2.15")") != std::string::npos);
+    host.line("yg {\"id\":13,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"copy_build\":\"" + std::string(257, 'x') + "\"}\n");
+    CHECK(site.asked.back().body.find("copy_build") == std::string::npos);
+    // An agent test seat's tickets say so, signed in or a guest, so production can refuse it; others' never do.
+    CHECK(site.asked.back().body.find("omc_agent_test") == std::string::npos);
+    host.agentTest = true;
+    host.line("yg {\"id\":15,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\"}\n");
+    CHECK(site.asked.back().body.find(R"("omc_agent_test":true)") != std::string::npos);
+    host.agentTest = false;
     host.end();
   }
   {
@@ -194,6 +182,7 @@ int main() {
     said.clear();
     host.line(TICKET);
     CHECK(has("\"code\":\"signedOut\"") && site.secrets["https://staging.yougame.co/smash"].empty());
+    CHECK(has("{\"push\":{\"type\":\"signedOut\"}}"));  // told at once, not at its next request
     host.end();
   }
   {
@@ -318,6 +307,41 @@ int main() {
     host.line(open);
     CHECK(said == refused);
     host.end();
+  }
+  {
+    // An agent test seat (agent_test.hpp): production fails as offline without a request, staging goes through.
+    CHECK(productionYouGame("https://yougame.co/api/multiplayer/ticket") && productionYouGame("wss://rooms.yougame.co/x"));
+    CHECK(productionYouGame("https://YouGame.co:443") && productionYouGame("https://yougame.example.dev/a"));
+    CHECK(productionYouGame("https://melee.yougame.co/") && productionYouGame("https://yougame.co?x=1"));
+    CHECK(!productionYouGame("https://staging.yougame.co/api") && !productionYouGame("wss://rooms-staging.yougame.co/x"));
+    CHECK(!productionYouGame("https://melee-stg.yougame.co/") && !productionYouGame("https://turn.example.com/"));
+    CHECK(productionYouGame("https://yougame.co.evil.example/")); // The yougame. prefix alone triggers the guard.
+    CHECK(!productionYouGame("https://notyougame.co/") && !productionYouGame("https://rooms.yougame.co.evil.example/"));
+    // The user agent: the test mark with a label, and the run's pool tag only with both and only when well formed.
+    CHECK(onlineUserAgent(nullptr, "run-1") == "YouGameOnline/1" && onlineUserAgent("", "run-1") == "YouGameOnline/1");
+    CHECK(onlineUserAgent("t", nullptr) == "YouGameOnline/1 YouGameAgentTest/1");
+    CHECK(onlineUserAgent("t", "run_1-A") == "YouGameOnline/1 YouGameAgentTest/1 YouGameTestPool/run_1-A");
+    CHECK(onlineUserAgent("t", "") == "YouGameOnline/1 YouGameAgentTest/1");
+    CHECK(onlineUserAgent("t", "a b") == "YouGameOnline/1 YouGameAgentTest/1");
+    CHECK(onlineUserAgent("t", std::string(41, 'a').c_str()) == "YouGameOnline/1 YouGameAgentTest/1");
+    CHECK(onlineUserAgent("t", std::string(40, 'a').c_str()) == "YouGameOnline/1 YouGameAgentTest/1 YouGameTestPool/" + std::string(40, 'a'));
+    auto inner = std::make_unique<Site>();
+    Site& site = *inner;
+    site.replies["/api/results/receipts"] = reply(201, "{}");
+    StagingOnly guarded(std::move(inner));
+    int status = -1;
+    HttpRequest r;
+    r.method = "POST", r.url = "https://yougame.co/api/results/receipts";
+    guarded.http(r, [&](HttpReply a) { status = a.status; });
+    CHECK(status == 0 && site.asked.empty());
+    r.url = "https://staging.yougame.co/api/results/receipts";
+    guarded.http(r, [&](HttpReply a) { status = a.status; });
+    CHECK(status == 201 && site.asked.size() == 1);
+    bool failed = false;
+    WsHandlers on;
+    on.close = [&](int code, std::string, bool f) { failed = f && code == 1006; };
+    CHECK(!guarded.connect("wss://rooms.yougame.co/room", 1024, on) && failed);
+    CHECK(!guarded.openBrowser("https://yougame.co/oauth") && guarded.openBrowser("https://staging.yougame.co/oauth"));
   }
   std::puts("host_test: ok");
 }

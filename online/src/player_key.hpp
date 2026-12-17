@@ -9,10 +9,15 @@ public:
   PlayerKeys(Loop& loop, Platform& platform, std::string site, std::function<int64_t()> now = {});
   ~PlayerKeys();
   static bool valid(const json::Value& m);
-  void seat(const std::string& slug, const json::Value& m, const std::string& account, Fetch fetch, Answered done, int64_t wait = 3000);
+  void seat(const std::string& slug, const json::Value& m, const std::string& account, Fetch fetch, Answered done,
+            int64_t wait = 3000, const std::string& testScope = {});
+  void testReplay(const std::string& scope, const std::string& receipt, const std::string& digest,
+                  const std::string& name, std::function<void(std::string)> done);
+  // The site's clock, Unix seconds, as a refusal named it: delegations from now on run by it.
+  void siteClock(int64_t siteSeconds) { skew_ = siteSeconds - now_(); }
 private:
   struct Key;
-  void load(const std::string& name, std::function<void(std::shared_ptr<Key>)> done);
+  void load(const std::string& name, std::function<void(std::shared_ptr<Key>)> done, bool create = true);
   void voucher(std::shared_ptr<Key> key, const std::string& profile, const std::string& account, Fetch fetch, bool again, std::function<void()> done);
   int64_t now() const { return now_() + skew_; }
   Loop& loop_;

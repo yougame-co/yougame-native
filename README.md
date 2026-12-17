@@ -15,7 +15,7 @@ app, the feedback call can open the game's YouGame page in the player's browser.
 Pin a release tag (each tag is also a zip on the repo's Releases page):
 
 ```sh
-git clone --depth 1 --branch v0.1.2 https://github.com/yougame-co/yougame-native
+git clone --depth 1 --branch v0.1.3 https://github.com/yougame-co/yougame-native
 ```
 
 | Path | What it is |
@@ -77,12 +77,12 @@ game stays the only thing on screen.
 | --- | --- | --- | --- |
 | Running for this user | Nothing shown. `YG_START_RUNNING` | Same | Same |
 | Not running, just quit to install an update (valid marker, under 20 s old or installed version below `to`) | Nothing started or shown. `YG_START_UPDATING` | No update-marker branch | No update-marker branch |
-| Installed, not running, signed YouGame app, at least `tray_from` | No window, tray icon only (`yougame[-staging]://tray`). `YG_START_OPENED` | Hidden background launch with `--yougame-tray`, menu bar icon only; Dock icon remains. `YG_START_OPENED` | Not started: small window, "Open YouGame to play online" |
-| Installed, older than `tray_from`, or version unreadable | Not started: small window, "Update YouGame to play online" | Same | Small window, "Open YouGame to play online" |
-| Installed, but `no_open`, no valid `tray_from`, wrong identity or unsigned | Not started: small window, "Open YouGame to play online" | Same | Same |
+| Installed, not running, passes platform checks, at least `tray_from` | No window, tray icon only (`yougame[-staging]://tray`). `YG_START_OPENED` | Hidden background launch with `--yougame-tray`, menu bar icon only; Dock icon remains. `YG_START_OPENED` | Start the registered AppImage with the tray link, without a window. `YG_START_OPENED` |
+| Installed, older than `tray_from`, or version unreadable | Not started: small window, "Update YouGame to play online" | Same | Same, using `X-YouGame-Version` |
+| Installed, but `no_open`, no valid `tray_from`, wrong identity or failed file checks | Not started: small window, "Open YouGame to play online" | Same | Same |
 | Installed, game running as administrator | Not started: small window, "Online can't start from here", Play offline only | n/a | n/a |
-| Started quietly, `open_wait_ms` set, update marker appears while waiting | Stops waiting, nothing shown. `YG_START_UPDATING` | Marker not read; waits for channel | Never started |
-| Started quietly, `open_wait_ms` set, channel absent at timeout | Small window, "YouGame didn't open" | Same | Never started |
+| Started quietly, `open_wait_ms` set, update marker appears while waiting | Stops waiting, nothing shown. `YG_START_UPDATING` | Marker not read; waits for channel | Same as macOS |
+| Started quietly, `open_wait_ms` set, channel absent at timeout | Small window, "YouGame didn't open" | Same | Same as macOS |
 | Not installed | Small window, "Play <name> online" ("Play online with YouGame" with no name), **Get YouGame**: pressing it closes the window and installs YouGame in the background (`YG_START_GETTING`, below) | Small window, "Play <name> online" ("Play online with YouGame" with no name), **Get YouGame** | Same as macOS |
 
 The small window is YouGame's own. On Windows it is drawn by the hook: a dark card with YouGame's
@@ -247,8 +247,9 @@ Link flags for **this start header alone**:
   (`LOAD_LIBRARY_SEARCH_SYSTEM32`, which also keeps their own imports there), never from the game's
   folder unless the game itself already loaded a copy of that name, so no other flags are needed.
 - macOS: `-framework CoreServices -framework CoreFoundation` (plain C, no Objective-C).
-- Linux: `-pthread`. With strict C (`-std=c99`), include the header before libc headers in the
-  implementation file; the header sets `_POSIX_C_SOURCE` only there and only in strict mode.
+- Linux: `-pthread`, plus `-lrt` for glibc older than 2.17 (`clock_gettime`). With strict C
+  (`-std=c99`), include the header before libc headers in the implementation file; the header sets
+  `_POSIX_C_SOURCE` and `_XOPEN_SOURCE` only there and only in strict mode.
 
 **Running** means YouGame's local channel answers: on Windows the pipe
 `\\.\pipe\yougame[-staging]-sdk-v1-<user SID>` exists; on Mac `/tmp/yougame[-staging]-<uid>/sdk-v1.sock`
@@ -368,12 +369,54 @@ clicking the menu bar Open item or Dock icon opens the window normally.
 The hook polls the channel every 500 ms for `open_wait_ms` (capped at 60 s), using the same result
 codes as Windows, with a monotonic clock bounding the wait. **The update-marker branch is compiled
 out on Mac**: Squirrel.Mac updates differently, so it never returns `YG_START_UPDATING` there.
-Linux quiet launching stays disabled because a Linux desktop may have no tray. Full running-image
-binding is not possible before execution through `open`/LaunchServices. Replacement between check
+Full running-image binding is not possible before execution through `open`/LaunchServices. Replacement between check
 and launch remains possible for an attacker who can write the bundle. We accept the risk that
 another admin user can replace the bundle between codesign and open, the same model as starting
 the app by hand. Windows shares that model, with its hook additionally
 checking a suspended executable.
+
+**Linux tray start.** Set `tray_from` to the first Linux app version that accepts the tray link.
+The Windows version in the example does not establish Linux support. Leave it unset until that
+version is known. An older app would open its full window.
+
+The hook will only start an AppImage registered by the desktop app. The app writes its entry at
+each start (`desktop/src/linux-desktop.ts`). The hook checks the following before launch.
+
+1. The first default handler for the scheme in the user's `mimeapps.list` must be
+   `yougame.desktop` or, for staging, `yougame-staging.desktop`. Added associations and MIME
+   caches count for install detection only. The entry must be a regular file in
+   `$XDG_DATA_HOME/applications` (normally `~/.local/share/applications`), owned by the user,
+   at most 4 KiB, with no group or world write permission.
+2. The first group must be `[Desktop Entry]` with `Type=Application`, `Name=YouGame`, the matching
+   `MimeType`, and exactly `Exec="<path>" "--ozone-platform=x11" %U` or `Exec="<path>" %U`.
+   Duplicate required keys, wrappers, escapes, extra arguments and build or worktree paths fail.
+   The entry's `X-YouGame-Version` must meet `tray_from`. It records the last run, so an in-place
+   update may still show the earlier version until the next launch.
+3. The absolute `.AppImage` path must resolve unchanged to an executable regular file with ELF and
+   type 2 AppImage magic and no setuid or setgid bits. The file and its immediate directory must
+   belong to this user or root. World write is refused. Group write is allowed only if the group
+   matches both the user's primary group ID and user ID. These checks cannot verify the publisher
+   of an unsigned AppImage. A user able to replace the file can still swap it before launch.
+4. A game with different real and effective user or group IDs cannot start YouGame. Neither can a
+   game with a nonblank `SteamAppId`, `SteamGameId`, `SteamClientLaunch` or `SteamOverlayGameId`.
+   Steam could otherwise keep counting the game as running until YouGame exits.
+
+The hook uses `posix_spawn` by path with the optional X11 switch and `yougame[-staging]://tray`.
+It requests a new session (or process group), redirects standard I/O to `/dev/null`, closes the
+other descriptors listed in `/proc/self/fd`, and reaps the child on a detached thread. It waits
+for the channel up to `open_wait_ms`, as on Mac.
+
+The child loses the game's loader, Electron, Node preload, YouGame, Steam, AppImage and launch
+activation settings. Paths in the game's `APPDIR` are removed individually from search lists
+(names ending in `PATH`, `_DIRS` or `_PATH_1_0`, plus `PERLLIB`, `PERL5LIB` and `GIO_EXTRA_MODULES`).
+Other variables pointing into the mount are dropped. An empty or missing `PATH` becomes
+`/usr/local/bin:/usr/bin:/bin`. The hook sets `APPIMAGELAUNCHER_DISABLE=1`.
+
+A packaged Linux app started this way leaves the game's directory for the home folder and
+requests a tray icon. If creating the tray fails, it opens the window. If the desktop provides
+no tray host, the icon may be invisible. Launching YouGame again from the applications menu
+opens the window. Closing the last window after a tray start quits when no connected or
+app-launched game needs YouGame.
 
 On macOS and Linux the hook also starts the system opener for the download page (`/usr/bin/open`, or
 `xdg-open` from `/usr/bin` then `/bin`) and, on Linux, the small window (`/usr/bin/zenity`, else
@@ -382,13 +425,14 @@ by absolute path with `posix_spawn` and an argv array: no shell, no PATH search 
 itself (`xdg-open` is a shell script and looks up its own tools). The child gets `/dev/null` for its
 standard streams, none of the game's other descriptors (Mac: `POSIX_SPAWN_CLOEXEC_DEFAULT`; Linux:
 every descriptor `/proc/self/fd` lists is closed in the child), no blocked signals and default
-handling for the common ones. Every child is waited for, except Linux's `xdg-open`, which a
+handling for the common ones. Every helper is waited for, except Linux's `xdg-open`, which a
 detached thread reaps. A game that ignores `SIGCHLD` or reaps every child itself makes those waits
 fail: the answer then reads as Play offline (Linux) or the page as not opened (`YG_START_UNAVAILABLE`).
 Mac children receive a filtered environment: every `YOUGAME_*` and `ELECTRON_*` entry and
 `NODE_OPTIONS` are dropped; everything else is kept. LaunchServices does not pass the caller's
-environment from `open` to the app anyway; both helpers are still filtered. Linux children keep
-the game's environment, Steam's `LD_PRELOAD` and `LD_LIBRARY_PATH` included.
+environment from `open` to the app anyway; both helpers are still filtered. Linux helpers
+(zenity, kdialog, xdg-open) keep the game's environment, Steam's `LD_PRELOAD` and `LD_LIBRARY_PATH`
+included; only the YouGame app's start filters it (above).
 
 ### The box and notices over the game (`yg_box_show`, `yg_notice_show`)
 
@@ -466,6 +510,11 @@ window, so they stay over it and never show in the taskbar or Alt+Tab; the box f
 window when it moves, resizes or changes monitor. Call them from one thread, the game's.
 
 ### What has been run, and what has only been compiled
+
+Linux tray start tests cover both flavours, all three ask modes, version gating, channel waits,
+Steam and raised rights. The portable tests also exercise the desktop entry parser, AppImage
+checks, argument list and environment filtering. A real YouGame AppImage, tray visibility,
+GNOME without a tray host and a launch from Steam still need a desktop run.
 
 Mac quiet-start additions (2026-11-14): the seam now separately selects Windows, Mac and Linux.
 The Mac matrix adds **7,168 cases**, including both flavours, old/unreadable versions, signatures,
@@ -963,6 +1012,9 @@ re-pack when a pad leaves, and the app may move a pad to another seat when the p
 `sampled_ms` is when the app's controller helper read the change (the OS monotonic clock), so the
 game can time how long it took to arrive. `yg_controls_latest` copies the latest `yg-controls`
 settings object, for a build that reads devices itself. `config.on_line` still hears both lines.
+
+`example/pads_probe.c` prints each change (seat, buttons, sticks, triggers, settings) to stderr and
+`pads_probe.log`; start it from the app to see what a game receives.
 The app reads only the first caps line of a run: put every cap the game uses in `config.caps`. A copy
 started on its own gets no pads. Tested against a fake app only.
 

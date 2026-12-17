@@ -1,12 +1,16 @@
 // macOS and Linux. The network is the system's own libcurl, opened when the game starts it, so one build of the
 // library works with whichever libcurl the computer has (7.66 or later).
 #include "win.hpp"
+#include "replays.hpp"
 #include <fstream>
 #include <filesystem>
 
+#ifndef YGONLINE_REPLAY_FILES_ONLY
 #include <curl/curl.h>
+#endif
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -35,10 +39,207 @@
 #include <Security/Security.h>
 #endif
 #else
+#include <sys/syscall.h>
+#include <linux/stat.h>
 extern char** environ;
 #endif
 
+namespace ygonline {
+namespace {
+struct ReplayFd {
+  int fd = -1;
+  explicit ReplayFd(int f = -1) : fd(f) {}
+  ~ReplayFd() { if (fd >= 0) ::close(fd); }
+  ReplayFd(const ReplayFd&) = delete;
+  ReplayFd& operator=(const ReplayFd&) = delete;
+};
+std::string replayHandlePath(int fd) {
+#ifdef __APPLE__
+  char path[4096];
+  return fcntl(fd, F_GETPATH, path) == 0 ? path : "";
+#else
+  char path[4096];
+  const auto n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), path, sizeof path - 1);
+  if (n <= 0 || n >= ssize_t(sizeof path - 1)) return {};
+  const std::string out(path, size_t(n));
+  return out.size() >= 10 && out.compare(out.size() - 10, 10, " (deleted)") == 0 ? "" : out;
+#endif
+}
+bool replayPathSame(std::string a, std::string b) {
+#ifdef __APPLE__
+  for (auto* s : {&a, &b}) for (auto& c : *s) if (c >= 'A' && c <= 'Z') c = char(c + 32);
+#endif
+  return !a.empty() && a == b;
+}
+struct ReplayDir {
+  ReplayFd root, dir;
+  std::string path;
+  bool refused = false;
+  ReplayDir(const std::string& data, const std::string& folder) {
+    if (data.empty() || data[0] != '/' || data.find('\0') != std::string::npos) { refused = true; return; }
+    // As in the app: resolve {data} once; every component below it must be a real folder.
+    root.fd = open(data.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root.fd < 0) return;
+    path = replayHandlePath(root.fd);
+    if (path.empty()) { refused = true; return; }
+    int parent = root.fd;
+    for (size_t at = 0; at <= folder.size();) {
+      const auto end = std::min(folder.find('/', at), folder.size());
+      const auto name = folder.substr(at, end - at);
+      if (name.empty() || name == "." || name == ".." || name.find('\0') != std::string::npos) { refused = true; return; }
+      const int next = openat(parent, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (next < 0) {
+        struct stat st{};
+        refused = fstatat(parent, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0;
+        // Not there yet: never leave a parent folder open as if it were the declared one.
+        if (dir.fd >= 0) { ::close(dir.fd); dir.fd = -1; }
+        return;
+      }
+      if (dir.fd >= 0) ::close(dir.fd);
+      dir.fd = next; parent = next;
+      if (path.back() != '/') path += '/';
+      path += name;
+      if (!replayPathSame(replayHandlePath(next), path)) { refused = true; return; }
+      path = replayHandlePath(next);
+      at = end + 1;
+    }
+  }
+  bool ok() const { return !refused && dir.fd >= 0 && replayPathSame(replayHandlePath(dir.fd), path); }
+};
+bool replayStat(int fd, const std::string& name, ReplayFile& out) {
+  struct stat st{};
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+  out.plain = st.st_nlink == 1;
+  out.name = name;
+  out.id = std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino);
+  out.size = uint64_t(st.st_size);
+#ifdef __APPLE__
+  out.modified = uint64_t(st.st_mtimespec.tv_sec) * 1000000000 + st.st_mtimespec.tv_nsec;
+  out.birth = int64_t(st.st_birthtimespec.tv_sec) * 1000 + st.st_birthtimespec.tv_nsec / 1000000;
+#else
+  out.modified = uint64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+  out.birth = 0;
+#ifdef SYS_statx
+  struct statx sx{};
+  if (syscall(SYS_statx, fd, "", AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW, STATX_BTIME, &sx) == 0 && (sx.stx_mask & STATX_BTIME))
+    out.birth = int64_t(sx.stx_btime.tv_sec) * 1000 + sx.stx_btime.tv_nsec / 1000000;
+#endif
+#endif
+  out.written = int64_t(out.modified / 1000000);
+  out.id += ":" + std::to_string(out.birth);
+  return true;
+}
+bool replaySame(const ReplayFile& a, const ReplayFile& b) {
+  return a.id == b.id && a.size == b.size && a.modified == b.modified;
+}
+bool replayBase(const std::string& name) {
+  return !name.empty() && name != "." && name != ".." && name.find('/') == std::string::npos && name.find('\0') == std::string::npos;
+}
+}
+ReplayScan scanReplayFiles(const std::string& data, const std::string& folder, const ReplayExpired& expired) {
+  ReplayScan out;
+  ReplayDir dir(data, folder);
+  out.refused = dir.refused;
+  if (!dir.ok()) return out;
+  DIR* entries = fdopendir(dup(dir.dir.fd));
+  if (!entries) return out;
+  size_t count = 0;
+  errno = 0;
+  while (const auto* e = readdir(entries)) {
+    if (expired && expired()) { closedir(entries); return {}; }
+    const std::string name = e->d_name;
+    if (!replayBase(name)) continue;
+    if (++count > 20000) { out.refused = true; break; }
+    ReplayFd file(openat(dir.dir.fd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    ReplayFile st;
+    if (file.fd >= 0 && replayStat(file.fd, name, st) && replayPathSame(replayHandlePath(file.fd), dir.path + "/" + name))
+      out.files.push_back(std::move(st));
+    else if (file.fd < 0 && errno != ENOENT) out.inaccessible.push_back(name);
+    errno = 0;
+  }
+  const bool whole = errno == 0;
+  closedir(entries);
+  out.available = whole && !out.refused && dir.ok();
+  if (!out.available) out.files.clear();
+  return out;
+}
+bool readReplayFile(const std::string& data, const std::string& folder, const ReplayFile& expected, std::string& bytes, const ReplayExpired& expired) {
+  bytes.clear();
+  if (!replayBase(expected.name) || !finishedFits(recordFileName(expected.name), expected.size)) return false;
+  ReplayDir dir(data, folder);
+  if (!dir.ok()) return false;
+  ReplayFd file(openat(dir.dir.fd, expected.name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+  ReplayFile st;
+  if (file.fd < 0 || !replayStat(file.fd, expected.name, st) || !st.plain || !replaySame(st, expected) ||
+      !replayPathSame(replayHandlePath(file.fd), dir.path + "/" + expected.name)) return false;
+  std::string out(size_t(st.size), '\0');
+  size_t at = 0;
+  while (at < out.size()) {
+    if (expired && expired()) return false;
+    const auto n = read(file.fd, out.data() + at, std::min<size_t>(out.size() - at, 256 * 1024));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    at += size_t(n);
+  }
+  if (!dir.ok() || !replayStat(file.fd, expected.name, st) || !st.plain || !replaySame(st, expected) ||
+      !replayPathSame(replayHandlePath(file.fd), dir.path + "/" + expected.name)) return false;
+  bytes = std::move(out); return true;
+}
+bool removeReplayFile(const std::string& data, const std::string& folder, const ReplayFile& expected) {
+  if (!replayBase(expected.name)) return false;
+  ReplayDir dir(data, folder);
+  if (!dir.ok()) return false;
+  ReplayFd file(openat(dir.dir.fd, expected.name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+  ReplayFile st;
+  struct stat named{}, opened{};
+  return file.fd >= 0 && replayStat(file.fd, expected.name, st) && st.plain && replaySame(st, expected) &&
+         replayPathSame(replayHandlePath(file.fd), dir.path + "/" + expected.name) && dir.ok() &&
+         fstat(file.fd, &opened) == 0 && fstatat(dir.dir.fd, expected.name.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+         named.st_dev == opened.st_dev && named.st_ino == opened.st_ino &&
+         unlinkat(dir.dir.fd, expected.name.c_str(), 0) == 0;
+}
+ReplayJournalFile openReplayJournal(const std::string& dir, const std::string& key) {
+  if (dir.empty() || dir[0] != '/' || key.size() != 64 || key.find_first_not_of("0123456789abcdef") != std::string::npos) return {};
+  mkdir(dir.c_str(), 0700);
+  auto root = std::make_shared<ReplayFd>(open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  struct stat st{};
+  if (root->fd < 0 || fstat(root->fd, &st) || st.st_uid != getuid() || (st.st_mode & 077)) return {};
+  const auto name = key + ".replays.json";
+  const int flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+  auto lock = std::make_shared<ReplayFd>(openat(root->fd, (name + ".lock").c_str(), O_RDWR | O_CREAT | flags, 0600));
+  if (lock->fd < 0 || fstat(lock->fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1) return {};
+  ReplayJournalFile file;
+  if (flock(lock->fd, LOCK_EX | LOCK_NB)) { file.busy = errno == EWOULDBLOCK; return file; }
+  ReplayFd in(openat(root->fd, name.c_str(), O_RDONLY | flags));
+  if (in.fd < 0) {
+    if (errno != ENOENT) return {};
+  } else {
+    if (fstat(in.fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size < 0 ||
+        uint64_t(st.st_size) > file.limit) return {};
+    file.text.resize(size_t(st.st_size));
+    if (read(in.fd, file.text.data(), file.text.size()) != st.st_size) return {};
+  }
+  file.replace = [root, lock, name](const std::string& text) {
+    const auto temp = name + ".tmp";
+    // Only this writer owns the scratch name, including a leftover from a crash.
+    unlinkat(root->fd, temp.c_str(), 0);
+    ReplayFd out(openat(root->fd, temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | flags, 0600));
+    if (out.fd < 0) return false;
+    const bool whole = write(out.fd, text.data(), text.size()) == ssize_t(text.size());
+    const bool closed = close(out.fd) == 0;
+    out.fd = -1;
+    if (whole && closed && !renameat(root->fd, temp.c_str(), root->fd, name.c_str())) return true;
+    unlinkat(root->fd, temp.c_str(), 0);
+    return false;
+  };
+  return file;
+}
+} // namespace ygonline
+
+// Offline replay tests compile the real file operations without instantiating network/credential services.
+#ifndef YGONLINE_REPLAY_FILES_ONLY
 #include "broker-posix.hpp"
+#include "agent_test.hpp"
 #include "embed.hpp"
 
 extern "C" {  // libjuice's own, compiled in already
@@ -119,10 +320,10 @@ struct Url {
     return !host.empty() && host.find('@') == std::string::npos;
   }
 };
-// Agents' test runs carry the app's own test mark, so the site queues them apart from players.
+// Agents' test runs carry the app's own test mark and their run's pool tag (agent_test.hpp onlineUserAgent).
 const char* userAgent() {
-  const char* label = std::getenv("YOUGAME_TEST_LABEL");
-  return label && *label ? "YouGameOnline/1 YouGameAgentTest/1" : "YouGameOnline/1";
+  static const std::string ua = onlineUserAgent(std::getenv("YOUGAME_TEST_LABEL"), std::getenv("YOUGAME_TEST_POOL"));
+  return ua.c_str();
 }
 CURL* request(const Url& url) {
   CURL* c = curl().init();
@@ -145,21 +346,29 @@ size_t keep(char* data, size_t, size_t size, void* to) {
 HttpReply fetch(const HttpRequest& in) {
   HttpReply out;
   Url url;
-  if (!url.parse(in.url, "https://") || !oneLine(in.type) || !oneLine(in.bearer)) return out;
+  if (!url.parse(in.url, "https://") || !oneLine(in.type) || !oneLine(in.bearer) || !headersOk(in.headers)) return out;
   CURL* c = request(url);
   if (!c) return out;
   curl_slist* headers = curl().append(nullptr, "Expect:");
   headers = curl().append(headers, ("Content-Type:" + (in.type.empty() ? "" : " " + in.type)).c_str());
   if (!in.bearer.empty()) headers = curl().append(headers, ("Authorization: Bearer " + in.bearer).c_str());
+  for (const auto& [name, value] : in.headers) headers = curl().append(headers, (name + ": " + value).c_str());
   curl().set(c, CURLOPT_HTTPHEADER, headers);
   if (in.method != "GET") {
     curl().set(c, CURLOPT_POSTFIELDSIZE, long(in.body.size()));
     curl().set(c, CURLOPT_POSTFIELDS, in.body.data());
     curl().set(c, CURLOPT_CUSTOMREQUEST, in.method.c_str());
   }
+  if (in.cancelled) {
+    curl().set(c, CURLOPT_NOPROGRESS, 0L);
+    curl().set(c, CURLOPT_XFERINFODATA, in.cancelled.get());
+    curl().set(c, CURLOPT_XFERINFOFUNCTION, +[](void* arg, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+      return static_cast<std::atomic<bool>*>(arg)->load() ? 1 : 0;
+    });
+  }
   curl().set(c, CURLOPT_WRITEFUNCTION, keep);
   curl().set(c, CURLOPT_WRITEDATA, &out.body);
-  if (curl().perform(c) == CURLE_OK) {
+  if ((!in.cancelled || !*in.cancelled) && curl().perform(c) == CURLE_OK) {
     long status = 0;
     curl_off_t wait = 0;
     curl().info(c, CURLINFO_RESPONSE_CODE, &status);
@@ -218,11 +427,15 @@ struct End {
 struct Socket : std::enable_shared_from_this<Socket> {
   Socket(std::shared_ptr<Dispatch> d, size_t limit, WsHandlers handlers)
       : on(std::move(handlers)), dispatch(std::move(d)), maximum(limit) {
+    wantsRefusal = bool(on.refused);
     if (!yglink::PosixLease::pipeEnds(bell)) bell[0] = bell[1] = -1;
   }
   ~Socket() { for (const int fd : bell) if (fd >= 0) ::close(fd); }
 
   WsHandlers on;  // the loop's thread only; emptied when the game lets go of the socket
+  std::string extra;    // more upgrade header lines, each ending in \r\n; set before run
+  bool usable = true;  // false: a header can't be sent, so it fails without connecting
+  bool wantsRefusal = false;  // on.refused is set: a refused upgrade waits for its body (set once, before any thread)
 
   bool send(const std::string& text) {
     std::lock_guard lock(m);
@@ -242,7 +455,7 @@ struct Socket : std::enable_shared_from_this<Socket> {
     End end;
     try {
       Url url;
-      if (CURL* c = bell[0] >= 0 && url.parse(address, "wss://") ? request(url) : nullptr) {
+      if (CURL* c = usable && bell[0] >= 0 && url.parse(address, "wss://") ? request(url) : nullptr) {
         curl().set(c, CURLOPT_CONNECT_ONLY, 1L);
         curl().set(c, CURLOPT_NOPROGRESS, 0L);
         curl().set(c, CURLOPT_XFERINFOFUNCTION, stopConnecting);
@@ -303,7 +516,8 @@ private:
     {
       std::lock_guard lock(m);
       push("GET " + url.path + " HTTP/1.1\r\nHost: " + url.host + "\r\nUser-Agent: " + userAgent() +
-           "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + "\r\n\r\n");
+           "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + "\r\n" +
+           extra + "\r\n");
     }
     std::optional<End> end;  // how it ends, once known: what is queued still goes out first
     auto beat = Clock::now() + seconds(30);
@@ -364,7 +578,7 @@ private:
     if (!key.empty()) {
       const size_t size = in.find("\r\n\r\n");
       if (size == std::string::npos) return in.size() > 65536 ? std::optional<End>(End{}) : std::nullopt;
-      if (!accepted(in.substr(0, size + 2))) return End{};
+      if (!accepted(in.substr(0, size + 2))) return refusedBy(size);
       in.erase(0, size + 4);
       key.clear();
       {
@@ -413,6 +627,20 @@ private:
     }
     in.erase(0, at);
     return std::nullopt;
+  }
+  // An upgrade answered with an HTTP status: tell the game the status and body (up to 4 KB) once they are here.
+  std::optional<End> refusedBy(size_t size) {
+    const std::string head = in.substr(0, size + 2);
+    const int status = head.compare(0, 9, "HTTP/1.1 ") == 0 ? std::atoi(head.c_str() + 9) : 0;
+    if (!wantsRefusal || status < 200 || status > 599) return End{};  // nobody asked: close at once, as before
+    std::string lower = head;
+    for (char& c : lower) if (c >= 'A' && c <= 'Z') c += 32;
+    const std::string name = "\r\ncontent-length:";
+    const size_t at = lower.find(name);
+    const size_t length = at == std::string::npos ? 0 : std::min<size_t>(std::strtoul(head.c_str() + at + name.size(), nullptr, 10), 4096);
+    if (in.size() < size + 4 + length) return std::nullopt;
+    deliver([status, body = in.substr(size + 4, length)](WsHandlers& h) { if (const auto f = h.refused) f(status, body); });
+    return End{};
   }
   bool accepted(const std::string& reply) const {
     const std::string proof = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -557,7 +785,12 @@ public:
     });
   }
   std::unique_ptr<Ws> connect(const std::string& url, size_t maximum, WsHandlers on) override {
+    return connectWith(url, maximum, std::move(on), {});
+  }
+  std::unique_ptr<Ws> connectWith(const std::string& url, size_t maximum, WsHandlers on, const Headers& headers) override {
     auto socket = std::make_shared<Socket>(dispatch_, maximum, std::move(on));
+    for (const auto& [name, value] : headers) socket->extra += name + ": " + value + "\r\n";
+    socket->usable = headersOk(headers);
     sockets_.erase(std::remove_if(sockets_.begin(), sockets_.end(), [](const auto& one) { return one.expired(); }), sockets_.end());
     sockets_.push_back(socket);
     start([socket, url] { socket->run(url); });
@@ -612,6 +845,33 @@ public:
     if (file.gcount()>65536) return "{}";
     text.resize(size_t(file.gcount())); return text;
   }
+  std::string replayDataDir(const std::string& overrideDir) override {
+    char path[4096];
+#ifdef __APPLE__
+    uint32_t n = sizeof path;
+    if (_NSGetExecutablePath(path, &n)) return {};
+    char real[4096];
+    if (!realpath(path, real)) return {};
+    const std::string exe = std::filesystem::path(real).parent_path().u8string();
+#else
+    const auto n = readlink("/proc/self/exe", path, sizeof path - 1);
+    if (n <= 0 || n >= ssize_t(sizeof path - 1)) return {};
+    path[n] = 0;
+    const std::string exe = std::filesystem::path(path).parent_path().u8string();
+#endif
+    const char* data = std::getenv("YOUGAME_DATA");
+    return replayRoot(exe, data ? data : "", overrideDir);
+  }
+  ReplayScan scanReplays(const std::string& d, const std::string& f, const ReplayExpired& expired) override { return scanReplayFiles(d, f, expired); }
+  bool readReplay(const std::string& d, const std::string& f, const ReplayFile& s, std::string& b, const ReplayExpired& expired) override { return readReplayFile(d, f, s, b, expired); }
+  bool removeReplay(const std::string& d, const std::string& f, const ReplayFile& s) override { return removeReplayFile(d, f, s); }
+  ReplayJournalFile replayWatch(const std::string& key) override { return openReplayJournal(folder(), key); }
+  ReplayJournalFile replayJournal(const std::string& key) override {
+    const char* data = std::getenv("YOUGAME_DATA");
+    if (!data || !*data) return openReplayJournal(folder(), key);
+    const auto root = replayDataDir("");
+    return root.empty() ? ReplayJournalFile{} : openReplayJournal(root + "/.yougame-online", key);
+  }
   std::string programSha256() override {
 #ifdef __APPLE__
     char path[4096];
@@ -661,3 +921,4 @@ std::unique_ptr<ygonline::Platform> makePlatform(ygonline::Loop& loop, std::func
   if (!curl().ready) return {};
   return std::make_unique<PosixPlatform>(loop, std::move(log));
 }
+#endif // YGONLINE_REPLAY_FILES_ONLY

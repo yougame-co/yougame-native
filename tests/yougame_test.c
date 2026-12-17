@@ -2017,7 +2017,7 @@ static int lib_connects(void *ctx, const char *line, size_t len) {
 }
 
 static void test_local_library(void) {
-  static const yg_host lib = {NULL, lib_start, lib_write, lib_close, lib_hear, lib_connects};
+  static const yg_host lib = {NULL, lib_start, lib_write, lib_close, lib_hear, lib_connects, NULL};
   char line[8192];
   long long hid;
   int lfd, cfd;

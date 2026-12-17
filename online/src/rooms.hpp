@@ -4,6 +4,7 @@
 #pragma once
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "json_write.hpp"
@@ -29,8 +30,15 @@ public:
   std::string hello() const;
   // An mpTicket answer on its way to the game. Its ticket may open connections from now on.
   void remember(const json::Value& answer);
+  // A guest queue answer's `socket` (POST /api/omc/queue, Host omcQueue): netOpen with its ticket and accept=1 opens
+  // exactly that text, never rebuilt, with the upgrade headers `sign` makes for it (serverTime: the rooms server's clock
+  // after its 401 "clock", once; else none). Returns the ticket; empty when it isn't a queue socket this library opens.
+  using Signer = std::function<Headers(const std::string& url, std::optional<int64_t> serverTime)>;
+  std::string guest(const std::string& socket, Signer sign);
   // The player's choice in the app: every link made from now on uses the relay.
   void relayOnly(bool on);
+  // Current match room, else the last one closed in the past 15 minutes. Queue/world/watch sockets do not count.
+  RecordRoom recordRoom() const;
   // netOpen, netSend, netClose, directAttach, directOpen, directClose. `done` may run before this returns.
   void request(const std::string& type, const json::Value& message, Answered done);
   // The player signed out or the game is ending: leaves rooms, closes every connection and link.

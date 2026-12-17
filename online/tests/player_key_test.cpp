@@ -95,5 +95,17 @@ int main() {
   auto printable = *json::parseLoose(Object().str("profile", "pad\\profile").str("session", *vector->str("session")).text());
   keys.seat("toy", printable, "", offline, done); CHECK(answer.ok);
   CHECK(!store.kept["https://yougame.co/player/toy/pad\\profile/guest"].empty());
+  // A signed-in test guest shares neither the offline guest nor the account key.
+  // Relaunches in the same scope retain the seat. A different scope gets another.
+  const int calls = fetches;
+  const auto testSeat = [&](PlayerKeys& owner, char scope) {
+    owner.seat("toy", request, "", offline, done, 3000, std::string(64, scope));
+    const auto seat = json::parseLoose(answer.result);
+    CHECK(answer.ok && seat && seat->flag("testReplaySeat") == true && !seat->get("voucher"));
+    return *seat->str("player");
+  };
+  const auto test = testSeat(keys, 'a');
+  CHECK(test != guest && test != account && testSeat(second, 'a') == test);
+  CHECK(testSeat(keys, 'b') != test && fetches == calls);
   std::puts("player key: ok");
 }

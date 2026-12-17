@@ -4,11 +4,32 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <thread>
 #include "json.hpp"
+#include "replays.hpp"
 
 namespace {
+bool longJournal() {
+  namespace fs = std::filesystem;
+  const auto root = fs::current_path() / ("replay-smoke-" + std::to_string(GetCurrentProcessId()));
+  const fs::path extended(L"\\\\?\\" + root.wstring());
+  if (!fs::create_directory(extended)) return false;
+  auto dir = root;
+  while (dir.native().size() < MAX_PATH) dir /= L"replay-data";
+  fs::create_directories(fs::path(L"\\\\?\\" + dir.wstring()));
+  const auto journal = dir.u8string() + "/.yougame-online";
+  const std::string key(64, 'a');
+  bool saved = false;
+  {
+    auto file = ygonline::openReplayJournal(journal, key);
+    saved = file.replace && file.replace("{}");
+  }
+  const bool ok = saved && ygonline::openReplayJournal(journal, key).text == "{}";
+  fs::remove_all(extended);
+  return ok;
+}
 void closeHandles(ygonline::Handles h) {
   for (uint64_t value : {h.section, h.toApp, h.toGame})
     if (value) CloseHandle(reinterpret_cast<HANDLE>(uintptr_t(value)));
@@ -21,6 +42,8 @@ std::string attach(const ygonline::Handles& h) {
 
 int main() {
   try {
+    const bool journalOk = longJournal();
+    std::cout << "long_journal_ok=" << journalOk << '\n';
     ygonline::Loop loop;
     auto first = makePlatform(loop, [](const std::string&) {});
     auto second = makePlatform(loop, [](const std::string&) {});
@@ -89,7 +112,7 @@ int main() {
     std::cout << "secret_ok=" << secretOk << " erased=" << eraseOk << '\n';
     std::cout << "program_hash_length=" << hashLength << '\n';
     std::cout << "ws_close=" << wsCode << " failed=" << wsFailed << '\n';
-    const bool ok = httpDone && attachOk[0] && attachOk[1] && secretOk && eraseOk &&
+    const bool ok = journalOk && httpDone && attachOk[0] && attachOk[1] && secretOk && eraseOk &&
         hashLength == 64 && wsDone;
     return ok ? 0 : 1;
   } catch (...) {
