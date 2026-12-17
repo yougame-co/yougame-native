@@ -391,7 +391,9 @@ void Match::hello() {
     }
     if (finding_ && active_.slug.empty()) return fail(NO_SLUG);
     const auto* b=r->get("netBroker");
-    broker_=b && b->str("mode")=="internet"; links_=b && b->get("direct") && b->get("direct")->type==V::Type::Object;
+    const auto brokerMode=b? str(*b,"mode"):"";
+    broker_=brokerMode=="internet" || brokerMode=="yougame";
+    links_=b && b->get("direct") && b->get("direct")->type==V::Type::Object;
     if (auto* p=r->get("player")) playerName_=str(*p,"name");
     // A private client or a cached stdio hello can be the first place we see the invitation.
     if (finding_ && broker_ && !withoutApp_ && !guest() && mode_=="queue" &&

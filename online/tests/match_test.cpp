@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <deque>
@@ -128,7 +129,7 @@ struct Copy {
   std::unique_ptr<Host> host; std::unique_ptr<Match> match;
   MatchLinkCalls calls{};
   bool delayOpen=false, delaySocket=false;
-  std::string helloRoom;
+  std::string helloRoom, brokerMode;
   bool app, direct=true, delaySeat=false, fakeSeat=false, inViewPage=false, oldApp=false; int noBroker=0; std::string lateSeat;
   std::vector<V> asked; std::vector<std::string> game;
   std::string ticketLine;
@@ -144,7 +145,9 @@ struct Copy {
       if (auto* r=const_cast<V*>(v.get("result"))) if(r->get("netBroker")) {
         for(auto& [k,item]:r->object) if(k=="app")item.boolean=app;
         if(!helloRoom.empty()) r->object.emplace_back("room",value(json::quote(helloRoom)));
-        if(noBroker>0) {--noBroker;for(auto& [k,item]:r->object)if(k=="netBroker")item=V{};}
+        const auto broker=std::find_if(r->object.begin(),r->object.end(),[](const auto& p){return p.first=="netBroker";});
+        if(noBroker>0) {--noBroker;r->object.erase(broker);}
+        else if(!brokerMode.empty()) broker->second=value(Object().str("mode",brokerMode).text());
       }
       const auto line="yg "+dump(v)+"\n";
       if (!match || !match->line(line)) game.push_back(line);
@@ -550,11 +553,22 @@ void v2() {
     Clock clock;Copy a(clock,"alice"),b(clock,"bob");a.find();b.find();go(a,0);go(b,1);pair(a,b);
     assert(a.match->link(&a.calls)==1);a.calls.done(a.calls.ctx);a.calls.ctx=nullptr;a.pass(10);assert(a.phase()=="matched");
   }
-  {
-    // FAILED once per failure, with the reason as text.
-    Clock clock;Copy c(clock,"alice");c.noBroker=99;c.find();
-    for(int i=0;i<8;++i)c.pass(5000);
-    assert(c.match->next(ph,tx,&c.calls,tk,8192)==3 && ph=="idle" && !tx.empty() && !c.calls.ctx);
+  for(const auto* mode:{"internet","yougame"}) {
+    Clock clock;Copy c(clock,"alice",true);c.brokerMode=mode;c.find();
+    assert(c.asked.size()>=3 && str(c.asked[0],"type")=="hello");
+    assert(str(c.asked[1],"type")=="mpTicket" && str(c.asked[2],"type")=="playerSeat");
+    assert(c.phase()=="queue" && c.askedType("netOpen"));
+  }
+  for(const auto* mode:{"lan",""}) {
+    // Unknown and missing brokers both exhaust six hellos and report FAILED just once.
+    Clock clock;Copy c(clock,"alice",true);c.brokerMode=mode;
+    if(c.brokerMode.empty()) c.noBroker=6;
+    c.find();
+    for(int i=0;i<6;++i)c.pass(5000);
+    assert(c.asked.size()==6);
+    for(const auto& q:c.asked) assert(str(q,"type")=="hello");
+    assert(c.match->next(ph,tx,&c.calls,tk,8192)==3 && ph=="idle" && !c.calls.ctx);
+    assert(tx=="Online play through YouGame isn't available for this copy right now.");
     assert(c.match->next(ph,tx,&c.calls,tk,8192)==0 && !tx.empty());
   }
 }
