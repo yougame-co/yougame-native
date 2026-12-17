@@ -440,9 +440,11 @@ void heard(void*,const char* line,size_t len) {
         s->match->requestedHello(v.integer("re",1,PRIVATE_ID-1).value_or(0));
       const auto invite=requested?r->str("room").value_or(""):room;
       if (join || (!invite.empty() && s->match->claimHelloRoom())) {
-        s->initClient(s->config);
+        const auto target=s->config.roomTarget(join?*v.get("push"):*r);
+        auto active=s->readConfig(target);
+        if (active.validCounts()) s->initClient(active);
         if (join) s->match->line(text);
-        else s->match->find("room",Object().str("room",invite).text());
+        else s->match->find("room",target,std::move(active));
       } else if (const auto* p=v.get("push"); p && ((app && s->relayed) || p->str("type")=="roomPreparing"))
         s->match->line(text,Match::Broker::App);
     });
@@ -471,7 +473,7 @@ void find(const char* mode,const char* target) {
     const bool known=knownMode(m);
     s->loop.post([s,mode=m,options,known]{
       auto active=s->readConfig(options);
-      if (known) s->initClient(active,mode=="queue" && active.guest);
+      if (known && active.validCounts()) s->initClient(active,mode=="queue" && active.guest);
       s->match->find(mode,options,std::move(active));
     });
   } catch (...) {}

@@ -198,6 +198,8 @@ void unknownMode() {
   find("1v1","{}");s->loop.turn();assert(!s->client);
   yg_match_event ev{};char out[64];
   assert(next(&ev,out)==YG_MATCH_FAILED && std::string(ev.text).find("queue")!=std::string::npos);
+  find("queue",R"({"seats":0})"); s->loop.turn();
+  assert(!s->client && s->outgoing.empty() && next(&ev,out)==YG_MATCH_FAILED);
   // The known modes would start the real client (yg_init's thread, the app's local channel), so
   // check the gate itself rather than a live start.
   assert(knownMode(YG_MATCH_MODE_QUEUE) && knownMode(YG_MATCH_MODE_FRIEND) && knownMode(YG_MATCH_MODE_ROOM));
@@ -205,7 +207,9 @@ void unknownMode() {
   *current={};s->loop.clear();
 }
 void appInvite(bool launchRoom) {
-  MatchConfig cfg; cfg.slug="game"; auto s=fixture(cfg); apiEnabled=true;
+  MatchConfig cfg; cfg.slug="game";
+  cfg=MatchConfig::read(R"({"modes":[{"id":"unranked","players":2},{"id":"trio","players":3}]})",cfg);
+  auto s=fixture(cfg); apiEnabled=true;
   std::vector<std::string> lines;
   relay(nullptr,0,[](void* out,const char* data,size_t len) {
     static_cast<std::vector<std::string>*>(out)->emplace_back(data,len); return 0;
@@ -213,13 +217,14 @@ void appInvite(bool launchRoom) {
   const std::string hello=launchRoom ?
     R"(yg {"re":1,"ok":true,"result":{"netBroker":{"mode":"internet"},"app":true,"room":"abcdef"}})" :
     R"(yg {"re":1,"ok":true,"result":{"netBroker":{"mode":"internet"},"app":true}})";
-  const std::string join=R"(yg {"push":{"type":"join","room":"abcdef"}})";
+  const std::string join=R"(yg {"push":{"type":"join","room":"abcdef","inviteMode":"trio","players":3}})";
   heard(nullptr,hello.data(),hello.size());
   if (!launchRoom) heard(nullptr,join.data(),join.size());
   s->loop.turn(); s->pump();
   assert(s->relayed && !s->client && lines.size()==1);
   const auto request=value(lines.front().substr(3));
   assert(str(request,"type")=="mpFriendRoom" && str(request,"room")=="abcdef");
+  assert(num(request,"players")==(launchRoom?2:3));
   s->match->cancel();
   heard(nullptr,hello.data(),hello.size()); s->loop.turn(); s->pump();
   assert(lines.size()==1); // cached hello never resurrects a cancelled invitation

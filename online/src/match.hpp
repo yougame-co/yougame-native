@@ -36,12 +36,16 @@ struct MatchConfig {
   // account (POST /api/omc/queue), signed by the Find's session key. Needs omc_fingerprint and a profile.
   bool guest = false;
   int seats = 1;
-  // modes[]'s {id, pool} pairs, as a build declares them in yougame-native.json (and a listing in pool_modes).
-  std::vector<std::pair<std::string, std::string>> modePools;
+  struct Mode {
+    std::string id, pool;
+    int players, minPlayers, seatsPerComputer;
+  };
+  std::vector<Mode> modes;
+  // Resolved for each Find. Keep the declaration intact for the next search.
+  Mode selected{};
   static MatchConfig read(const std::string& json, MatchConfig defaults);
-  // The pool a search for `target` joins: the target's own pool, else its mode's (`mode`, default unranked) entry
-  // in modes[], else the top-level pool.
-  std::string poolFor(const std::string& target) const;
+  bool validCounts() const;
+  std::string roomTarget(const json::Value& invite) const;
 };
 // State and requests live on Loop. Snapshot methods take a mutex; frame/driver calls
 // never wait for HTTP, sign-in, an app reply or a socket. Send must deliver answers asynchronously.

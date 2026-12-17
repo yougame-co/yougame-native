@@ -317,6 +317,12 @@ override these keys, plus `seats` (default 1), matchmaking `mode` (default `unra
 shared online session before searching; while the game's host is open, only a staging change rebuilds it.
 When the YouGame app launches the game with `YOUGAME_STAGING=1`, staging takes precedence over the game's host argument, find target and configuration file.
 
+Match tickets and friend rooms use the selected mode’s `players` (2–8) from `yougame-native.json`, or 2 without
+`modes`. If there’s no `unranked` mode, an omitted `mode` selects the first declaration. The minimum defaults to
+the total. A local declaration with `minPlayers` allows a find target to choose `players` from that minimum
+through the declared total. Published native modes currently require the exact total. `seats` (default 1) sets
+`OMC_SEATS` for this computer, while `seatsPerComputer` sets the lobby’s `maxLocalPlayers` and defaults to `seats`.
+
 To choose the same app channel and feedback site before `yg_init`, include `yougame_online.h` and set
 `cfg.staging = yg_online_staging_resolve(-1);`. Keep `yg_config.staging` itself at 0 or 1.
 

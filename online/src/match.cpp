@@ -186,22 +186,46 @@ MatchConfig MatchConfig::read(const std::string& bytes, MatchConfig c) {
   field("omc_data_dir",c.dataDir); field("copy_build",c.copyBuild);
   if (auto b=v.flag("staging")) c.staging=*b;
   if (auto b=v.flag("guest")) c.guest=*b;
-  c.seats=int(v.integer("seats",1,4).value_or(c.seats));
-  if (const auto* m=v.get("modes"); m && m->type==V::Type::Array) {
-    c.modePools.clear();
+  // Zero marks a present but invalid count. Only an absent field takes its default.
+  const auto count=[](const V& obj,const char* key,int fallback) {
+    return obj.get(key)?int(obj.integer(key,1,8).value_or(0)):fallback;
+  };
+  c.seats=count(v,"seats",c.seats);
+  if (const auto* m=v.get("modes"); m && c.modes.empty()) {
     for (const auto& e:m->array) {
-      const auto id=e.str("id"); const auto pool=e.str("pool");
-      if (id && pool && !id->empty() && !pool->empty()) c.modePools.emplace_back(*id,*pool);
+      const int players=count(e,"players",0);
+      c.modes.push_back({str(e,"id"),str(e,"pool"),players,count(e,"minPlayers",players),
+                         count(e,"seatsPerComputer",-1)});
     }
   }
+  const auto requested=v.str("mode");
+  const auto id=requested.value_or("unranked");
+  if (c.modes.empty()) {
+    constexpr int legacyPlayers=2;
+    c.selected={id,"",legacyPlayers,legacyPlayers,c.seats};
+  } else {
+    auto it=std::find_if(c.modes.begin(),c.modes.end(),[&](const Mode& m){return m.id==id;});
+    if (it==c.modes.end() && !requested) it=c.modes.begin();
+    if (it==c.modes.end() || it->id.empty()) c.selected={id,"",0,0,0};
+    else c.selected=*it;
+    if (c.selected.seatsPerComputer==-1) c.selected.seatsPerComputer=c.seats;
+  }
+  auto& mode=c.selected;
+  if (v.str("pool") || v.str("omc_pool") || mode.pool.empty()) mode.pool=c.pool;
+  const int total=count(v,"players",mode.players);
+  mode.players=total<=mode.players?total:0;
   return c;
 }
-std::string MatchConfig::poolFor(const std::string& target) const {
-  const auto t=parse(target);
-  if (t.str("pool") || t.str("omc_pool")) return pool;
-  const auto mode=t.str("mode").value_or("unranked");
-  for (const auto& [id,p]:modePools) if (id==mode) return p;
-  return pool;
+bool MatchConfig::validCounts() const {
+  const auto& m=selected;
+  return m.players>=2 && m.players<=8 && m.minPlayers>=1 && m.minPlayers<=m.players &&
+         seats>=1 && seats<=m.seatsPerComputer && m.seatsPerComputer<=m.players;
+}
+std::string MatchConfig::roomTarget(const V& invite) const {
+  Object target; target.str("room",str(invite,"room"));
+  // The app's join push names the invited mode. Never import arbitrary Find options from a push.
+  if (!modes.empty()) if (auto id=invite.str("inviteMode")) target.str("mode",*id);
+  return target.text();
 }
 namespace {
 // The room relay's omc_link as a MatchChannel: the match's packets over the room's socket. done() when the last
@@ -298,6 +322,7 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
     return fail("Choose queue, friend, room or invite.");
   }
   if (!target.empty()) { auto v=json::parse(target); if (!v || v->type!=V::Type::Object) return fail("Couldn't read the match options."); }
+  if (!active.validCounts()) return fail("Couldn't read the match options.");
   mode_=mode; target_=target; active_=std::move(active);
   if (mode!="queue") active_.guest=false;  // guest mode is a queue search's only
   // An empty slug isn't a failure yet: inside the app the hello answer names the game (the app knows which listing it
@@ -310,11 +335,11 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
   if (mode=="friend" && name.empty()) return fail("Enter your friend's YouGame name or player code.");
   if (mode=="room" && str(t,"room").empty()) return fail("Choose the room to join.");
   searchText_= mode=="friend"? "Waiting for "+name+"..." : mode=="invite"? "Pick a friend in YouGame..." : mode=="room"? "Waiting for your friend..." : "Looking for an opponent...";
-  Object lobby; lobby.num("version",1).num("minPlayers",2).num("maxLocalPlayers",active_.seats);
+  const auto& selected=active_.selected;
+  Object lobby; lobby.num("version",1).num("minPlayers",selected.minPlayers).num("maxLocalPlayers",selected.seatsPerComputer);
   // A manifest that declares its pools per mode (modes[].pool) queues in that mode's pool with no extra line.
-  active_.pool=active_.poolFor(target);
-  if (!active_.pool.empty()) lobby.str("compatibility",active_.pool);
-  Object req; req.num("players",2).str("mode",t.str("mode").value_or("unranked")).flag("ranked",t.flag("ranked").value_or(false)).raw("lobby",lobby.text());
+  if (!selected.pool.empty()) lobby.str("compatibility",selected.pool);
+  Object req; req.num("players",selected.players).str("mode",selected.id).flag("ranked",t.flag("ranked").value_or(false)).raw("lobby",lobby.text());
   // The site looks this copy's replay-equivalence group up by its omc name tag when the build posted no playback
   // result of its own (another build's result naming this tag puts both in one group). Only a well-formed tag is sent.
   if (unhex(active_.fingerprint).size()==32) req.str("omc_fingerprint",lower(active_.fingerprint));
@@ -329,7 +354,7 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
     // A guest search (POST /api/omc/queue, Host omcQueue): its pool by the game's profile and fingerprint, no account.
     if (unhex(active_.fingerprint).size()!=32) return fail("This game's guest search needs its omc_fingerprint.");
     req.str("profile",active_.profile.empty()? active_.slug+"@0":active_.profile);
-    if (!active_.pool.empty()) req.str("name",active_.pool);
+    if (!selected.pool.empty()) req.str("name",selected.pool);
     if (const auto ch=str(t,"channel"); !ch.empty()) req.str("channel",ch);
   }
   wipe(request_); request_=req.text(); requestType_=guest()? "omcQueue":"mpTicket";
@@ -371,14 +396,14 @@ void Match::hello() {
     // A private client or a cached stdio hello can be the first place we see the invitation.
     if (finding_ && broker_ && !withoutApp_ && !guest() && mode_=="queue" &&
         !str(*r,"room").empty() && claimHelloRoom())
-      return find("room",Object().str("room",str(*r,"room")).text());
+      return find("room",config_.roomTarget(*r));
     if (finding_ && broker_) begin();
   },5000);
 }
 void Match::begin() {
   finding_=false;
   if (mode_=="invite") {
-    ask("mpFriend",Object().num("players",2).str("mode",parse(request_).str("mode").value_or("unranked")).text(),[this](const V& a){
+    ask("mpFriend",Object().num("players",active_.selected.players).str("mode",active_.selected.id).text(),[this](const V& a){
       if (a.flag("ok")!=true) { if (str(a,"code")=="cancelled") return cancel(); return fail(refusal("mpFriend",a)); }
       const auto* r=a.get("result"); const auto room=r? r->str("code").value_or(str(*r,"room")):"";
       if (room.empty()) return fail("YouGame didn't name a friend's room.");
@@ -448,6 +473,7 @@ void Match::findKey() {
   wipe(request_); request_=dump(req);
   for (auto& [k,v]:req.object) if (k=="omc_seed") wipe(v.string);
 }
+// TODO(crossplay row 19): the handoff still carries one playerSeat identity and voucher per machine.
 void Match::seat() {
   wipe(identity_); wipe(sessionSeed_); voucher_.clear();
   // The key the Find's ticket named, for every seat this Find takes (a requeue keeps its ticket); else a fresh one.
@@ -531,6 +557,7 @@ void Match::frame(const V& f,bool held) {
     const auto p=str(f,"proposal");
     if (paused_ || (kind=="go" && (accepted_.empty() || accepted_!=p))) return;
     resumeUntil_=0; accepted_.clear();
+    // TODO(crossplay row 20): slots 0/1, players() and the link handshake still assume one remote.
     room_=str(f,"room"); player_=static_cast<int>(f.integer("slot",0,1).value_or(1)); equiv_=equivTags(f.get("equiv"),lower(active_.fingerprint)); framed_=true;
     if (kind=="go") { closeHeld(); held_=std::exchange(conn_,0); proposal_=p; goAt_=heldPingAt_=loop_.now(); }
     else closeConn(conn_);
@@ -847,7 +874,7 @@ bool Match::line(const std::string& line,Broker source) {
   const auto type=str(*push,"type");
   if (type=="join" && !str(*push,"room").empty()) {
     joinedHello_=true;
-    find("room",Object().str("room",str(*push,"room")).text()); return false;
+    find("room",config_.roomTarget(*push)); return false;
   }
   if (type=="roomPreparing") { preparing(*push); return false; }
   if (type=="signedIn" && signing_) { signing_=false; show("queue",searchText_); hello(); ticket(); }

@@ -96,7 +96,7 @@ struct Site:Platform {
       ++tickets;
       if (failTickets) return done({403,"{}"});
       const auto req=value(r.body); const bool room=!str(req,"direct").empty() || !str(req,"room").empty();
-      auto claims=Object().str("p",player).str("g","game").str("m","unranked").str("q","casual").num("k",2).num("exp",100000+tickets);
+      auto claims=Object().str("p",player).str("g","game").str("m",str(req,"mode")).str("q","casual").num("k",num(req,"players")).num("exp",100000+tickets);
       if (room) claims.str("c","abcdef");
       a.body=Object().str("url","wss://rooms-staging.yougame.co/branch").str("ticket",b64(claims.text())+".fixture").str("queue","casual").raw("player",Object().str("id",player).text()).raw("room",room?"\"abcdef\"":"null").text();
     } else if (r.url.find("/api/results/receipts")!=std::string::npos) { ++uploadAttempts;if(failUploads){a.status=retryAfter?429:503;a.retryAfter=retryAfter;a.body="{}";} else {++uploads; a.status=201;a.body="{}";} }
@@ -131,6 +131,7 @@ struct Copy {
   std::string helloRoom;
   bool app, direct=true, delaySeat=false, fakeSeat=false, inViewPage=false, oldApp=false; int noBroker=0; std::string lateSeat;
   std::vector<V> asked; std::vector<std::string> game;
+  std::string ticketLine;
   Copy(Clock& l,std::string name,bool application=false,bool agent=false,
        MatchConfig::PeerFault fault=MatchConfig::PeerFault::None):loop(l),site(std::move(name)),app(application) {
     site.secrets["https://staging.yougame.co/game"]=Object().str("refresh","fixture").str("client","fixture").str("id","u-"+site.player).str("name",site.player).text();
@@ -150,6 +151,7 @@ struct Copy {
     });
     match=std::make_unique<Match>(loop,site,cfg,[this](const std::string& text){
       const auto v=value(text.substr(text.find('{')));asked.push_back(v);
+      if (str(v,"type")=="mpTicket") ticketLine=text;
       loop.post([this,text,v]{
         const auto t=str(v,"type");
         // An app older than the library: it doesn't know the request.
@@ -319,6 +321,66 @@ void equivalence() {
                         "{\"group\":"+q(lo)+",\"tags\":["+q(lo)+",7]}",
                         std::string("[]"),std::string()})
     assert(run(bad).find("OMC_EQUIV=")==std::string::npos);
+}
+void playerCounts() {
+  MatchConfig base; base.slug="game"; base.staging=true; base.pool="test";
+  const auto modes=MatchConfig::read(R"({"modes":[{"id":"unranked","players":2},
+    {"id":"trio","players":3},{"id":"four","players":4,"minPlayers":3,"seatsPerComputer":3}]})",base);
+  for (const auto& config:{base,modes}) {
+    // Exact pre-change wire, including the envelope and field order. A room ticket has no random session field.
+    Clock clock; Copy c(clock,"alice"); c.match->configure(config);
+    c.find("room",R"({"room":"abcdef"})");
+    assert(c.ticketLine==R"(yg {"id":4294967298,"type":"mpTicket","players":2,"mode":"unranked","ranked":false,"lobby":{"version":1,"minPlayers":2,"maxLocalPlayers":1,"compatibility":"test"},"room":"abcdef"})" "\n");
+  }
+  const auto check=[](const V& ticket,int total,int minimum,int capacity) {
+    const auto* lobby=ticket.get("lobby");
+    assert(num(ticket,"players")==total && lobby && num(*lobby,"minPlayers")==minimum && num(*lobby,"maxLocalPlayers")==capacity);
+  };
+  {
+    Clock clock; Copy a(clock,"alice"),b(clock,"bob");
+    for (auto* c:{&a,&b}) {
+      c->match->configure(modes); c->find("queue",R"({"mode":"four","seats":2})");
+      check(c->once("mpTicket"),4,3,3);
+    }
+    // Two machines, each with two local players. The driver's count is occupancy, not capacity.
+    go(a,0); go(b,1); pair(a,b);
+    assert(field(a.take(),"OMC_SEATS")=="2" && field(b.take(),"OMC_SEATS")=="2");
+  }
+  {
+    Clock clock; Copy c(clock,"alice"); c.match->configure(modes);
+    c.find("queue",R"({"mode":"trio","seats":2})");
+    check(c.once("mpTicket"),3,3,2);
+  }
+  {
+    Clock clock; Copy c(clock,"alice",true); c.match->configure(modes);
+    c.find("invite",R"({"mode":"four"})");
+    assert(num(c.once("mpFriend"),"players")==4 && str(c.once("mpFriend"),"mode")=="four");
+    check(c.once("mpFriendRoom"),4,3,3);
+  }
+  {
+    Clock clock; Copy c(clock,"alice"); c.match->configure(modes);
+    c.find("friend",R"({"name":"bob","mode":"four","players":3})");
+    check(c.once("mpTicket"),3,3,3);
+  }
+  {
+    Clock clock; Copy c(clock,"alice");
+    c.match->configure(MatchConfig::read(R"({"modes":[{"id":"unranked","players":8}],"seats":5})",base));
+    c.find(); check(c.once("mpTicket"),8,8,5);
+  }
+  const auto refused=[](const MatchConfig& cfg,const char* options) {
+    Clock clock; Copy c(clock,"alice"); c.match->configure(cfg); c.find("queue",options);
+    char out[1024]; assert(c.match->status(out,sizeof out)>0);
+    assert(str(value(out),"error")=="Couldn't read the match options.");
+    assert(c.asked.empty() && c.site.requests.empty() && c.site.wires.empty());
+  };
+  for (auto options:{R"({"players":1})",R"({"players":9})",R"({"players":"2"})",R"({"seats":0})",
+                     R"({"seats":3})",R"({"seats":1.5})",R"({"mode":"four","players":2})",
+                     R"({"mode":"four","players":5})",R"({"mode":"four","seats":4})",
+                     R"({"mode":"trio","players":2})",R"({"mode":"missing"})"})
+    refused(modes,options);
+  for (auto fields:{R"("players":1)",R"("players":9)",R"("players":3.5)",R"("players":3,"minPlayers":4)",
+                    R"("players":4,"minPlayers":0)",R"("players":4,"seatsPerComputer":5)"})
+    refused(MatchConfig::read(std::string(R"({"modes":[{"id":"unranked",)")+fields+"}]}",base),"{}");
 }
 void tickets(bool app) {
   Clock clock;Copy a(clock,"alice",app),b(clock,"bob",app);a.find();b.find();go(a,0);go(b,1);pair(a,b);
@@ -536,6 +598,7 @@ void ring() {
 
 }
 int main() {
+  playerCounts();
 #ifndef _WIN32
   ring();
 #endif
@@ -881,10 +944,11 @@ int main() {
     assert(MatchConfig::read("{\"omc_data_dir\":\"/games/bo/User\"}",{}).dataDir=="/games/bo/User");
     // Pools declared per mode: the searched mode's entry, else the top-level pool; a target's own pool wins.
     const auto m=MatchConfig::read("{\"pool\":\"top\",\"modes\":[{\"id\":\"unranked\",\"players\":2,\"pool\":\"omc-0:pplus\"},{\"id\":\"doubles\",\"players\":4},{\"id\":\"ranked\",\"pool\":\"\"}]}",{});
-    assert(m.modePools.size()==1 && m.poolFor("{}")=="omc-0:pplus" && m.poolFor("{\"mode\":\"unranked\"}")=="omc-0:pplus");
-    assert(m.poolFor("{\"mode\":\"doubles\"}")=="top" && m.poolFor("{\"mode\":\"ranked\",\"ranked\":true}")=="top");
-    assert(MatchConfig::read("{\"pool\":\"mine\"}",m).poolFor("{\"pool\":\"mine\"}")=="mine");
-    assert(MatchConfig::read("{\"modes\":[{\"id\":\"unranked\",\"pool\":\"x\"}]}",{}).poolFor("")=="x");
+    assert(m.modes.size()==3 && MatchConfig::read("{}",m).selected.pool=="omc-0:pplus");
+    assert(MatchConfig::read(R"({"mode":"doubles"})",m).selected.pool=="top");
+    assert(MatchConfig::read(R"({"mode":"ranked","ranked":true})",m).selected.pool=="top");
+    assert(MatchConfig::read(R"({"pool":"mine"})",m).selected.pool=="mine");
+    assert(MatchConfig::read(R"({"modes":[{"id":"unranked","pool":"x"}]})",{}).selected.pool=="x");
   }
   {
     // A search pings its queue socket at once and then every 5 s (rooms leaves a search that misses its pings out of
