@@ -382,8 +382,8 @@ void localAndSession() {
   integratedClock.pass(2000); integratedSite.write("match.slp"); integratedClock.pass(2000);
   integrated.matchOver(); integrated.line(R"(yg {"id":3,"type":"netClose","conn":1})"); integratedClock.pass(4000);
   assert(integratedSite.requests("/record/") == 1 && integratedSite.requests("/oauth/token") == 1);
-  for (const auto& r : integratedSite.asked) if (r.url.find("/api/multiplayer/ticket") != std::string::npos)
-    assert(r.bearer == "fixture-access");
+  for (const auto& request : integratedSite.asked) if (request.url.find("/api/multiplayer/ticket") != std::string::npos)
+    assert(request.bearer == "fixture-access");
   integrated.line(R"(yg {"id":4,"type":"signOut"})");
   const int stoppedScans = integratedSite.scans; integratedClock.pass(10000); assert(integratedSite.scans == stoppedScans);
 }

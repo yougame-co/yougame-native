@@ -637,8 +637,8 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
       r.type = "application/json";
       r.body = o.text();
       r.bearer = access_;
-      http(r, [this, m, tries, fresh, done, player = player_](HttpReply reply) {
-        if (player != player_) return done(SIGNED_OUT, 0);  // signed out while the site answered
+      http(r, [this, m, tries, fresh, done, requestPlayer = player_](HttpReply reply) {
+        if (requestPlayer != player_) return done(SIGNED_OUT, 0);  // signed out while the site answered
         const V v = parsed(reply.body);
         if (reply.status == 200 && !text(v, "ticket").empty()) {
           Object out;

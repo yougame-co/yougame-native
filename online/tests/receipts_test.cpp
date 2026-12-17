@@ -132,7 +132,7 @@ int main() {
     }
     p.replies[endpoint] = {201};
     Host restarted(clock, p, true, ignore); clock.pass(11000);
-    assert(p.asked.size() == 1 && p.asked.back().body == std::string(1, char(0xab)) && p.receiptFiles.empty());
+    assert(p.asked.size() == 1 && p.asked.back().body == "\xab" && p.receiptFiles.empty());
   }
   {
     // Two hosts sharing the site lock, including a second explicit submission.
