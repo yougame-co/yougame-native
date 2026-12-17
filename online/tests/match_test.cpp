@@ -128,7 +128,7 @@ struct Copy {
   Clock& loop; Site site; std::shared_ptr<Channel> channel=std::make_shared<Channel>();
   std::unique_ptr<Host> host; std::unique_ptr<Match> match;
   MatchLinkCalls calls{};
-  bool delayOpen=false, delaySocket=false;
+  bool delayHello=false, delayOpen=false, delaySocket=false;
   std::string helloRoom, brokerMode;
   bool app, direct=true, delaySeat=false, fakeSeat=false, inViewPage=false, oldApp=false; int noBroker=0; std::string lateSeat;
   std::vector<V> asked; std::vector<std::string> game;
@@ -157,6 +157,7 @@ struct Copy {
       if (str(v,"type")=="mpTicket") ticketLine=text;
       loop.post([this,text,v]{
         const auto t=str(v,"type");
+        if(t=="hello" && delayHello) return;
         // An app older than the library: it doesn't know the request.
         if(t=="mpFriend" && app && oldApp) return answer(v,Answer::bad("error","Unknown request type: mpFriend"));
         if(t=="mpFriend" && app) return answer(v,Answer::good("{\"code\":\"abcdef\"}"));
@@ -560,12 +561,28 @@ void v2() {
     assert(c.phase()=="queue" && c.askedType("netOpen"));
   }
   for(const auto* mode:{"lan",""}) {
-    // Unknown and missing brokers both exhaust six hellos and report FAILED just once.
+    // An app reply without a usable broker ends Find immediately, with one diagnostic and no retry.
     Clock clock;Copy c(clock,"alice",true);c.brokerMode=mode;
-    if(c.brokerMode.empty()) c.noBroker=6;
+    if(c.brokerMode.empty()) c.noBroker=1;
     c.find();
+    assert(c.match->next(ph,tx,&c.calls,tk,8192)==3 && ph=="idle" && !c.calls.ctx);
+    assert(tx=="Online play through YouGame isn't available for this copy right now.");
+    assert(c.site.logs.size()==1 && c.site.logs.front()==
+      "YouGame online: the YouGame app gave this build no network access for online play "
+      "(its yougame-native.json needs \"net\": \"yougame\"; a test build also needs online turned on)");
     for(int i=0;i<6;++i)c.pass(5000);
-    assert(c.asked.size()==6);
+    assert(c.asked.size()==1 && str(c.asked.front(),"type")=="hello" && c.site.logs.size()==1);
+    assert(c.match->next(ph,tx,&c.calls,tk,8192)==0 && !tx.empty());
+  }
+  {
+    // A silent app still gets six attempts, each with five seconds to answer.
+    Clock clock;Copy c(clock,"alice",true);c.delayHello=true;c.find();
+    for(size_t attempt=1;attempt<=6;++attempt) {
+      c.pass(4999);
+      assert(c.phase()=="queue" && c.asked.size()==attempt);
+      c.pass(1);
+    }
+    assert(c.asked.size()==6 && c.site.logs.empty());
     for(const auto& q:c.asked) assert(str(q,"type")=="hello");
     assert(c.match->next(ph,tx,&c.calls,tk,8192)==3 && ph=="idle" && !c.calls.ctx);
     assert(tx=="Online play through YouGame isn't available for this copy right now.");
@@ -943,6 +960,14 @@ int main() {
     bool named=false;for(const auto& l:c.site.logs)if(l.find("yougame_online_find_waits_for_app")!=std::string::npos)named=true;
     assert(named);
     char out[2048];assert(c.match->status(out,sizeof out)>0 && str(value(out),"error").empty());
+  }
+  {
+    // The app supplied neither a game slug nor a broker. Report the missing slug first.
+    Clock clock;Copy c(clock,"alice",true);c.delayHello=true;
+    MatchConfig blank;blank.pool="test";blank.staging=true;c.match->configure(blank);
+    c.find();c.answer(c.once("hello"),Answer::good(R"({"app":true})"));
+    char out[2048];assert(c.match->status(out,sizeof out)>0);
+    assert(str(value(out),"error")=="This game hasn't set its YouGame slug." && c.site.logs.empty() && !c.askedType("mpTicket"));
   }
   {
     // A copy with no app and no slug: the slug message at once, not after the hello retries, and no ticket.

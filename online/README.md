@@ -20,6 +20,7 @@ With the app open, the app answers everything but the connections: the player ne
 invites, voice and the in-game menu work as in any other game. It tells the library when to close the connections (the
 player changed, or YouGame stopped the game's online play). An app older than this makes the connections itself, as
 does the app for a game started by its Play button.
+For Find, a game the app starts needs `"net": "yougame"` in `yougame-native.json`. If it's missing, the library fails Find immediately and logs why.
 
 Windows, macOS and Linux. Whole matches have been played with it on Windows; parties, lobbies and chat are not tested in
 a game yet, and neither is any game on macOS or Linux; there, the library's own checks pass (`posix_smoke`, below).

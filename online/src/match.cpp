@@ -307,7 +307,10 @@ void Match::ask(const std::string& type,const std::string& body,std::function<vo
     pending_[id].until=loop_.now();
   }
 }
-namespace { constexpr const char* NO_SLUG="This game hasn't set its YouGame slug."; }
+namespace {
+constexpr const char* NO_SLUG="This game hasn't set its YouGame slug.";
+constexpr const char* ONLINE_UNAVAILABLE="Online play through YouGame isn't available for this copy right now.";
+}
 void Match::find(const std::string& mode,const std::string& target) {
   find(mode,target,MatchConfig::read(target,config_));
 }
@@ -395,6 +398,11 @@ void Match::hello() {
     broker_=brokerMode=="internet" || brokerMode=="yougame";
     links_=b && b->get("direct") && b->get("direct")->type==V::Type::Object;
     if (auto* p=r->get("player")) playerName_=str(*p,"name");
+    if (finding_ && !withoutApp_ && !broker_) {
+      platform_.log("YouGame online: the YouGame app gave this build no network access for online play "
+                    "(its yougame-native.json needs \"net\": \"yougame\"; a test build also needs online turned on)");
+      return fail(ONLINE_UNAVAILABLE);
+    }
     // A private client or a cached stdio hello can be the first place we see the invitation.
     if (finding_ && broker_ && !withoutApp_ && !guest() && mode_=="queue" &&
         !str(*r,"room").empty() && claimHelloRoom())
@@ -965,7 +973,7 @@ void Match::tick() {
     if (phase_=="queue" && !accepted_.empty()) { accepted_.clear(); show("queue",text_); }
   }
   if (finding_ && now-helloAt_>=5000) {
-    if (helloTries_<6) hello(); else fail(active_.slug.empty()?NO_SLUG:"Online play through YouGame isn't available for this copy right now.");
+    if (helloTries_<6) hello(); else fail(active_.slug.empty()?NO_SLUG:ONLINE_UNAVAILABLE);
   }
   if (conn_ && now-pingAt_>=5000) { pingAt_=now; send(conn_,Object().str("t","ping").num("at",phase_=="queue"?now-ticketAt_:0).text()); }
   if (held_ && now-heldPingAt_>=15000) { heldPingAt_=now; send(held_,Object().str("t","ping").num("at",now-goAt_).text()); }
