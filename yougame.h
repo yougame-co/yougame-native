@@ -264,6 +264,8 @@ typedef struct yg_config {
   /* Watch inside yg_update: {id,match?,format,build,engine_release?,receipt?,size}.
    * Claim only while idle and compatible. Copy the JSON to keep it. */
   void (*on_replay_request)(void *user, const char *request_json);
+  /* One bell row as JSON inside yg_update after yg_notifications_list. Copy it to keep it. */
+  void (*on_notification)(void *user, const char *notification_json);
 } yg_config;
 
 /* Picks the channel from the environment and says hello. 0 ok, -1 already started. Lines it logs
@@ -287,6 +289,18 @@ long long yg_leaderboard(int period, int limit, int friends, yg_callback cb, voi
 /* Social, chat, cups and replays: read cb's result_json with yg_json_* as in sdk.md. */
 /* Friends and incoming and outgoing requests. Each action below asks the player first. */
 long long yg_friends_list(yg_callback cb, void *user);
+/* Social. NULL username gets your profile. List 1-40 bell rows before listening for new ones.
+ * Only read_all marks the entire bell. An empty status clears the line beside this game. */
+long long yg_profile_get(const char *username, yg_callback cb, void *user);
+long long yg_players_block(const char *username, yg_callback cb, void *user);
+long long yg_players_unblock(const char *username, yg_callback cb, void *user);
+long long yg_players_report(const char *username, const char *reason, const char *note, yg_callback cb, void *user);
+long long yg_notifications_unread(yg_callback cb, void *user);
+long long yg_notifications_list(int limit, yg_callback cb, void *user);
+long long yg_notifications_read(const char *const *ids, int count, yg_callback cb, void *user);
+long long yg_notifications_read_all(yg_callback cb, void *user);
+long long yg_presence_set(const char *status, yg_callback cb, void *user);
+
 /* Incoming invites and parties. Pass an id from the list or on_invite. Accept returns room and/or party. */
 long long yg_invites_list(yg_callback cb, void *user);
 long long yg_invites_accept(const char *invite, yg_callback cb, void *user);
@@ -3674,6 +3688,9 @@ static void yg__handle_line(char *line, size_t len) {
     } else {
       /* Kept for yg_overlay_safe_area, and told like any other push. */
       if (!strcmp(type, "overlaySafeArea")) yg__take_safe_area(h.push);
+      if (yg__g.cfg.on_notification && !strcmp(type, "notification") &&
+          yg__get(h.push, "notification", &v) && yg__is_obj(v))
+        yg__g.cfg.on_notification(yg__g.cfg.user, yg__pool_copy(&pool, v.p, v.n));
       if (yg__g.cfg.on_invite && !strcmp(type, "invite") &&
           yg__get(h.push, "invite", &v) && yg__is_obj(v))
         yg__g.cfg.on_invite(yg__g.cfg.user, yg__pool_copy(&pool, v.p, v.n));
@@ -4194,6 +4211,62 @@ static long long yg__one_text(const char *type, const char *field, const char *v
   yg__buf extra = {NULL, 0, 0, 0};
   yg__text_field(&extra, field, value);
   return yg__send_fields(type, &extra, timeout, cb, user);
+}
+
+long long yg_profile_get(const char *username, yg_callback cb, void *user) {
+  return username ? yg__one_text("profileGet", "username", username, YG__TIMEOUT, cb, user)
+                  : yg__simple("profileGet", cb, user);
+}
+
+long long yg_players_block(const char *username, yg_callback cb, void *user) {
+  return yg__one_text("playerBlock", "username", username, YG__TIMEOUT, cb, user);
+}
+
+long long yg_players_unblock(const char *username, yg_callback cb, void *user) {
+  return yg__one_text("playerUnblock", "username", username, YG__TIMEOUT, cb, user);
+}
+
+long long yg_players_report(const char *username, const char *reason, const char *note, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "username", username);
+  yg__text_field(&extra, "reason", reason);
+  if (note) yg__text_field(&extra, "note", note);
+  return yg__send_fields("playerReport", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_notifications_unread(yg_callback cb, void *user) {
+  return yg__simple("notificationsUnread", cb, user);
+}
+
+long long yg_notifications_list(int limit, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__buf_puts(&extra, ",\"limit\":");
+  yg__buf_int(&extra, limit);
+  return yg__send_fields("notificationsList", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_notifications_read(const char *const *ids, int count, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  int i;
+  if (!ids || count < 1 || count > 40)
+    return yg__refuse("notificationsRead", "Invalid selection. Choose 1 to 40 notifications.", cb, user);
+  yg__buf_puts(&extra, ",\"ids\":[");
+  for (i = 0; i < count; ++i) {
+    if (i) yg__buf_puts(&extra, ",");
+    yg__json_str(&extra, ids[i] ? ids[i] : "", ids[i] ? strlen(ids[i]) : 0);
+  }
+  yg__buf_puts(&extra, "]");
+  return yg__send_fields("notificationsRead", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_notifications_read_all(yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__buf_puts(&extra, ",\"all\":true");
+  return yg__send_fields("notificationsRead", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_presence_set(const char *status, yg_callback cb, void *user) {
+  return yg__one_text("presenceSet", "status", status, YG__TIMEOUT, cb, user);
 }
 
 long long yg_invites_list(yg_callback cb, void *user) {

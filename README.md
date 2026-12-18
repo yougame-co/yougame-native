@@ -15,7 +15,7 @@ app, the feedback call can open the game's YouGame page in the player's browser.
 Pin a release tag (each tag is also a zip on the repo's Releases page):
 
 ```sh
-git clone --depth 1 --branch v0.1.10 https://github.com/yougame-co/yougame-native
+git clone --depth 1 --branch v0.1.11 https://github.com/yougame-co/yougame-native
 ```
 
 | Path | What it is |

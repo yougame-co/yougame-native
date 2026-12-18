@@ -1315,6 +1315,13 @@ static void on_chat_message(void *user, const char *message) {
   ++chat_fired;
 }
 
+static int notification_fired;
+static void on_notification(void *user, const char *row) {
+  CHECK(user == &chat_fired && yg__g.in_update);
+  CHECK_STR(row, "{\"id\":\"n\"}");
+  ++notification_fired;
+}
+
 static int invite_fired;
 static void on_invite(void *user, const char *invite) {
   CHECK(user == &chat_fired && yg__g.in_update);
@@ -1349,6 +1356,7 @@ static void test_typed_calls(void) {
   long long id;
   memset(&r, 0, sizeof r);
   c.user = &chat_fired;
+  c.on_notification = on_notification;
   c.on_invite = on_invite;
   c.on_chat_message = on_chat_message;
   c.on_tournament_checkin = on_tournament_checkin;
@@ -1361,6 +1369,25 @@ static void test_typed_calls(void) {
   CHECK(yg_ready());
 
   CHECK_HAS(line, "\"caps\":[\"replays\"]");
+  typed_answer(&r, yg_profile_get(NULL, on_result, &r), "profileGet", "", "{}");
+  typed_answer(&r, yg_profile_get("bo", on_result, &r), "profileGet", ",\"username\":\"bo\"", "{}");
+  typed_answer(&r, yg_players_block("bo", on_result, &r), "playerBlock", ",\"username\":\"bo\"", "{}");
+  typed_answer(&r, yg_players_unblock("bo", on_result, &r), "playerUnblock", ",\"username\":\"bo\"", "{}");
+  typed_answer(&r, yg_players_report("bo", "other", "a\"b", on_result, &r), "playerReport",
+               ",\"username\":\"bo\",\"reason\":\"other\",\"note\":\"a\\\"b\"", "{}");
+  typed_answer(&r, yg_notifications_unread(on_result, &r), "notificationsUnread", "", "{}");
+  typed_answer(&r, yg_notifications_list(10, on_result, &r), "notificationsList", ",\"limit\":10", "{}");
+  {
+    const char *ids[] = {"a", "b"};
+    typed_answer(&r, yg_notifications_read(ids, 2, on_result, &r), "notificationsRead", ",\"ids\":[\"a\",\"b\"]", "{}");
+  }
+  typed_answer(&r, yg_notifications_read_all(on_result, &r), "notificationsRead", ",\"all\":true", "{}");
+  typed_answer(&r, yg_presence_set("Ready", on_result, &r), "presenceSet", ",\"status\":\"Ready\"", "{}");
+  peer_send(&app, "yg {\"push\":{\"type\":\"notification\",\"notification\":null}}\n");
+  peer_send(&app, "yg {\"push\":{\"type\":\"notification\",\"notification\":{\"id\":\"n\"}}}\n");
+  pump_ms(100);
+  CHECK(notification_fired == 1);
+  CHECK_STR(last_push_type, "notification");
   typed_answer(&r, yg_invites_list(on_result, &r), "invitesList", "", "{}");
   typed_answer(&r, yg_invites_accept("i", on_result, &r), "invitesAccept", ",\"invite\":\"i\"", "{}");
   typed_answer(&r, yg_invites_decline("i", on_result, &r), "invitesDecline", ",\"invite\":\"i\"", "{}");
