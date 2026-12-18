@@ -25,6 +25,7 @@ struct HttpRequest {
   std::string bearer;                           // the player's access token, or empty
   Headers headers;
   std::shared_ptr<std::atomic<bool>> cancelled; // abort an in-flight replay when its session ends
+  size_t replyLimit = 1024 * 1024; // replay bodies opt into their own larger limit
 };
 struct HttpReply {
   int status = 0;  // 0: no answer (offline, refused, timed out)

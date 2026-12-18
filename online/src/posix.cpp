@@ -337,9 +337,10 @@ CURL* request(const Url& url) {
   return c;
 }
 
+struct ReplyBuffer { std::string& body; size_t limit; };
 size_t keep(char* data, size_t, size_t size, void* to) {
-  auto& body = *static_cast<std::string*>(to);
-  if (size > LIMIT - body.size()) return 0;
+  auto& [body, limit] = *static_cast<ReplyBuffer*>(to);
+  if (size > limit - body.size()) return 0;
   try { body.append(data, size); } catch (...) { return 0; }
   return size;
 }
@@ -367,7 +368,8 @@ HttpReply fetch(const HttpRequest& in) {
     });
   }
   curl().set(c, CURLOPT_WRITEFUNCTION, keep);
-  curl().set(c, CURLOPT_WRITEDATA, &out.body);
+  ReplyBuffer buffer{out.body, in.replyLimit};
+  curl().set(c, CURLOPT_WRITEDATA, &buffer);
   if ((!in.cancelled || !*in.cancelled) && curl().perform(c) == CURLE_OK) {
     long status = 0;
     curl_off_t wait = 0;

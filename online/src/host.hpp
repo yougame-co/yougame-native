@@ -64,6 +64,7 @@ private:
   static const char* hostSystem();
   static std::string copyVersion(const std::string& v);
   void who(std::function<void()> done);
+  void replayGet(std::string id, Ready done, std::string metadata = {}, bool fresh = false);
   void playerSeat(const json::Value& message, Answered done);
   struct Receipt {
     std::string id, bytes;

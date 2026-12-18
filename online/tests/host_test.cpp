@@ -34,6 +34,9 @@ int main() {
     host.line(HELLO);
     CHECK(has("\"re\":1,\"ok\":true") && has("\"signedIn\":false") && has("\"player\":null") && has("\"netBroker\":{"));
     said.clear();
+    host.line(R"(yg {"id":31,"type":"replayList"})");
+    CHECK(has("\"code\":\"signedOut\"") && site.asked.empty());
+    said.clear();
     host.line(TICKET);
     CHECK(has("\"code\":\"signedOut\"") && site.asked.empty());
     said.clear();
@@ -79,6 +82,30 @@ int main() {
     host.line(HELLO);
     CHECK(has("\"signedIn\":true") && has(R"("id":"u-42","name":"Ada")"));
 
+    // Only the slug from hello, and the same player's sign-in on both metadata and body.
+    site.replies["/api/replays"] = reply(200, R"({"replays":[{"id":"r"}],"quota":100})");
+    said.clear();
+    host.line(R"(yg {"id":32,"type":"replayList","slug":"other"})");
+    CHECK(has(R"("replays":[{"id":"r"}])") && has(R"("quota":100)") && !site.asked.back().bearer.empty());
+    CHECK(site.asked.back().url == "https://staging.yougame.co/api/replays?slug=smash&list=1");
+    site.replies["/api/replays"] = reply(200, R"({"id":"r&x","kind":"input","replay":{"events":[]}})");
+    said.clear();
+    host.line(R"(yg {"id":33,"type":"replayRead","replayId":"r&x"})");
+    CHECK(has(R"("replay":{"events":[]})") && site.asked.back().url.find("?slug=smash&id=r%26x") != std::string::npos);
+    site.replies["/api/replays"] = reply(200, R"({"id":"r","kind":"file","encoding":"identity","bytes":2})");
+    site.replies["/api/replays/body"] = reply(200, "");
+    site.replies["/api/replays/body"].body = std::string("\0\xff", 2);
+    said.clear();
+    host.line(R"(yg {"id":34,"type":"replayRead","replayId":"r"})");
+    CHECK(has(R"("base64":"AP8=")") && !site.asked.back().bearer.empty());
+    CHECK(site.asked.back().url == "https://staging.yougame.co/api/replays/body?slug=smash&id=r");
+    site.replies["/api/replays/body"] = reply(404, "{}");
+    said.clear();
+    host.line(R"(yg {"id":35,"type":"replayRead","replayId":"r"})");
+    CHECK(has(R"("code":"not_found")") && !has("base64"));
+    said.clear();
+    host.line(R"(yg {"id":36,"type":"replaySave"})");
+    CHECK(has(R"("code":"notYet")"));
     // A copy a newer build replaced is told to update, and asked again at the next search.
     site.replies["/api/native/builds/by-file"] = reply(410, R"({"error":"Replaced build"})");
     said.clear();

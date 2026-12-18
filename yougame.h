@@ -30,6 +30,10 @@
 /* glibc under -std=c99 hides pipe, poll, clock_gettime and posix_spawn without this. It only works
  * when this header comes before every system header in the implementation file. */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+/* glibc also needs its default socket constants for SO_PEERCRED under strict C99. */
+#define _DEFAULT_SOURCE 1
+#endif
 #endif
 
 #ifndef YOUGAME_H
@@ -248,6 +252,18 @@ typedef struct yg_config {
    * settings and sends those too (yg_controls_latest), "rumble" lets the game rumble them. The app reads
    * only the first caps line of a run: leave this NULL if the game writes its own. */
   const char *caps;
+  /* One JSON object per new gameChat message, inside yg_update. Copy it to keep it.
+   * Ask for live delivery with yg_chat_messages. on_push still gets the whole push. */
+  void (*on_chat_message)(void *user, const char *message_json);
+  /* When check-in opens, the checkin push's cup as JSON. Copy it to keep it.
+   * Runs inside yg_update. on_push still gets the whole push. */
+  void (*on_tournament_checkin)(void *user, const char *cup_json);
+  /* One new invite as JSON, inside yg_update. Copy it to keep it. on_push still gets the push.
+   * On the local channel, call yg_invites_list first to receive new invites. */
+  void (*on_invite)(void *user, const char *invite_json);
+  /* Watch inside yg_update: {id,match?,format,build,engine_release?,receipt?,size}.
+   * Claim only while idle and compatible. Copy the JSON to keep it. */
+  void (*on_replay_request)(void *user, const char *request_json);
 } yg_config;
 
 /* Picks the channel from the environment and says hello. 0 ok, -1 already started. Lines it logs
@@ -268,6 +284,93 @@ long long yg_submit_score(long long score, yg_callback cb, void *user);
 long long yg_match_state(int open, yg_callback cb, void *user);
 /* period YG_PERIOD_*; limit 1..100 (0: 10); friends: only the player and their friends. */
 long long yg_leaderboard(int period, int limit, int friends, yg_callback cb, void *user);
+/* Social, chat, cups and replays: read cb's result_json with yg_json_* as in sdk.md. */
+/* Friends and incoming and outgoing requests. Each action below asks the player first. */
+long long yg_friends_list(yg_callback cb, void *user);
+/* Incoming invites and parties. Pass an id from the list or on_invite. Accept returns room and/or party. */
+long long yg_invites_list(yg_callback cb, void *user);
+long long yg_invites_accept(const char *invite, yg_callback cb, void *user);
+long long yg_invites_decline(const char *invite, yg_callback cb, void *user);
+long long yg_together_invite(const char *username, yg_callback cb, void *user);
+long long yg_together_join(const char *username, yg_callback cb, void *user);
+/* Ask to add this username as a friend. */
+long long yg_friends_add(const char *username, yg_callback cb, void *user);
+/* Accept this username's request. */
+long long yg_friends_accept(const char *username, yg_callback cb, void *user);
+/* Decline this username's request. */
+long long yg_friends_decline(const char *username, yg_callback cb, void *user);
+/* Withdraw the request sent to this username. */
+long long yg_friends_cancel(const char *username, yg_callback cb, void *user);
+/* End the friendship with this username. */
+long long yg_friends_remove(const char *username, yg_callback cb, void *user);
+/* Own standing. NULL mode for the default, nonzero history for recent results where supported. */
+long long yg_get_rank(const char *mode, int history, yg_callback cb, void *user);
+/* The game's chat, oldest first. NULL cursors for the newest page, before (older) or after (newer)
+ * to page. Nonzero live asks for on_chat_message. If the page lacks live:true, poll after instead. */
+long long yg_chat_messages(const char *before, const char *after, int live, yg_callback cb, void *user);
+/* Post body as the player. The answer holds the new message under "message". */
+long long yg_chat_send(const char *body, yg_callback cb, void *user);
+/* This game's cups. NULL for all states, or open, running, done or cancelled. */
+long long yg_tournaments_list(const char *state, yg_callback cb, void *user);
+/* Open and running cups the player is in. */
+long long yg_tournaments_mine(yg_callback cb, void *user);
+/* Read a cup and its bracket by id, including checkIn.minutes, players[].checkedIn and
+ * you.checkedIn when the host supports check-in. */
+long long yg_tournaments_get(const char *cup, yg_callback cb, void *user);
+/* Sign up. Pass notice.version only after showing notice.text, otherwise NULL. */
+long long yg_tournaments_join(const char *cup, const char *notice, yg_callback cb, void *user);
+/* Withdraw while sign-up is open. */
+long long yg_tournaments_leave(const char *cup, yg_callback cb, void *user);
+/* Ask for the room for the player's current match in this cup. */
+long long yg_tournaments_play(const char *cup, yg_callback cb, void *user);
+/* Get watch details for a cup's live match by id. Keep the answer private. */
+long long yg_tournaments_spectate(const char *cup, const char *match, yg_callback cb, void *user);
+/* What this game lets a host set, including formats, player limits and match rules. */
+long long yg_tournaments_rules(yg_callback cb, void *user);
+/* Zero-initialize for the site's defaults. */
+typedef struct yg_tournament_options {
+  const char *starts_at; /* ISO time, NULL to start by hand */
+  int seat_minutes;
+  int max_players;
+  int is_private; /* nonzero for invite-only */
+  const char *format; /* single or double */
+  int no_grand_reset; /* nonzero to play only one grand final */
+  const char *rules_json; /* optional JSON object, e.g. {"bestOf":3} */
+} yg_tournament_options;
+/* Host a new cup. Pass NULL options for defaults. The answer holds its id. Join separately to play. */
+long long yg_tournaments_create(const char *name, const yg_tournament_options *options, yg_callback cb, void *user);
+/* Host only. Draw the bracket now with at least two players. */
+long long yg_tournaments_start(const char *cup, yg_callback cb, void *user);
+/* Host only. Call off an open or running cup. */
+long long yg_tournaments_cancel(const char *cup, yg_callback cb, void *user);
+/* Host only. Invite a username to a private cup. The answer says whether they were notified. */
+long long yg_tournaments_invite(const char *cup, const char *username, yg_callback cb, void *user);
+/* Host only. Withdraw the invitation. Players who already joined stay in. */
+long long yg_tournaments_uninvite(const char *cup, const char *username, yg_callback cb, void *user);
+/* Host only. Award a live match to winner 1 (p1) or 2 (p2) if its room never reports. */
+long long yg_tournaments_set_result(const char *cup, const char *match, int winner, yg_callback cb, void *user);
+/* Check in after joining. Answers {"checkedIn":true} or not_joined, window_closed or not_open. */
+long long yg_tournaments_check_in(const char *id, yg_callback cb, void *user);
+/* Cheer for a live match. The answer holds its total. */
+long long yg_tournaments_cheer(const char *cup, const char *match, yg_callback cb, void *user);
+/* Read cheer totals by match id. */
+long long yg_tournaments_cheers(const char *cup, yg_callback cb, void *user);
+/* Cup chat, oldest first. NULL cursors for the newest page, before (older) or after (newer) to page. */
+long long yg_tournaments_chat(const char *cup, const char *before, const char *after, yg_callback cb, void *user);
+/* Post to the cup's chat. The answer holds the new line under "message". */
+long long yg_tournaments_chat_send(const char *cup, const char *body, yg_callback cb, void *user);
+/* List saved replays for this game. */
+long long yg_replay_list(yg_callback cb, void *user);
+/* Claim this Watch and then call yg_replay_read. For an acknowledgement use
+ * yg_call("replayClaim", "{\"id\":\"...\"}", 2, cb, user). */
+long long yg_replay_claim(const char *replay_id);
+/* Read a saved replay by id (the browser SDK's replay.load). */
+long long yg_replay_read(const char *replay_id, yg_callback cb, void *user);
+/* Get watch details for a live room. Keep the answer private. */
+long long yg_live_watch(const char *room, yg_callback cb, void *user);
+/* List friends' matches the player may watch now. */
+long long yg_friends_live(yg_callback cb, void *user);
+
 /* data_json: any JSON but null, at most 64 KiB. */
 long long yg_save_write(const char *data_json, yg_callback cb, void *user);
 long long yg_save_load(yg_callback cb, void *user);
@@ -3399,6 +3502,7 @@ static void yg__send_hello_line(int is_hello) {
   yg__span none = {NULL, 0};
   yg__buf_puts(&extra, ",\"v\":\"" YG_VERSION "\",\"engine\":");
   yg__json_str(&extra, yg__g.engine, strlen(yg__g.engine));
+  if (yg__g.cfg.on_replay_request) yg__buf_puts(&extra, ",\"caps\":[\"replays\"]");
   if (yg__g.transport == YG_TRANSPORT_LOCAL) {
     /* Contract section 4: the listing slug, the build's version and channel 1. */
     double timeout = YG__LOCAL_HELLO_TIMEOUT;
@@ -3570,7 +3674,41 @@ static void yg__handle_line(char *line, size_t len) {
     } else {
       /* Kept for yg_overlay_safe_area, and told like any other push. */
       if (!strcmp(type, "overlaySafeArea")) yg__take_safe_area(h.push);
-      if (yg__g.cfg.on_push) {
+      if (yg__g.cfg.on_invite && !strcmp(type, "invite") &&
+          yg__get(h.push, "invite", &v) && yg__is_obj(v))
+        yg__g.cfg.on_invite(yg__g.cfg.user, yg__pool_copy(&pool, v.p, v.n));
+      if (yg__g.cfg.on_replay_request && !strcmp(type, "replayRequest") &&
+          yg__get(h.push, "id", &v) && yg__is_str(v) && v.n > 2) {
+        yg__buf request = {NULL, 0, 0, 0};
+        yg__iter it;
+        yg__span key;
+        yg__buf_putc(&request, '{');
+        yg__iter_begin(&it, h.push);
+        while (yg__iter_next(&it, &key, &v)) {
+          if (yg__str_equals(key, "type", 4)) continue;
+          if (request.len > 1) yg__buf_putc(&request, ',');
+          yg__emit(&request, key);
+          yg__buf_putc(&request, ':');
+          yg__emit(&request, v);
+        }
+        yg__buf_putc(&request, '}');
+        if (!request.failed) yg__g.cfg.on_replay_request(yg__g.cfg.user, request.p);
+        yg__buf_free(&request);
+      }
+      if (yg__g.cfg.on_tournament_checkin && !strcmp(type, "checkin") &&
+          yg__get(h.push, "cup", &v) && (yg__is_obj(v) || (yg__is_str(v) && v.n > 2)))
+        yg__g.cfg.on_tournament_checkin(yg__g.cfg.user, yg__pool_copy(&pool, v.p, v.n));
+      if (yg__g.cfg.on_chat_message && !strcmp(type, "gameChat") &&
+          yg__get(h.push, "messages", &v) && yg__kind(v) == '[') {
+        yg__iter it;
+        yg__span message;
+        yg__iter_begin(&it, v);
+        while (!yg__g.shutdown_wanted && yg__iter_next(&it, NULL, &message)) {
+          if (yg__is_obj(message))
+            yg__g.cfg.on_chat_message(yg__g.cfg.user, yg__pool_copy(&pool, message.p, message.n));
+        }
+      }
+      if (yg__g.cfg.on_push && !yg__g.shutdown_wanted) {
         const char *json = yg__pool_copy(&pool, h.push.p, h.push.n);
         yg__g.cfg.on_push(yg__g.cfg.user, type, json);
       }
@@ -4035,6 +4173,232 @@ long long yg_leaderboard(int period, int limit, int friends, yg_callback cb, voi
   return id;
 }
 
+/* Only fixed field names go here. Values always go through the JSON writer. */
+static void yg__text_field(yg__buf *extra, const char *field, const char *value) {
+  yg__buf_puts(extra, ",\"");
+  yg__buf_puts(extra, field);
+  yg__buf_puts(extra, "\":");
+  yg__json_str(extra, value ? value : "", value ? strlen(value) : 0);
+}
+
+static long long yg__send_fields(const char *type, yg__buf *extra, double timeout, yg_callback cb, void *user) {
+  yg__span none = {NULL, 0};
+  long long id = extra->failed ? yg__refuse(type, "Out of memory", cb, user)
+                               : yg__call_start(type, none, extra, timeout, cb, user, 0);
+  yg__buf_free(extra);
+  return id;
+}
+
+static long long yg__one_text(const char *type, const char *field, const char *value, double timeout,
+                              yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, field, value);
+  return yg__send_fields(type, &extra, timeout, cb, user);
+}
+
+long long yg_invites_list(yg_callback cb, void *user) {
+  return yg__simple("invitesList", cb, user);
+}
+
+long long yg_invites_accept(const char *invite, yg_callback cb, void *user) {
+  return yg__one_text("invitesAccept", "invite", invite, YG__TIMEOUT, cb, user);
+}
+
+long long yg_invites_decline(const char *invite, yg_callback cb, void *user) {
+  return yg__one_text("invitesDecline", "invite", invite, YG__TIMEOUT, cb, user);
+}
+
+long long yg_together_invite(const char *username, yg_callback cb, void *user) {
+  return yg__one_text("togetherInvite", "username", username, YG__TIMEOUT, cb, user);
+}
+
+long long yg_together_join(const char *username, yg_callback cb, void *user) {
+  return yg__one_text("togetherJoin", "username", username, YG__TIMEOUT, cb, user);
+}
+
+long long yg_friends_list(yg_callback cb, void *user) { return yg__simple("friendsList", cb, user); }
+
+static long long yg__friend_action(const char *action, const char *username, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "action", action);
+  yg__text_field(&extra, "username", username);
+  return yg__send_fields("friendAction", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_friends_add(const char *username, yg_callback cb, void *user) {
+  return yg__friend_action("add", username, cb, user);
+}
+
+long long yg_friends_accept(const char *username, yg_callback cb, void *user) {
+  return yg__friend_action("accept", username, cb, user);
+}
+
+long long yg_friends_decline(const char *username, yg_callback cb, void *user) {
+  return yg__friend_action("decline", username, cb, user);
+}
+
+long long yg_friends_cancel(const char *username, yg_callback cb, void *user) {
+  return yg__friend_action("cancel", username, cb, user);
+}
+
+long long yg_friends_remove(const char *username, yg_callback cb, void *user) {
+  return yg__friend_action("remove", username, cb, user);
+}
+
+long long yg_get_rank(const char *mode, int history, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__buf_puts(&extra, ",\"standing\":true");
+  if (mode && *mode) yg__text_field(&extra, "mode", mode);
+  if (history) yg__buf_puts(&extra, ",\"history\":true");
+  return yg__send_fields("mpRank", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_chat_messages(const char *before, const char *after, int live, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  if (before && *before) yg__text_field(&extra, "before", before);
+  else if (after && *after) yg__text_field(&extra, "after", after);
+  if (live) yg__buf_puts(&extra, ",\"live\":true");
+  return yg__send_fields("gameChat", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_chat_send(const char *body, yg_callback cb, void *user) {
+  return yg__one_text("gameChatSend", "body", body, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_list(const char *state, yg_callback cb, void *user) {
+  if (!state || !*state) return yg__simple("tournamentsList", cb, user);
+  return yg__one_text("tournamentsList", "state", state, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_mine(yg_callback cb, void *user) { return yg__simple("tournamentsMine", cb, user); }
+
+long long yg_tournaments_get(const char *cup, yg_callback cb, void *user) {
+  return yg__one_text("tournamentsGet", "cup", cup, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_join(const char *cup, const char *notice, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "cup", cup);
+  if (notice && *notice) yg__text_field(&extra, "notice", notice);
+  return yg__send_fields("tournamentsJoin", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_leave(const char *cup, yg_callback cb, void *user) {
+  return yg__one_text("tournamentsLeave", "cup", cup, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_play(const char *cup, yg_callback cb, void *user) {
+  return yg__one_text("tournamentsPlay", "cup", cup, YG__TIMEOUT, cb, user);
+}
+
+static long long yg__cup_text(const char *type, const char *cup, const char *field, const char *value,
+                              yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "cup", cup);
+  yg__text_field(&extra, field, value);
+  return yg__send_fields(type, &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_spectate(const char *cup, const char *match, yg_callback cb, void *user) {
+  return yg__cup_text("tournamentsSpectate", cup, "match", match, cb, user);
+}
+
+long long yg_tournaments_rules(yg_callback cb, void *user) { return yg__simple("tournamentsRules", cb, user); }
+
+long long yg_tournaments_create(const char *name, const yg_tournament_options *options, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__span rules = {NULL, 0};
+  if (options && options->rules_json && *options->rules_json &&
+      (!yg__json_check(options->rules_json, strlen(options->rules_json), &rules) || !yg__is_obj(rules)))
+    return yg__refuse("tournamentsCreate", "Rules must be a JSON object", cb, user);
+  yg__text_field(&extra, "name", name);
+  if (options) {
+    if (options->starts_at && *options->starts_at) yg__text_field(&extra, "startsAt", options->starts_at);
+    if (options->seat_minutes) {
+      yg__buf_puts(&extra, ",\"seatMinutes\":");
+      yg__buf_int(&extra, options->seat_minutes);
+    }
+    if (options->max_players) {
+      yg__buf_puts(&extra, ",\"max\":");
+      yg__buf_int(&extra, options->max_players);
+    }
+    if (options->is_private) yg__buf_puts(&extra, ",\"private\":true");
+    if (options->format && *options->format) yg__text_field(&extra, "format", options->format);
+    if (options->no_grand_reset) yg__buf_puts(&extra, ",\"grandReset\":false");
+    if (rules.n) {
+      yg__buf_puts(&extra, ",\"rules\":");
+      yg__emit(&extra, rules);
+    }
+  }
+  return yg__send_fields("tournamentsCreate", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_start(const char *cup, yg_callback cb, void *user) {
+  return yg__one_text("tournamentsStart", "cup", cup, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_cancel(const char *cup, yg_callback cb, void *user) {
+  return yg__one_text("tournamentsCancel", "cup", cup, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_invite(const char *cup, const char *username, yg_callback cb, void *user) {
+  return yg__cup_text("tournamentsInvite", cup, "user", username, cb, user);
+}
+
+long long yg_tournaments_uninvite(const char *cup, const char *username, yg_callback cb, void *user) {
+  return yg__cup_text("tournamentsUninvite", cup, "user", username, cb, user);
+}
+
+long long yg_tournaments_set_result(const char *cup, const char *match, int winner, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "cup", cup);
+  yg__text_field(&extra, "match", match);
+  yg__buf_puts(&extra, ",\"winner\":");
+  yg__buf_int(&extra, winner);
+  return yg__send_fields("tournamentsSetResult", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_check_in(const char *id, yg_callback cb, void *user) {
+  /* The native frame reserves id for the reply number. As in cupCall, its cup field carries the id. */
+  return yg__one_text("tournamentsCheckIn", "cup", id, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_cheer(const char *cup, const char *match, yg_callback cb, void *user) {
+  return yg__cup_text("tournamentsCheer", cup, "match", match, cb, user);
+}
+
+long long yg_tournaments_cheers(const char *cup, yg_callback cb, void *user) {
+  return yg__one_text("tournamentsCheers", "cup", cup, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_chat(const char *cup, const char *before, const char *after, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "cup", cup);
+  if (before && *before) yg__text_field(&extra, "before", before);
+  else if (after && *after) yg__text_field(&extra, "after", after);
+  return yg__send_fields("tournamentsChat", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_tournaments_chat_send(const char *cup, const char *body, yg_callback cb, void *user) {
+  return yg__cup_text("tournamentsChatSend", cup, "body", body, cb, user);
+}
+
+long long yg_replay_list(yg_callback cb, void *user) { return yg_call("replayList", NULL, 30, cb, user); }
+
+long long yg_replay_claim(const char *replay_id) {
+  return yg__one_text("replayClaim", "replayId", replay_id, 2, NULL, NULL);
+}
+
+long long yg_replay_read(const char *replay_id, yg_callback cb, void *user) {
+  return yg__one_text("replayRead", "replayId", replay_id, 60, cb, user);
+}
+
+long long yg_live_watch(const char *room, yg_callback cb, void *user) {
+  return yg__one_text("liveWatch", "room", room, YG__TIMEOUT, cb, user);
+}
+
+long long yg_friends_live(yg_callback cb, void *user) { return yg__simple("friendsLive", cb, user); }
+
 /* sdk.js encodeSave: JSON other than null, no NUL characters, at most 64 KiB once written out. */
 static const char *yg__check_save(const char *json, yg__buf *out) {
   yg__span v;
@@ -4244,6 +4608,16 @@ long long yg_call(const char *type, const char *body_json, double timeout_second
   if (!strcmp(type, "hello")) return yg__refuse(type, "hello is sent by yg_init", cb, user);
   if (body_json && *body_json && (!yg__json_check(body_json, strlen(body_json), &body) || !yg__is_obj(body)))
     return yg__refuse(type, "The body must be a JSON object", cb, user);
+  /* Unreal and other callers pass {id} for check-in and replay claims. Keep the frame's numeric reply id intact. */
+  if (!strcmp(type, "tournamentsCheckIn") || !strcmp(type, "replayClaim")) {
+    yg__span id;
+    if (yg__get(body, "id", &id)) {
+      yg__buf extra = {NULL, 0, 0, 0};
+      yg__buf_puts(&extra, !strcmp(type, "replayClaim") ? ",\"replayId\":" : ",\"cup\":");
+      yg__emit(&extra, id);
+      return yg__send_fields(type, &extra, timeout_seconds > 0 ? timeout_seconds : YG__TIMEOUT, cb, user);
+    }
+  }
   return yg__call_start(type, body, NULL, timeout_seconds > 0 ? timeout_seconds : YG__TIMEOUT, cb, user, 0);
 }
 

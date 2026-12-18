@@ -398,7 +398,7 @@ HttpReply fetch(const HttpRequest& input) {
     DWORD got = 0;
     if (!WinHttpReadData(request.handle, buffer, sizeof buffer, &got)) return {};
     if (!got) break;
-    if (got > LIMIT - out.body.size()) return {};
+    if (got > input.replyLimit - out.body.size()) return {};
     out.body.append(buffer, got);
   }
   return deadline.expired() ? HttpReply{} : out;

@@ -1290,6 +1290,218 @@ static void stdio_close(void) {
   unsetenv("YOUGAME_STDIO");
 }
 
+/* Each typed call crosses the pipe exactly once and gets its structured answer on yg_update. */
+static void typed_answer(rec *r, long long id, const char *type, const char *fields, const char *result) {
+  char line[1024] = "", want[1024], answer[1024];
+  CHECK(id > 0 && r->fired == 0);
+  CHECK(peer_line(&app, line, sizeof line, 2000));
+  snprintf(want, sizeof want, "yg {\"id\":%lld,\"type\":\"%s\"%s}", id, type, fields);
+  CHECK_STR(line, want);
+  snprintf(answer, sizeof answer, "\"ok\":true,\"result\":%s", result);
+  reply(&app, id, answer);
+  pump(r, 2000);
+  CHECK(r->fired == 1 && r->in_update && r->id == id && r->ok);
+  CHECK_STR(r->type, type);
+  CHECK_STR(r->result, result);
+  memset(r, 0, sizeof *r);
+}
+
+static int chat_fired;
+static void on_chat_message(void *user, const char *message) {
+  char body[32];
+  CHECK(user == &chat_fired && yg__g.in_update);
+  CHECK(yg_json_string(message, "body", body, sizeof body) > 0);
+  CHECK_STR(body, chat_fired ? "two" : "one");
+  ++chat_fired;
+}
+
+static int invite_fired;
+static void on_invite(void *user, const char *invite) {
+  CHECK(user == &chat_fired && yg__g.in_update);
+  CHECK_STR(invite, "{\"id\":\"i\"}");
+  ++invite_fired;
+}
+
+static int checkin_fired;
+static void on_tournament_checkin(void *user, const char *cup) {
+  char id[32];
+  CHECK(user == &chat_fired && yg__g.in_update);
+  CHECK(yg_json_string(cup, "id", id, sizeof id) > 0);
+  CHECK_STR(id, "c");
+  ++checkin_fired;
+}
+
+static const char replay_meta[] =
+  "{\"id\":\"r\",\"match\":true,\"format\":\"omr\",\"build\":{\"id\":\"old\","
+  "\"sha256\":\"abc\",\"netplay_key\":\"v2\"},\"engine_release\":\"yg5\",\"receipt\":\"result\",\"size\":257}";
+static int replay_fired;
+static void on_replay_request(void *user, const char *request) {
+  CHECK(user == &chat_fired && yg__g.in_update);
+  CHECK_STR(request, replay_meta);
+  ++replay_fired;
+  yg_replay_claim("r");
+}
+
+static void test_typed_calls(void) {
+  yg_config c = base_config("");
+  rec r;
+  char line[512];
+  long long id;
+  memset(&r, 0, sizeof r);
+  c.user = &chat_fired;
+  c.on_invite = on_invite;
+  c.on_chat_message = on_chat_message;
+  c.on_tournament_checkin = on_tournament_checkin;
+  c.on_replay_request = on_replay_request;
+  stdio_open();
+  CHECK(yg_init(&c) == 0);
+  CHECK(peer_line(&app, line, sizeof line, 2000));
+  reply(&app, line_id(line), "\"ok\":true,\"result\":{}");
+  pump_ms(100);
+  CHECK(yg_ready());
+
+  CHECK_HAS(line, "\"caps\":[\"replays\"]");
+  typed_answer(&r, yg_invites_list(on_result, &r), "invitesList", "", "{}");
+  typed_answer(&r, yg_invites_accept("i", on_result, &r), "invitesAccept", ",\"invite\":\"i\"", "{}");
+  typed_answer(&r, yg_invites_decline("i", on_result, &r), "invitesDecline", ",\"invite\":\"i\"", "{}");
+  typed_answer(&r, yg_together_invite("ada", on_result, &r), "togetherInvite", ",\"username\":\"ada\"", "{}");
+  typed_answer(&r, yg_together_join("ada", on_result, &r), "togetherJoin", ",\"username\":\"ada\"", "{}");
+  push_fired = invite_fired = 0;
+  peer_send(&app, "yg {\"push\":{\"type\":\"invite\",\"invite\":null}}\n");
+  peer_send(&app, "yg {\"push\":{\"type\":\"invite\",\"invite\":{\"id\":\"i\"}}}\n");
+  pump_ms(100);
+  CHECK(invite_fired == 1 && push_fired == 2);
+  CHECK_STR(last_push_type, "invite");
+  typed_answer(&r, yg_friends_list(on_result, &r), "friendsList", "", "{\"friends\":[],\"incoming\":[]}");
+  typed_answer(&r, yg_friends_add("ada", on_result, &r), "friendAction",
+               ",\"action\":\"add\",\"username\":\"ada\"", "{\"state\":\"outgoing\"}");
+  typed_answer(&r, yg_friends_accept("ada", on_result, &r), "friendAction",
+               ",\"action\":\"accept\",\"username\":\"ada\"", "{\"state\":\"friends\"}");
+  typed_answer(&r, yg_friends_decline("ada", on_result, &r), "friendAction",
+               ",\"action\":\"decline\",\"username\":\"ada\"", "{\"state\":\"none\"}");
+  typed_answer(&r, yg_friends_cancel("ada", on_result, &r), "friendAction",
+               ",\"action\":\"cancel\",\"username\":\"ada\"", "{\"state\":\"none\"}");
+  typed_answer(&r, yg_friends_remove("ada", on_result, &r), "friendAction",
+               ",\"action\":\"remove\",\"username\":\"ada\"", "{\"state\":\"none\"}");
+  typed_answer(&r, yg_get_rank("duel", 1, on_result, &r), "mpRank",
+               ",\"standing\":true,\"mode\":\"duel\",\"history\":true", "{\"me\":{\"rating\":1500,\"history\":[]}}");
+  typed_answer(&r, yg_get_rank(NULL, 0, on_result, &r), "mpRank", ",\"standing\":true", "{\"me\":null}");
+  typed_answer(&r, yg_chat_messages(NULL, NULL, 1, on_result, &r), "gameChat",
+               ",\"live\":true", "{\"messages\":[],\"live\":true}");
+  typed_answer(&r, yg_chat_messages("a", "b", 0, on_result, &r), "gameChat", ",\"before\":\"a\"", "{\"older\":\"c\"}");
+  typed_answer(&r, yg_chat_messages("", "b", 0, on_result, &r), "gameChat", ",\"after\":\"b\"", "{\"newer\":\"c\"}");
+  typed_answer(&r, yg_chat_send("a\"b\\c\n", on_result, &r), "gameChatSend",
+               ",\"body\":\"a\\\"b\\\\c\\n\"", "{\"message\":{\"id\":\"m\"}}");
+  push_fired = chat_fired = 0;
+  peer_send(&app, "yg {\"push\":{\"type\":\"gameChat\",\"messages\":[{\"body\":\"one\"},null,{\"body\":\"two\"}]}}\n");
+  peer_send(&app, "yg {\"push\":{\"type\":\"gameChat\",\"removed\":\"m\"}}\n");
+  pump_ms(100);
+  CHECK(chat_fired == 2 && push_fired == 2);
+  CHECK_STR(last_push_type, "gameChat");
+  CHECK_HAS(last_push_json, "\"removed\":\"m\"");
+
+  typed_answer(&r, yg_tournaments_list("open", on_result, &r), "tournamentsList", ",\"state\":\"open\"", "{\"cups\":[]}");
+  typed_answer(&r, yg_tournaments_list(NULL, on_result, &r), "tournamentsList", "", "{\"cups\":[]}");
+  typed_answer(&r, yg_tournaments_mine(on_result, &r), "tournamentsMine", "", "{\"cups\":[{\"id\":\"c\"}]}");
+  typed_answer(&r, yg_tournaments_get("c", on_result, &r), "tournamentsGet", ",\"cup\":\"c\"",
+               "{\"id\":\"c\",\"checkIn\":{\"minutes\":10},\"players\":[{\"checkedIn\":true}],\"you\":{\"checkedIn\":true}}");
+  typed_answer(&r, yg_tournaments_join("c", "v1", on_result, &r), "tournamentsJoin",
+               ",\"cup\":\"c\",\"notice\":\"v1\"", "{\"you\":{\"joined\":true}}");
+  typed_answer(&r, yg_tournaments_join("c", NULL, on_result, &r), "tournamentsJoin", ",\"cup\":\"c\"", "{\"id\":\"c\"}");
+  typed_answer(&r, yg_tournaments_leave("c", on_result, &r), "tournamentsLeave", ",\"cup\":\"c\"", "{\"you\":{\"joined\":false}}");
+  typed_answer(&r, yg_tournaments_play("c", on_result, &r), "tournamentsPlay", ",\"cup\":\"c\"", "{\"room\":\"abc123\"}");
+  typed_answer(&r, yg_tournaments_spectate("c", "m", on_result, &r), "tournamentsSpectate",
+               ",\"cup\":\"c\",\"match\":\"m\"", "{\"watch\":\"/watch/abc123\"}");
+  typed_answer(&r, yg_tournaments_rules(on_result, &r), "tournamentsRules", "", "{\"canHost\":true,\"formats\":[\"single\"]}");
+  typed_answer(&r, yg_tournaments_create("Open", NULL, on_result, &r), "tournamentsCreate",
+               ",\"name\":\"Open\"", "{\"id\":\"c\"}");
+  {
+    yg_tournament_options options = {"2027-01-02T12:00:00Z", 5, 8, 1, "double", 1, "{\n \"bestOf\": 3}"};
+    typed_answer(&r, yg_tournaments_create("A\"B", &options, on_result, &r), "tournamentsCreate",
+                 ",\"name\":\"A\\\"B\",\"startsAt\":\"2027-01-02T12:00:00Z\",\"seatMinutes\":5,\"max\":8,"
+                 "\"private\":true,\"format\":\"double\",\"grandReset\":false,\"rules\":{\"bestOf\":3}", "{\"id\":\"c\"}");
+    options.rules_json = "[],\"max\":4";
+    id = yg_tournaments_create("Cup", &options, on_result, &r);
+    pump(&r, 2000);
+    CHECK(r.fired == 1 && r.in_update && r.id == id && !r.ok);
+    CHECK_STR(r.type, "tournamentsCreate");
+    memset(&r, 0, sizeof r);
+  }
+  typed_answer(&r, yg_tournaments_start("c", on_result, &r), "tournamentsStart", ",\"cup\":\"c\"", "{\"ok\":true}");
+  typed_answer(&r, yg_tournaments_cancel("c", on_result, &r), "tournamentsCancel", ",\"cup\":\"c\"", "{\"ok\":true}");
+  typed_answer(&r, yg_tournaments_invite("c", "ada", on_result, &r), "tournamentsInvite",
+               ",\"cup\":\"c\",\"user\":\"ada\"", "{\"ok\":true,\"notified\":false}");
+  typed_answer(&r, yg_tournaments_uninvite("c", "ada", on_result, &r), "tournamentsUninvite",
+               ",\"cup\":\"c\",\"user\":\"ada\"", "{\"ok\":true}");
+  typed_answer(&r, yg_tournaments_set_result("c", "m", 2, on_result, &r), "tournamentsSetResult",
+               ",\"cup\":\"c\",\"match\":\"m\",\"winner\":2", "{\"ok\":true}");
+  typed_answer(&r, yg_tournaments_cheer("c", "m", on_result, &r), "tournamentsCheer",
+               ",\"cup\":\"c\",\"match\":\"m\"", "{\"total\":5}");
+  typed_answer(&r, yg_tournaments_cheers("c", on_result, &r), "tournamentsCheers",
+               ",\"cup\":\"c\"", "{\"totals\":{\"m\":5}}");
+  typed_answer(&r, yg_tournaments_chat("c", NULL, NULL, on_result, &r), "tournamentsChat",
+               ",\"cup\":\"c\"", "{\"messages\":[]}");
+  typed_answer(&r, yg_tournaments_chat("c", "a", "b", on_result, &r), "tournamentsChat",
+               ",\"cup\":\"c\",\"before\":\"a\"", "{\"older\":\"o\"}");
+  typed_answer(&r, yg_tournaments_chat("c", NULL, "b", on_result, &r), "tournamentsChat",
+               ",\"cup\":\"c\",\"after\":\"b\"", "{\"newer\":\"n\"}");
+  typed_answer(&r, yg_tournaments_chat_send("c", "a\"b\n", on_result, &r), "tournamentsChatSend",
+               ",\"cup\":\"c\",\"body\":\"a\\\"b\\n\"", "{\"message\":{\"id\":\"m\"}}");
+  push_fired = checkin_fired = 0;
+  peer_send(&app, "yg {\"push\":{\"type\":\"checkin\",\"cup\":null}}\n");
+  peer_send(&app, "yg {\"push\":{\"type\":\"checkin\",\"cup\":{\"id\":\"c\"}}}\n");
+  pump_ms(100);
+  CHECK(checkin_fired == 1 && push_fired == 2);
+  CHECK_STR(last_push_type, "checkin");
+  CHECK_HAS(last_push_json, "\"cup\":{\"id\":\"c\"}");
+  typed_answer(&r, yg_tournaments_check_in("c", on_result, &r), "tournamentsCheckIn",
+               ",\"cup\":\"c\"", "{\"checkedIn\":true}");
+  /* Unreal supplies the same logical {id} body on both platforms. */
+  typed_answer(&r, yg_call("tournamentsCheckIn", "{\"id\":\"c\"}", 0, on_result, &r), "tournamentsCheckIn",
+               ",\"cup\":\"c\"", "{\"checkedIn\":true}");
+  {
+    const char *codes[] = {"not_joined", "window_closed", "not_open"};
+    size_t i;
+    for (i = 0; i < sizeof codes / sizeof codes[0]; ++i) {
+      id = yg_tournaments_check_in("c", on_result, &r);
+      CHECK(peer_line(&app, line, sizeof line, 2000) && line_id(line) == id);
+      snprintf(line, sizeof line, "\"ok\":false,\"code\":\"%s\",\"error\":\"Refused\"", codes[i]);
+      reply(&app, id, line);
+      pump(&r, 2000);
+      CHECK(r.fired == 1 && r.in_update && !r.ok && r.id == id);
+      CHECK_STR(r.code, codes[i]);
+      memset(&r, 0, sizeof r);
+    }
+  }
+  peer_send(&app, "yg {\"push\":{\"type\":\"replayRequest\",\"id\":null}}\n");
+  {
+    char line[512];
+    snprintf(line, sizeof line, "yg {\"push\":{\"type\":\"replayRequest\",%s}\n", replay_meta + 1);
+    peer_send(&app, line);
+  }
+  pump_ms(100);
+  CHECK(replay_fired == 1);
+  CHECK_STR(last_push_type, "replayRequest");
+  CHECK(peer_line(&app, line, sizeof line, 2000));
+  CHECK_HAS(line, "\"type\":\"replayClaim\",\"replayId\":\"r\"");
+  reply(&app, line_id(line), "\"ok\":true,\"result\":{\"claimed\":true}");
+  typed_answer(&r, yg_call("replayClaim", "{\"id\":\"r\"}", 2, on_result, &r), "replayClaim",
+               ",\"replayId\":\"r\"", "{\"claimed\":true}");
+  typed_answer(&r, yg_replay_list(on_result, &r), "replayList", "", "{\"replays\":[{\"id\":\"r\"}]}");
+  typed_answer(&r, yg_replay_read("r", on_result, &r), "replayRead", ",\"replayId\":\"r\"", "{\"replay\":{\"frames\":[1]}}");
+  typed_answer(&r, yg_live_watch("abc123", on_result, &r), "liveWatch", ",\"room\":\"abc123\"", "{\"room\":\"abc123\"}");
+  typed_answer(&r, yg_friends_live(on_result, &r), "friendsLive", "", "{\"matches\":[]}");
+
+  id = yg_friends_add("ada", on_result, &r);
+  CHECK(peer_line(&app, line, sizeof line, 2000));
+  reply(&app, id, "\"ok\":false,\"code\":\"cancelled\",\"error\":\"Declined\"");
+  pump(&r, 2000);
+  CHECK(r.fired == 1 && r.in_update && !r.ok && !*r.result);
+  CHECK_STR(r.code, "cancelled");
+  yg_shutdown();
+  stdio_close();
+}
+
 /* Until the thread has read everything written to its stdin, and a little more. */
 static void wait_stdin_drained(void) {
   int left = 1, tries = 0;
@@ -2592,6 +2804,7 @@ int main(int argc, char **argv) {
   test_rules();
   test_no_host();
   test_stdio();
+  test_typed_calls();
   test_pads();
   test_shutdown_inside_callback();
   test_inbox_flood();

@@ -171,6 +171,13 @@ void Host::line(const std::string& line) {
   if (slug_.empty()) return done(Answer::bad("badRequest", "Say hello first."));
   if (type == "signIn") return signIn(done);
   if (type == "signOut") return signOut(done);
+  if (type == "replayList") return replayGet("", done);
+  if (type == "replayRead") {
+    const auto replay = text(m, "replayId");
+    if (replay.empty() || replay.size() > 128)
+      return done(Answer::bad("badRequest", "Missing replay ID. Choose a replay from the list."));
+    return replayGet(replay, done);
+  }
   if (type == "playerSeat") return playerSeat(m, done);
   if (type == "together") {
     if (refresh_.empty()) return done(SIGNED_OUT);
@@ -443,6 +450,48 @@ void Host::playerSeat(const V& m, Answered done) {
     const auto go = [this, timer, once] { loop_.cancel(timer); once(); };
     if (!known.ok || !playerId_.empty()) return go();
     who(go);
+  });
+}
+
+// Only the game from hello. Never follow a URL in a row or accept an origin from the game.
+// A second GET is needed for recordings stored as bytes. Never mix two players across the reads.
+void Host::replayGet(std::string id, Ready done, std::string metadata, bool fresh) {
+  token(fresh, [this, player = player_, id, done, metadata, fresh](Answer auth) {
+    if (player != player_) return done(SIGNED_OUT);
+    if (!auth.ok) return done(auth);
+    HttpRequest r;
+    r.url = site_ + (metadata.empty() ? "/api/replays?" : "/api/replays/body?") +
+        "slug=" + encode(slug_) + (id.empty() ? "&list=1" : "&id=" + encode(id));
+    r.bearer = access_;
+    r.replyLimit = (metadata.empty() ? 2 : 20) * 1024 * 1024;
+    http(std::move(r), [this, player, id, done, metadata, fresh](HttpReply reply) {
+      if (player != player_) return done(SIGNED_OUT);
+      if (reply.status == 401 && !fresh) return replayGet(id, done, metadata, true);
+      if (reply.status == 401) return done(SIGNED_OUT);
+      if (reply.status == 404) return done(Answer::bad("not_found", "Replay unavailable. Choose another replay."));
+      if (reply.status != 200) return done(refusal(reply, parsed(reply.body)));
+      const auto invalid = Answer::bad("badReply", "Couldn't read the replay data. Try again.");
+      if (!metadata.empty()) {
+        if (reply.body.empty()) return done(invalid);
+        auto row = metadata;
+        row.pop_back(); // the compact object from dump below
+        return done(Answer::good(row + ",\"base64\":\"" + omcBase64(reply.body) + "\"}"));
+      }
+      const V row = parsed(reply.body);
+      if (id.empty()) {
+        const auto* list = row.get("replays");
+        if (!list || list->type != V::Type::Array) return done(invalid);
+      } else {
+        if (text(row, "id") != id) return done(invalid);
+        const auto kind = text(row, "kind");
+        if (kind == "file" || kind == "match" || kind == "state" || kind == "orca")
+          return replayGet(id, done, dump(row));
+        if (kind == "feed") return done(Answer::bad("notYet", "This replay needs a stream. Open it in the YouGame app."));
+        if (!row.get("replay")) return done(invalid);
+      }
+      // Preserve the original input events, including nested game data, exactly.
+      done(Answer::good(reply.body));
+    });
   });
 }
 
