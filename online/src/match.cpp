@@ -1,6 +1,8 @@
 // Match flow ported, without Qt, from YouGame's own Dolphin plugin code (YouGameMatch/QueueRules).
 #include "match.hpp"
 #include "agent_test.hpp"
+#include "omc_release.hpp"
+#include "omc_sign.hpp"
 #include "monocypher-ed25519.h"
 #include "omc/room_relay.h"
 #include <algorithm>
@@ -183,6 +185,8 @@ MatchConfig MatchConfig::read(const std::string& bytes, MatchConfig c) {
   const auto field=[&](const char* k,std::string& out){ if (auto s=v.str(k)) out=*s; };
   field("slug",c.slug); field("version",c.version); field("pool",c.pool); field("omc_pool",c.pool);
   field("omc_fingerprint",c.fingerprint); field("profile",c.profile); field("omc_profile",c.profile);
+  for (const char* key:{"engine_release","omc_engine_release"})
+    if (v.get(key)) c.engineRelease=str(v,key);
   field("omc_data_dir",c.dataDir); field("copy_build",c.copyBuild);
   if (auto b=v.flag("staging")) c.staging=*b;
   if (auto b=v.flag("guest")) c.guest=*b;
@@ -216,10 +220,13 @@ MatchConfig MatchConfig::read(const std::string& bytes, MatchConfig c) {
   mode.players=total<=mode.players?total:0;
   return c;
 }
-bool MatchConfig::validCounts() const {
+const char* MatchConfig::validationError() const {
+  if (engineRelease && !validEngineRelease(*engineRelease)) return BAD_ENGINE_RELEASE;
   const auto& m=selected;
-  return m.players>=2 && m.players<=8 && m.minPlayers>=1 && m.minPlayers<=m.players &&
-         seats>=1 && seats<=m.seatsPerComputer && m.seatsPerComputer<=m.players;
+  if (m.players<2 || m.players>8 || m.minPlayers<1 || m.minPlayers>m.players ||
+      seats<1 || seats>m.seatsPerComputer || m.seatsPerComputer>m.players)
+    return "Couldn't read the match options.";
+  return nullptr;
 }
 std::string MatchConfig::roomTarget(const V& invite) const {
   Object target; target.str("room",str(invite,"room"));
@@ -281,7 +288,7 @@ Match::Match(Loop& l, Platform& p, MatchConfig c, Send s, Channel open)
 }
 Match::~Match() { omc_rr_free(rr_); wipe(request_); wipe(findSeed_); wipe(sessionSeed_); wipe(identity_); wipe(secret_); wipe(output_); }
 void Match::resetSnapshot() {
-  std::lock_guard lock(snapshot_); failed_=false; wipe(output_); handed_=true; taken_=false; opponent_.clear();
+  std::lock_guard lock(snapshot_); failed_=false; readyMesh_.reset(); wipe(output_); handed_=true; taken_=false; opponent_.clear();
 }
 void Match::show(const std::string& phase,const std::string& text,const std::string& error) {
   const std::string shown=phase=="queue" && !accepted_.empty()?"proposed":phase;
@@ -325,7 +332,7 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
     return fail("Choose queue, friend, room or invite.");
   }
   if (!target.empty()) { auto v=json::parse(target); if (!v || v->type!=V::Type::Object) return fail("Couldn't read the match options."); }
-  if (!active.validCounts()) return fail("Couldn't read the match options.");
+  if (const char* error=active.validationError()) return fail(error);
   mode_=mode; target_=target; active_=std::move(active);
   if (mode!="queue") active_.guest=false;  // guest mode is a queue search's only
   // An empty slug isn't a failure yet: inside the app the hello answer names the game (the app knows which listing it
@@ -341,11 +348,13 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
   const auto& selected=active_.selected;
   Object lobby; lobby.num("version",1).num("minPlayers",selected.minPlayers).num("maxLocalPlayers",selected.seatsPerComputer);
   // A manifest that declares its pools per mode (modes[].pool) queues in that mode's pool with no extra line.
-  if (!selected.pool.empty()) lobby.str("compatibility",selected.pool);
+  if (active_.omc1()) lobby.str("compatibility","OMC1:"+selected.pool);
+  else if (!selected.pool.empty()) lobby.str("compatibility",selected.pool);
   Object req; req.num("players",selected.players).str("mode",selected.id).flag("ranked",t.flag("ranked").value_or(false)).raw("lobby",lobby.text());
   // The site looks this copy's replay-equivalence group up by its omc name tag when the build posted no playback
   // result of its own (another build's result naming this tag puts both in one group). Only a well-formed tag is sent.
   if (unhex(active_.fingerprint).size()==32) req.str("omc_fingerprint",lower(active_.fingerprint));
+  if (active_.engineRelease) req.str("omc_engine_release",*active_.engineRelease);
   // The name and version the game's omc HELLO gives ("Brawl Online v0.2.15"), for the pool's build-pair record only.
   if (!active_.copyBuild.empty() && active_.copyBuild.size()<=256) req.str("copy_build",active_.copyBuild);
   // The game's own matchmaker, when it pairs its own copies itself (crossplay MATCHMAKER-PROTOCOL.md own_mm): the pool
@@ -368,7 +377,7 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
     const auto at=ua.find(mark);
     platform_.log("YouGame online: test search ("+mode+"), "+requestType_+", pool "+(at==std::string::npos? std::string("none") : ua.substr(at+mark.size())));
   }
-  if (mode=="queue") findKey();
+  if (mode=="queue" || active_.omc1()) findKey();
   finding_=true; helloTries_=0; helloAt_=0;
   show("queue",searchText_);
   hello();
@@ -428,6 +437,7 @@ void Match::begin() {
   }
 }
 void Match::ticket(bool renew) {
+  if (active_.omc1() && !renew && localSeats_.empty()) return portSeats();
   ask(requestType_,request_,[this,renew](const V& a){
     if (a.flag("ok")!=true && !renew) {
       if (str(a,"code")=="cancelled") return cancel();
@@ -439,7 +449,7 @@ void Match::ticket(bool renew) {
       }
       // A Find with "ask_sign_in": false (a game's silent search beside its own) never opens a sign-in.
       if (str(a,"code")=="signedOut" && withoutApp_ && !signing_ && parse(target_).flag("ask_sign_in")!=false) {
-        signing_=true; show("signing_in","Sign in to YouGame in your browser...");
+        localSeats_.clear(); signing_=true; show("signing_in","Sign in to YouGame in your browser...");
         ask("signIn","{}",[this](const V& result){
           if (result.flag("ok")!=true) return fail(refusal("signIn",result));
           const auto* r=result.get("result"); const auto* c=r?r->get("code"):nullptr;
@@ -459,9 +469,10 @@ void Match::ticket(bool renew) {
       }
       return failMatch("Couldn't get a ticket for the room.");
     }
+    if (active_.omc1() && guest() && !guestSeats(*result)) return meshAbort(true);
     ticket_=*result; ticketAt_=loop_.now();
     if (renew) return connect(room_.empty()?friendRoom_:room_);
-    seat();
+    if (!active_.omc1()) seat();
     const bool inRoom=mode_=="friend" || !str(ticket_,"room").empty() || !friendRoom_.empty();
     if (inRoom && friendRoom_.empty()) friendRoom_=str(ticket_,"room");
     show(inRoom?"room":"queue",searchText_); roomAt_=loop_.now();
@@ -483,7 +494,87 @@ void Match::findKey() {
   wipe(request_); request_=dump(req);
   for (auto& [k,v]:req.object) if (k=="omc_seed") wipe(v.string);
 }
-// TODO(crossplay row 19): the handoff still carries one playerSeat identity and voucher per machine.
+bool Match::Delegation::verified(const std::string& profile,const std::string& pub,uint8_t index) const {
+  const auto bytes=omcDelegationBytes(profile,pub,index,expiry);
+  const auto data=[](const std::string& s){return reinterpret_cast<const uint8_t*>(s.data());};
+  return player.size()==32 && signature.size()==64 &&
+         crypto_ed25519_check(data(signature),data(player),data(bytes),bytes.size())==0;
+}
+// The in-process guest broker may have re-signed after a clock refusal.
+// Validate the whole set before replacing the original Find's delegations.
+bool Match::guestSeats(const V& result) {
+  const auto skew=result.integer("omc_skew",-999999999999LL,999999999999LL);
+  const auto* rows=result.get("omc_seats");
+  if (!skew || !rows || rows->array.size()!=localSeats_.size()) return false;
+  const auto now=loop_.wall()/1000+*skew;
+  if (now<=0) return false;
+  const auto pub=OmcSession(findSeed_).publicKey();
+  const auto profile=active_.profile.empty()?active_.slug+"@0":active_.profile;
+  auto seats=localSeats_;
+  for (size_t i=0;i<seats.size();++i) {
+    auto& seat=seats[i];
+    const auto& row=rows->array[i];
+    if (seat.player!=unhex(str(row,"player"))) return false;
+    seat.expiry=row.integer("notAfter",now,now+86400).value_or(0);
+    seat.signature=unhex(str(row,"delegation"));
+    if (!seat.expiry || !seat.verified(profile,pub,uint8_t(i))) return false;
+  }
+  guestSkew_=*skew;
+  localSeats_=std::move(seats);
+  updateSeatRequest(); // renewals must use the same rows as acceptance
+  return true;
+}
+// Commit T names every player, so get the delegations before asking for a ticket.
+// The app knows whether another local seat is signed in. An old app may always
+// sign seat zero. Never attribute that answer to another player.
+void Match::portSeats() {
+  if (findSeed_.size()!=32) return fail("Couldn't make the match's signing key.");
+  const auto pub=unhex(publicKey(findSeed_));
+  const auto profile=active_.profile.empty()?active_.slug+"@0":active_.profile;
+  const auto index=uint8_t(localSeats_.size());
+  auto body=Object().str("profile",profile).str("session",matchHex(pub)).num("seat",index);
+  if (guest() || (index && withoutApp_)) body.flag("guest",true);
+  ask("playerSeat",body.text(),[this,index,pub,profile](const V& a){
+    const auto now=uint64_t(loop_.wall()/1000);
+    Delegation seat;
+    if (const auto* r=a.get("result"); r && a.flag("ok")==true) {
+      seat.player=unhex(str(*r,"player"));
+      seat.signature=unhex(str(*r,"delegation"));
+      seat.expiry=r->integer("notAfter",1,9007199254740991LL).value_or(0);
+      if (auto v=str(*r,"voucher"); v.size()<=2048) seat.voucher=unhex(v);
+    }
+    // A guest broker may already know the site's clock from a previous
+    // search. Check the expiry with that offset in guestSeats().
+    if (!seat.verified(profile,pub,index) || (!guest() && (seat.expiry<now || seat.expiry>now+86400)) ||
+        std::any_of(localSeats_.begin(),localSeats_.end(),[&](const auto& old){return old.player==seat.player;})) {
+      auto seed=platform_.random(32);
+      OmcSession player(seed); wipe(seed);
+      if (!player.ok()) return fail("Couldn't make a player key.");
+      seat.player=player.publicKey(); seat.expiry=now+43200; seat.voucher.clear();
+      seat.signature=player.sign(omcDelegationBytes(profile,pub,index,seat.expiry));
+    }
+    localSeats_.push_back(std::move(seat));
+    if (int(localSeats_.size())<active_.seats) return portSeats();
+    updateSeatRequest();
+    ticket();
+  },4000);
+}
+void Match::updateSeatRequest() {
+  std::string rows="[";
+  for (const auto& s:localSeats_) {
+    if (rows.size()>1) rows+=',';
+    rows+=Object().str("player",matchHex(s.player)).num("notAfter",s.expiry).str("delegation",matchHex(s.signature)).text();
+  }
+  auto req=parse(request_);
+  const auto put=[&](const char* k,const std::string& raw){
+    for (auto& [key,value]:req.object) if (key==k) { value=parse(raw); return; }
+    req.object.emplace_back(k,parse(raw));
+  };
+  put("omc_major","1"); put("omc_minor",std::to_string(active_.maxMinor));
+  put("local_players",std::to_string(active_.seats)); put("omc_seats",rows+"]");
+  wipe(request_); request_=dump(req);
+  for (auto& [k,v]:req.object) if (k=="omc_seed") wipe(v.string);
+}
 void Match::seat() {
   wipe(identity_); wipe(sessionSeed_); voucher_.clear();
   // The key the Find's ticket named, for every seat this Find takes (a requeue keeps its ticket); else a fresh one.
@@ -537,7 +628,9 @@ void Match::peerSend(const std::string& k,const std::string& v) { send(conn_,Obj
 void Match::frame(const V& f,bool held) {
   const auto t=str(f,"t"), wire=str(f,"type"), kind=t.empty()? wire:t;
   if (held) {
-    if (kind!="cancelled" || str(f,"reason")!="didnt-start" || phase_=="matched") return;
+    if (kind!="cancelled" || str(f,"reason")!="didnt-start") return;
+    if (active_.omc1()) return meshAbort(false);
+    if (phase_=="matched") return;
     if (phase_=="room" && !requeue_) tellMatchFailed("Your opponent couldn't start the match.","peer_no");
     const auto conn=std::exchange(held_,0); proposal_.clear(); requeue_=false;
     ++generation_; endRoom(); conn_=conn; pingAt_=loop_.now(); show("queue","Couldn't reach the other player. Searching again...");
@@ -554,7 +647,8 @@ void Match::frame(const V& f,bool held) {
     // Held (the game's own matchmaker has a proposal of its own): rooms answered this one with our pause
     // (queue-accept.ts), and a decline would end the search, so it is left alone.
     if (paused_ || !accepted_.empty()) return;
-    send(conn_,Object().str("type","accept").str("proposal",p).text());
+    if (active_.omc1() && !meshOffer(f)) return meshAbort(true);
+    send(conn_,active_.omc1()?meshAccept(p):Object().str("type","accept").str("proposal",p).text());
     resumeUntil_=0; accepted_=p; show("queue",text_); return;
   }
   if (phase_=="queue" && kind=="cancelled") {
@@ -566,9 +660,12 @@ void Match::frame(const V& f,bool held) {
     // Rooms may replay a go on the replacement socket, even before a waiting frame.
     const auto p=str(f,"proposal");
     if (paused_ || (kind=="go" && (accepted_.empty() || accepted_!=p))) return;
-    resumeUntil_=0; accepted_.clear();
-    // TODO(crossplay row 20): slots 0/1, players() and the link handshake still assume one remote.
-    room_=str(f,"room"); player_=static_cast<int>(f.integer("slot",0,1).value_or(1)); equiv_=equivTags(f.get("equiv"),lower(active_.fingerprint)); framed_=true;
+    resumeUntil_=0;
+    room_=str(f,"room"); equiv_=equivTags(f.get("equiv"),lower(active_.fingerprint)); framed_=true;
+    if (active_.omc1()) {
+      if (kind!="go" || !meshCommit(f)) return meshAbort(true);
+    } else player_=static_cast<int>(f.integer("slot",0,1).value_or(1));
+    accepted_.clear();
     if (kind=="go") { closeHeld(); held_=std::exchange(conn_,0); proposal_=p; goAt_=heldPingAt_=loop_.now(); }
     else closeConn(conn_);
     roomAt_=loop_.now(); show("room","Opponent found. Starting the match...");
@@ -580,6 +677,7 @@ void Match::frame(const V& f,bool held) {
     connect(room_); return;
   }
   if (kind=="search-error") { V a=f; a.object.emplace_back("error",parse(json::quote(str(f,"message")))); return fail(words(a)); }
+  if (active_.omc1()) return meshFrame(f,kind);
   if (kind=="msg") { if (str(f,"from")==peer_) if (const auto* d=f.get("d")) peer(*d); return; }
   if (f.get("players")) { if (kind=="welcome") me_=str(f,"me"); players(f); }
 }
@@ -711,6 +809,13 @@ void Match::start() {
   wipe(output_); output_=bytes; wipe(bytes); handed_=false; failed_=false; taken_=false;
 }
 // The only serializer of a driver's launch variables. No transport addresses with a YouGame link.
+std::string Match::matchEquiv(const V* go) const {
+  // A queue go is authoritative, even when it names no group. A friend
+  // room can supply the group on its own go or on the original ticket.
+  if (framed_) return equiv_;
+  const auto* eq=go?go->get("equiv"):nullptr;
+  return equivTags(eq?eq:ticket_.get("equiv"),lower(active_.fingerprint));
+}
 std::string Match::ticketBytes() const {
   std::string out;
   out.reserve(1700+secret_.size()+identity_.size()+voucher_.size()+active_.fingerprint.size()+playerName_.size()+room_.size()+friendRoom_.size()+str(ticket_,"queue").size());
@@ -721,11 +826,12 @@ std::string Match::ticketBytes() const {
   put("OMC_MODE",capped(str(ticket_,"queue").empty()?mode_:str(ticket_,"queue"),256));
   put("OMC_SEATS",std::to_string(active_.seats));
   if (unhex(active_.fingerprint).size()==32) put("OMC_FINGERPRINT",lower(active_.fingerprint)); // the same case as OMC_EQUIV's tags
+  if (active_.engineRelease) put("OMC_ENGINE_RELEASE",*active_.engineRelease);
   // Only when the site signed a group for these two builds: a go frame's, else the ticket result's.
   // A queue frame's say is final (none = same build); the ticket result's group is only for a room
   // no frame named (a friend's room), where the site knew both players when it issued the ticket.
   if (unhex(active_.fingerprint).size()==32)
-    if (const auto eq=framed_?equiv_:equivTags(ticket_.get("equiv"),lower(active_.fingerprint)); !eq.empty()) put("OMC_EQUIV",eq);
+    if (const auto eq=matchEquiv(); !eq.empty()) put("OMC_EQUIV",eq);
   // libomc 73e16d0+: an OMC_ line it can't keep refuses the whole ticket, so send only what's valid.
   if (identity_.size()==272) {
     put("OMC_IDENTITY",identity_);
@@ -752,6 +858,7 @@ void Match::closeDirect(int64_t id,bool local) {
   if (id) ask("directClose",Object().num("link",id).text(),{},30000,local);
 }
 void Match::endRoom() {
+  meshEnd();
   if (rr_) omc_rr_end(rr_); // a relayed match's link stops; its totals are logged
   if (conn_) send(conn_,phase_=="queue"?"{\"t\":\"cancel\"}":"{\"t\":\"leave\"}");
   closeLink(); closeConn(conn_); room_.clear(); friendRoom_.clear(); equiv_.clear(); framed_=false; me_.clear(); peer_.clear(); peerName_.clear();
@@ -763,7 +870,7 @@ void Match::cancel() {
   // Invalidate callbacks first, including a late netOpen/directOpen (line closes their resources).
   ++generation_;
   endRoom(); closeHeld(); finding_=signing_=requeue_=askingSeat_=paused_=false; resumeUntil_=0; accepted_.clear();
-  receiptSeen_=false; voucher_.clear(); ticket_=V{}; wipe(request_); wipe(findSeed_);
+  localSeats_.clear(); guestSkew_=0; receiptSeen_=false; voucher_.clear(); ticket_=V{}; wipe(request_); wipe(findSeed_);
   show("idle","");
 }
 void Match::hold(bool paused) {
@@ -803,6 +910,7 @@ void Match::fail(const std::string& text,const char* reason) {
 }
 void Match::searchAgain() { show("queue","Couldn't reach the other player. Searching again..."); ticket(); }
 void Match::failMatch(const std::string& message,bool ours,const char* reason) {
+  if (active_.omc1() && mesh_) return meshAbort(false);
   if (room_.empty()) return fail(message,reason);
   tellMatchFailed(message,reason);
   const bool tell=ours && held_ && proposal(proposal_) && loop_.now()-goAt_<90000;
@@ -853,6 +961,7 @@ void Match::sweepReceipts(bool ending) {
   }
 }
 void Match::receipt(const std::string& bytes) {
+  if (active_.omc1() && (!mesh_ || phase_!="matched")) return; // stale callback after void_all
   if (bytes.empty() || bytes.size()>32768) return;
   if (withoutApp_ && onResult) onResult(bytes);
   receiptSeen_=true; closeHeld();
@@ -895,6 +1004,7 @@ bool Match::line(const std::string& line,Broker source) {
   if (type=="netEnd") { disconnected(); return false; }
   if (type=="direct") {
     const auto id=push->integer("link",1,65535).value_or(0);
+    if (mesh_ && str(*push,"event")=="close" && meshClosed(id)) return true;
     if (id && current_ && !current_->relay && current_->id==id) {
       if (str(*push,"event")=="close") {
         linkClose_=str(*push,"code");
@@ -920,7 +1030,7 @@ bool Match::line(const std::string& line,Broker source) {
   const auto event=str(*push,"event");
   if (event=="message") {
     const auto data=str(*push,"data");
-    if (c==conn_ && rr_) {
+    if (c==conn_ && rr_ && !active_.omc1()) {
       const int r=omc_rr_frame(rr_,data.data(),data.size());
       if (r==OMC_RR_TAKEN) return true;
       // The other player left a relayed match: its link stops, and the driver ends the match as on a lost peer.
@@ -940,6 +1050,7 @@ bool Match::line(const std::string& line,Broker source) {
     if (c==held_) { held_=0; proposal_.clear(); if (std::exchange(requeue_,false)) searchAgain(); }
     else {
       conn_=0;
+      if (mesh_) { meshAbort(false); return true; }
       if (rr_) omc_rr_socket(rr_,0); // a relayed match's packets drop until the room is back
       if (phase_=="matched" && current_) {
         if (!droppedAt_) platform_.log("YouGame: room socket closed (code "+std::to_string(push->integer("code",0,65535).value_or(0))+"); requesting a fresh ticket");
@@ -957,6 +1068,7 @@ bool Match::line(const std::string& line,Broker source) {
   return true;
 }
 bool Match::finishLink(bool closing) {
+  if (meshDone(closing)) { over(closing); return true; }
   if (phase_!="matched" || !current_ || !current_->finished) return false;
   bool taken; { std::lock_guard lock(snapshot_); taken=taken_; }
   if (!taken) { closeLink(); return false; }
@@ -979,6 +1091,7 @@ void Match::tick() {
   if (held_ && now-heldPingAt_>=15000) { heldPingAt_=now; send(held_,Object().str("t","ping").num("at",now-goAt_).text()); }
   if (held_ && now-goAt_>100000) closeHeld();
   if (requeue_ && now-requeueAt_>=5000) { requeue_=false; closeHeld(); searchAgain(); }
+  if (mesh_) meshTick();
   if (phase_=="room" && !peer_.empty()) {
     if (myLink_.empty()) {
       const auto s=current_? current_->channel->state(current_->id):MatchChannel::Connecting;
@@ -990,6 +1103,7 @@ void Match::tick() {
     } else if (peerLink_.empty() && ready_ && now-linkAt_>27000) { peerLink_="no"; peerSilent_=true; start(); }
   }
   if (preparingAt_ && (now-preparingAt_>60000 || now-preparingSince_>=900000)) stopPreparing(true);
+  if (phase_=="room" && mesh_ && now-roomAt_>60000) meshAbort(false);
   if (phase_=="room" && !ready_ && !room_.empty() && now-roomAt_>60000) failMatch("Your opponent didn't arrive. Try again.",true,"peer_silent");
   if (rr_ && omc_rr_relaying(rr_)) omc_rr_pump(rr_);
   if (finishLink()) return;

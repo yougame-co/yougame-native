@@ -9,6 +9,7 @@
 #ifndef YOUGAME_ONLINE_H
 #define YOUGAME_ONLINE_H
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,6 +22,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <stdint.h>
@@ -81,7 +83,66 @@ typedef struct yg_match_api {
    * place and gets no proposal), 0 resumes it. While this queue's own proposal is pending, status/next report
    * phase "proposed"; one that falls through goes back to "queue". */
   void (*hold)(int paused);
+  /* Version 4. See README "OMC1". The engine opts in before Find with its
+   * maximum minor and trusted issuer (32 raw public bytes). NULL disables.
+   * take_omc1 takes initialized omc_config_v4 and omc_callbacks_v4 pointers.
+   * 1 = owned until callbacks.done, 0 = pending or OMC0, -1 = size/error.
+   * minor is the group preflight minimum. libomc negotiates in HELLO. */
+  int (*enable_omc1)(const char *issuer, const unsigned char *public_key, unsigned char max_minor);
+  int (*take_omc1)(void *config, void *callbacks, unsigned char *minor);
 } yg_match_api;
+
+/* Joint pool v1. One handle per physical seat/search. Calls on the poll thread,
+ * no network waits. Strings are copied. sign/key run only inside submit/read.
+ * The registered service signs member proofs. Never ship its secret in a game.
+ * session_seed is the driver's fresh 32 bytes, also used on restart for this claim.
+ * The player key stays with playerSeat. See README "Joint pool member". */
+typedef struct yg_pool yg_pool;
+typedef struct yg_pool_config {
+  const char *game, *service, *declaration, *pool, *mode, *channel;
+  const char *profile, *fingerprint, *seat; /* fingerprint and anonymous alias in lower-case hex */
+  const unsigned char *session_seed;
+  int guest; /* standalone open queue */
+  void *ctx;
+  int (*sign)(void *, const char *bytes, size_t len, unsigned char signature[64]);
+  int (*key)(void *, const char *member, unsigned char public_key[32]);
+  /* Owner provisioning only. Queue a same-origin JSON POST, copying both
+   * arguments before returning. Never use a player's sign-in for this. */
+  int (*owner_post)(void *, const char *url, const char *body);
+} yg_pool_config;
+enum {
+  YG_POOL_REGISTER = 1, YG_POOL_ENTRY, YG_POOL_LIST, YG_POOL_OFFER, YG_POOL_CHOOSE,
+  YG_POOL_CLAIM, YG_POOL_VOTE, YG_POOL_REPLY, YG_POOL_CANCEL, YG_POOL_RECOVER,
+  YG_POOL_STARTED, YG_POOL_EXIT, YG_POOL_DIDNT_START
+};
+typedef struct yg_pool_request {
+  int kind;
+  const char *body; /* compact wire JSON. LIST: After or NULL. RECOVER: bare claim id */
+  int64_t until; /* LIST and RECOVER only */
+  const char *extra; /* CLAIM: alias -> base64 choice JSON. REPLY: private reason */
+  const unsigned char *signature; /* optional 64 bytes from the kit, else sign() */
+} yg_pool_request;
+typedef struct yg_pool_event {
+  int kind, status; /* request kind and HTTP status (0 for local operations) */
+  char error[256]; /* empty on success */
+  char next[33]; /* LIST: Pool-Next, even for an empty page */
+  char signature[89]; /* CHOOSE: send privately to the proposer */
+  char reason[128]; /* REPLY: private reason. Decision: failed_start if cancelled at launch. */
+  /* ENTRY only. Keep locally for the driver. Prefix with the hex session_seed
+   * for OMC_IDENTITY. Never include either field in the private exchange. */
+  char identity_suffix[209]; /* player, big-endian expiry, delegation (hex) */
+  char voucher[2049]; /* optional OMC_VOUCHER (hex) */
+  char body[65537]; /* wire reply, private offer, or signed registration body */
+} yg_pool_event;
+typedef struct yg_pool_api {
+  yg_pool *(*open)(const yg_pool_config *, char error[256]);
+  int (*submit)(yg_pool *, const yg_pool_request *); /* one event per accepted call */
+  int (*read)(yg_pool *, yg_pool_event *); /* 1 event, 0 pending */
+  void (*close)(yg_pool *);
+  /* Registration alone requires the listing owner's same-origin POST. Submit
+   * REGISTER with owner_post installed, then supply the response here. */
+  int (*registered)(yg_pool *, int status, const char *response, char error[256]);
+} yg_pool_api;
 
 /* All entry points resolve the identical library, from the game's folder only. Never unload:
  * a driver's link may outlive a header/host session. */
@@ -158,26 +219,55 @@ static inline void yg_online_replay_root(const char *path) {
   memcpy(&call, &entry, sizeof call);
   call(path);
 }
+/* Legacy exports have shorter tables. Static storage zeroes the missing tail.
+ * Only the first caller copies the prefix, so readers can keep the table forever.
+ * Keep symbol lookup and library calls outside the lock. */
+static inline void yg_online_publish_prefix(void *table, int *ready, const void *prefix, size_t len) {
+#ifdef _WIN32
+  static SRWLOCK lock = SRWLOCK_INIT;
+  AcquireSRWLockExclusive(&lock);
+#else
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&lock);
+#endif
+  if (!*ready) {
+    memcpy(table, prefix, len);
+    *ready = 1;
+  }
+#ifdef _WIN32
+  ReleaseSRWLockExclusive(&lock);
+#else
+  pthread_mutex_unlock(&lock);
+#endif
+}
 static inline const yg_host *yg_online_host(void) {
   typedef const yg_host *(*yg_online_entry)(int version);
   yg_online_entry call;
   void *entry = yg_online_symbol("yougame_online_host");
   static yg_host older;
+  static int ready;
   const yg_host *host;
   if (!entry) return NULL;
   memcpy(&call, &entry, sizeof call);
   host = call(3);
   if (host) return host;
-  memset(&older, 0, sizeof older);
   host = call(2); /* an older library: its yg_host ends at connects (no stdio relay) */
   if (host) {
-    memcpy(&older, host, offsetof(yg_host, relay));
+    yg_online_publish_prefix(&older, &ready, host, offsetof(yg_host, relay));
     return &older;
   }
   host = call(1); /* older still: its yg_host ends at close */
   if (!host) return NULL;
-  memcpy(&older, host, offsetof(yg_host, heard));
+  yg_online_publish_prefix(&older, &ready, host, offsetof(yg_host, heard));
   return &older;
+}
+static inline const yg_pool_api *yg_online_pool(void) {
+  typedef const yg_pool_api *(*yg_pool_entry)(int version);
+  yg_pool_entry call;
+  void *entry = yg_online_symbol("yougame_online_pool");
+  if (!entry) return NULL;
+  memcpy(&call, &entry, sizeof call);
+  return call(1);
 }
 static inline const yg_match_api *yg_online_match(void) {
   typedef const yg_match_api *(*yg_match_entry)(int version);
@@ -185,19 +275,24 @@ static inline const yg_match_api *yg_online_match(void) {
   void *entry = yg_online_symbol("yougame_online_match");
   if (!entry) return NULL;
   static yg_match_api older;
+  static int ready;
   const yg_match_api *api;
   memcpy(&call, &entry, sizeof call);
-  api = call(3);
+  api = call(4);
   if (api) return api;
-  memset(&older, 0, sizeof older);
+  api = call(3);
+  if (api) {
+    yg_online_publish_prefix(&older, &ready, api, offsetof(yg_match_api, enable_omc1));
+    return &older;
+  }
   api = call(2); /* an older library: its table ends at next */
   if (api) {
-    memcpy(&older, api, offsetof(yg_match_api, hold));
+    yg_online_publish_prefix(&older, &ready, api, offsetof(yg_match_api, hold));
     return &older;
   }
   api = call(1); /* older still: its table ends at match_over */
   if (!api) return NULL;
-  memcpy(&older, api, offsetof(yg_match_api, next));
+  yg_online_publish_prefix(&older, &ready, api, offsetof(yg_match_api, next));
   return &older;
 }
 #endif

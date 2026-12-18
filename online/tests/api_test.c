@@ -11,8 +11,40 @@ static void staging_env(const char *value) {
   assert((*value?setenv("YOUGAME_STAGING",value,1):unsetenv("YOUGAME_STAGING"))==0);
 #endif
 }
+#ifndef _WIN32
+static void *legacy_reader(void *arg) {
+  int v = *(const char *)arg - '0';
+  const yg_match_api *m = yg_online_match();
+  const yg_host *h = yg_online_host();
+  int i;
+  for (i=0;i<100;i++) {
+    assert(m && m==yg_online_match() && m->cancel && !m->enable_omc1 && !m->take_omc1);
+    assert((m->next!=NULL)==(v>=2) && (m->hold!=NULL)==(v>=3));
+    assert(h && h==yg_online_host() && h->close && !h->relay && (h->connects!=NULL)==(v>=2));
+  }
+  return NULL;
+}
+#endif
 int main(int argc,char** argv) {
+#ifndef _WIN32
+  if (argc>1 && argv[1][0]=='v') {
+    pthread_t readers[8];
+    int i;
+    for(i=0;i<8;i++) assert(!pthread_create(&readers[i],NULL,legacy_reader,argv[1]+1));
+    for(i=0;i<8;i++) assert(!pthread_join(readers[i],NULL));
+  }
+#endif
   const yg_match_api* m=yg_online_match();
+  const yg_pool_api* pool=yg_online_pool();
+  assert((pool!=NULL)==(argc==1));
+  if (pool) {
+    typedef const yg_pool_api* (*pool_fn)(int);
+    pool_fn entry;
+    void* symbol=yg_online_symbol("yougame_online_pool");
+    memcpy(&entry,&symbol,sizeof entry);
+    assert(!entry(0) && entry(1)==pool && !entry(2));
+    assert(!pool->open(NULL,NULL) && !pool->submit(NULL,NULL) && !pool->read(NULL,NULL));
+  }
   assert((yg_online_symbol("yougame_online_staging")!=NULL)==(argc==1));
   staging_env("1");
   assert(yg_online_staging_resolve(0)==1 && yg_online_staging_resolve(-1)==1);
@@ -22,7 +54,7 @@ int main(int argc,char** argv) {
   if (argc>1) assert(yg_online_staging_resolve(-1)==0); /* no library or missing export */
   yg_online_replay_root(NULL); /* safe with an old or absent library */
   if (argc>1 && argv[1][0]=='v') {
-    assert(m && m->cancel && !m->hold);
+    assert(m && m->cancel && (m->hold!=NULL)==(argv[1][1]=='3'));
     if (argv[1][1]=='1') assert(!m->next);
     else assert(m->next && m->next(NULL,NULL)==17);
     return 0;
@@ -34,9 +66,9 @@ int main(int argc,char** argv) {
     entry_fn entry;
     void* symbol=yg_online_symbol("yougame_online_match");
     memcpy(&entry,&symbol,sizeof entry);
-    assert(entry(3)==m && entry(2)==m && entry(1)==m && !entry(0) && !entry(4));
+    assert(entry(3)==m && entry(2)==m && entry(1)==m && !entry(0) && entry(4)==m && !entry(5));
   }
-  assert(m->find && m->cancel && m->take_match && m->link && m->status && m->receipt && m->match_over && m->next && m->hold);
+  assert(m->find && m->cancel && m->take_match && m->link && m->status && m->receipt && m->match_over && m->next && m->hold && m->enable_omc1 && m->take_omc1);
   {
     char text[1024];
     assert(m->status(text,sizeof text)>0 && strstr(text,"\"phase\":\"idle\""));

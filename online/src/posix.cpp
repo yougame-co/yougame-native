@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <strings.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -367,6 +368,18 @@ HttpReply fetch(const HttpRequest& in) {
       return static_cast<std::atomic<bool>*>(arg)->load() ? 1 : 0;
     });
   }
+  curl().set(c, CURLOPT_HEADERDATA, &out.poolNext);
+  curl().set(c, CURLOPT_HEADERFUNCTION, +[](char* data, size_t unit, size_t count, void* dest) -> size_t {
+    const size_t n = unit * count;
+    if (n > 10 && !strncasecmp(data, "Pool-Next:", 10)) {
+      const char *first = data + 10, *end = data + n;
+      while (first < end && (*first == ' ' || *first == '\t')) ++first;
+      while (first < end && (end[-1] == '\r' || end[-1] == '\n')) --end;
+      if (end - first != 32) return 0;
+      try { static_cast<std::string*>(dest)->assign(first, end); } catch (...) { return 0; }
+    }
+    return n;
+  });
   curl().set(c, CURLOPT_WRITEFUNCTION, keep);
   ReplyBuffer buffer{out.body, in.replyLimit};
   curl().set(c, CURLOPT_WRITEDATA, &buffer);

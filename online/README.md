@@ -170,8 +170,8 @@ an open app, or the existing host when no app answers. Its answers and connectio
 reach the game's callbacks. It never takes the game's stdin/stdout channel.
 
 The additional exported C entry is `const yg_match_api *yougame_online_match(int version)`;
-versions 1 through 3 are supported, other versions return NULL. `yg_online_match()` asks for
-version 3, then 2, then 1. It copies only the older table's prefix. Check for NULL before using
+versions 1 through 4 are supported, other versions return NULL. `yg_online_match()` asks for
+version 4, then 3, then 2, then 1. It copies only the older table's prefix. Check for NULL before using
 `hold` (absent in versions 1 and 2) or `next` (absent in version 1). The complete C table is:
 
 ```c
@@ -185,8 +185,13 @@ typedef struct yg_match_api {
   void (*match_over)(void);
   int (*next)(yg_match_event *ev, void *link_out); /* version 2 */
   void (*hold)(int paused);                       /* version 3 */
+  int (*enable_omc1)(const char *issuer, const unsigned char *public_key, unsigned char max_minor);
+  int (*take_omc1)(void *config, void *callbacks, unsigned char *minor);
 } yg_match_api;
 ```
+
+Without the app there is no YouGame menu or `openLobby` request. Open your friends lobby from
+your game's own UI and use the library's friend or room entry mode.
 
 Entry modes (`YG_MATCH_MODE_QUEUE`, `_FRIEND`, `_ROOM`, `_INVITE` in `yougame_online.h`; any other mode fails at once, with no sign-in, and the log names it): `find("queue", "{}")`; `find("friend", "{\"name\":\"Ada\"}")` (both
 players name each other); `find("room", "{\"room\":\"abcdef\"}")`; or
@@ -299,10 +304,23 @@ Read from **`yougame-native.json` beside the executable**, never the working dir
   "version": "1.0",
   "omc_profile": "your-game@0",
   "omc_fingerprint": "64 hex characters, when the game has a fingerprint",
+  "omc_engine_release": "0.9.47",
   "omc_data_dir": "the driver's data folder (optional; $OMC_DATA_DIR otherwise)",
   "copy_build": "the name and version your omc HELLO gives, e.g. \"Brawl Online v0.2.15\" (optional)"
 }
 ```
+
+Set `omc_engine_release` (alias `engine_release`) to the kit's exact `engine_release`, available from
+`omc_drv_engine_release()`. Use 1–64 visible ASCII characters without spaces. Case matters.
+Omit the field when unknown. An empty string fails Find. As specified in omc's `MATCHMAKER.md`,
+the library sends the kit's engine release to YouGame with each search. The kit's own HELLO
+decides compatibility.
+
+The same key in the `find()` options overrides the file for one search. Use the options for builds
+whose desktop launcher rejects extra manifest keys. Find sends `omc_engine_release` on `mpTicket`
+and `pool.engine_release` on the guest POST. OMC1 also returns it in `omc_config_v4.engine_release`.
+Set the kit's release before starting the driver. The OMC0 ticket line records it for the engine,
+but cannot change the release the driver already selected.
 
 `copy_build` (at most 256 characters) and the program's own SHA-256 (the library sends it, or the app when it is open) only label
 the seat in the pool's build-pair record; they never decide who plays whom.
@@ -337,9 +355,64 @@ The compatibility pool goes into the existing ticket's
 `lobby.compatibility`; the site still chooses the queue. When a legacy game supplies its slug and
 version through its normal hello and the file omits them, those supply the defaults.
 
+### OMC1
+
+The optional version 4 calls require a kit implementing libomc ABI v4 and a
+service that issues OMC1 commits. The bundled D0 headers declare that ABI.
+Before Find, check both function pointers and call
+`enable_omc1(issuer_name, trusted_public_key, max_minor)` with the service's
+pinned 32-byte public key and the kit's highest supported minor (0 for D0).
+A null key disables it. Use the issuer for the chosen pool or private room.
+Also add the token `omc1:<max minor>` (e.g. `"omc1:0"`) to the caps your game sends
+YouGame (`yg {"caps":[...]}`); without it YouGame offers OMC0 only (omc #115).
+Only declared modes selected for more than two players opt in. Ordinary
+singles still use the legacy ticket and link. No fallback after an OMC1 offer.
+
+Poll `next` for status. When the phase is `matched`, call
+`take_omc1(&config, &callbacks, &minor)` with zeroed `omc_config_v4` and
+`omc_callbacks_v4` and set the three `struct_size` members (including
+`config.roster`). A return of 1 transfers the handoff once, 0 means none,
+and −1 means failure. Fill the kit's timing, schemas, gameplay callbacks and
+other game settings **after** this call. Preserve the I/O context. All pointers
+are valid until `callbacks.done(callbacks.ctx)`, called once by the driver
+or by the caller if construction fails. Keep polling for terminal failures.
+Pass the complete raw driver receipt to `receipt` before releasing the driver.
+The LINK minimum is provisional. Only the kit's authenticated HELLOs select
+the common minor and admit gameplay. The kit validates team rules, handles
+packet MACs, retries, timeouts and authenticated LEAVEs, and signs results.
+
+The following JSON fields define this library's proposed broker contract.
+D0 freezes the binary values, leaving their launch transport open.
+
+* Find uses lobby compatibility `OMC1:<pool>`, `omc_major`, `omc_minor`,
+  `local_players`, `omc_session` and `omc_seats` in local order. Each
+  `playerSeat` request includes the zero-based `seat`. Its response fields
+  `player`, `notAfter`, `delegation` go on the request. Vouchers stay local.
+  Guest POST uses the existing single identity with multiple base64 seats
+  and pool major/minor. An extra controller without a signed-in seat gets
+  its own guest delegation.
+* Queue or private room sends `proposal` with a 16-byte hex `id` and
+  `omc1: {major: 1, offer, roster, policy, peers}`. The three binary fields
+  are hex of the exact immutable offer payload, R and P. The trusted broker
+  supplies the corresponding connection IDs in peer order as `peers`.
+  The reply binds the existing base64 accept identity to the proposal and
+  carries the SHA-256 digest of the original offer as `commit_digest`.
+* After unanimous acceptance, send each connection a private `go` with
+  `proposal`, `slot` (peer ID) and `omc1: {major: 1, ticket, pairs}`.
+  The nested ticket is hex of signed T. Each pair has `peer` and `secret`
+  (32 bytes, hex). Deliver only this machine's pairs. Queue go also names
+  the room and may renew the outer socket ticket. A room's welcome/players
+  list uses connection IDs, with optional `peerId` checked against the offer.
+* Each pair exchanges addressed relay capabilities and LINK answers with
+  major, maximum minor and ticket digest. Lower ID offers first. Only two
+  yeses use direct. The room forwards an `omc` frame to its `to` connection
+  and supplies the actual sender as `from`. A departure voids the group.
+
+### OMC0 launch
+
 One serializer writes `NAME=value\n` ticket bytes for `omc_drv_ticket`: `OMC_SECRET`,
 `OMC_MACHINE` (0 hosts, 1 joins), `OMC_TICKET_ID` (room id), `OMC_MODE` (ticket queue, else find
-mode), `OMC_SEATS`, `OMC_PLAYER_NAME`, and when present and valid `OMC_FINGERPRINT`, `OMC_IDENTITY` and
+mode), `OMC_SEATS`, `OMC_PLAYER_NAME`, and when present and valid `OMC_FINGERPRINT`, `OMC_ENGINE_RELEASE`, `OMC_IDENTITY` and
 (only beside an identity) `OMC_VOUCHER`, the site's voucher for seat 0, and `OMC_EQUIV` when the
 site signed an equivalence group for two different builds (comma-separated 64-hex fingerprints,
 ascending, at most 24; sent only when exactly valid, since libomc refuses a whole ticket over one bad
@@ -363,8 +436,7 @@ desktop) would otherwise wait forever.
 
 Identity uses the **existing launcher's format**, not an in-memory struct: hex of the session seed
 (32), player public key (32), expiry (8, big-endian) and delegation (64): 136 bytes / 272 hex digits.
-`playerSeat` also fetches its optional voucher; this launch format has no voucher field, so it
-cannot carry that voucher into the driver. A refused/late seat does not hold play forever. The raw
+`playerSeat` also fetches its optional voucher; the driver receives it as `OMC_VOUCHER` beside the identity. A refused/late seat does not hold play forever. The raw
 signed receipt callback uses `matchReceipt`. It needs no path or sign-in.
 
 ### Match results and failures
@@ -406,7 +478,7 @@ It is off unless the game asks for it; a Find without it is the signed-in search
 
 1. makes the search's session key, and has the guest player key (kept per profile, as for any seat) delegate it
    ("omc deleg1" ‖ profile ‖ session key ‖ seat 0 ‖ notAfter, 12 hours ahead);
-2. posts `{ game, pool: { profile, fingerprint, mode, channel?, name? }, identities: [one seat], build?, own_mm? }` to
+2. posts `{ game, pool: { profile, fingerprint, engine_release?, mode, channel?, name? }, identities: [one seat], build?, own_mm? }` to
    `<site>/api/omc/queue`, signed by the session key in `omc-time`, `omc-nonce`, `omc-session` and `omc-sig`
    (a 401 "clock" is signed once more with the site's time);
 3. opens the answered `socket` exactly as written, its upgrade signed the same way over that text (rooms' 401 "clock"
@@ -432,3 +504,118 @@ Set `YOUGAME_AGENT_TEST=1` or `YOUGAME_AGENT_COPY=1` before launch. Other seats 
 
 Each active switch logs once per session as `OMC_FAULT pool <value> active` or `OMC_FAULT drop-peer <value> active`.
 Invalid values log `OMC_FAULT pool ignored` or `OMC_FAULT drop-peer ignored` once without echoing the input.
+
+## Joint pool member
+
+Use `yg_online_pool()` from `yougame_online.h` (export `yougame_online_pool(1)`).
+A missing library or an older library returns null. Keep ordinary Find available.
+This is a separate optional table. The existing Match and Host versions are unchanged.
+
+A pool has three participants. The listing owner registers its matchmaker once.
+That member signs listings, choices and votes. Each computer proves its own seat.
+Rooms records claims and decisions. It has **no offer, reply or private go channel**.
+The member supplies that exchange, peer keys, verified mode documents and the live link.
+The reference wire is [JOINT-POOL.md](../../../rooms/JOINT-POOL.md).
+
+### Setup
+
+- Use the staging build and the normal `yg_online_host()` connection. Set `game` to
+  the listing slug, `service` to the registered local name, `declaration` to the
+  canonical mode digest, and `pool`, `mode`, optional `channel`, `profile` and
+  `fingerprint` to the admitted mode. The current site admits two computers with
+  one local player each. App and signed-in tickets use the default line without
+  a channel. A standalone guest can name a channel on the open queue.
+- Open a handle per fresh 32-character lower-case hex alias (`seat`). Supply the
+  driver's fresh session seed for that search only. Keep the session available
+  securely through recovery. Never send it to the member, the app or a peer.
+  The library obtains the player delegation using `playerSeat`. No player private
+  key crosses the ABI. Keep the successful ENTRY event's `identity_suffix`
+  with the session locally. Prefix it with the seed's lower-case hex for the
+  driver's `OMC_IDENTITY`. Include `voucher` as `OMC_VOUCHER` when present.
+  Never forward these fields or the raw admission to a peer.
+- The `key` callback returns 32 raw trusted public bytes for a member ID. The
+  `sign` callback supplies the registered member's Ed25519 signature on exactly
+  the bytes passed. Both callbacks run synchronously on the caller's thread.
+  Return 1 on success. For a remote signer, prepare signatures asynchronously
+  and pass the kit's 64 raw bytes in `request.signature` instead. Keep member
+  secrets in the service. Never package them with a game.
+- **Owner provisioning only.** Install `owner_post` in the trusted owner's client.
+  It queues a JSON POST to the supplied fixed site URL using the owner's same-origin
+  session. Copy the URL and body before returning 1. Submit `YG_POOL_REGISTER`
+  and pass the HTTP status and response text to `registered` to check the binding.
+  A successful submit means queued. Only `registered` confirms registration.
+  The site alone posts to Rooms `/pool/members`. A game's device sign-in cannot
+  register a listing. Normal games use the registered member and omit `owner_post`.
+  On registration 503 retry after the site fix deploys.
+
+### Calls
+
+`open`, `submit`, `read`, `registered` and `close` take place on the poll thread.
+Zero-initialize each request. `submit` copies it and returns 1 when accepted.
+Drain `read` until it returns 0. An event carries the request kind, HTTP status,
+an error with the next action or a wire response in `body`. Copy what you keep.
+Call `close` before shutting down the host. Do not log tickets or private messages.
+
+| Request kind (prefix YG_POOL_) | Input and result | App relay | Standalone |
+| --- | --- | --- | --- |
+| REGISTER | Signed registration via owner_post, then registered | Owner session only | Owner session only |
+| ENTRY | Exact Entry for publish, refresh or withdrawal | mpTicket, playerSeat, poolMember | /api/multiplayer/ticket or guest /api/omc/queue, playerSeat, POST /pool/entries |
+| LIST | until in ms and optional bare After cursor in body | poolMember | GET /pool/entries |
+| OFFER | Feed an Offer from the authenticated private inbox | Private | Private |
+| CHOOSE, REPLY | Offer, plus extra reason for reply. Forward the resulting signature or reason privately | Private | Private |
+| CLAIM | Offer and extra JSON map of aliases to base64 choices | poolMember | POST /pool/claims |
+| VOTE, CANCEL | Vote or JSON string claim ID | poolMember | POST /pool/votes or /pool/cancel |
+| RECOVER | Bare claim ID and until in ms | poolMember | GET /pool/claims/{id} |
+| STARTED | Exact committed Offer, authenticated decision returned | poolMember | POST /pool/started |
+| EXIT, DIDNT_START | Compact {ID,Seat} | poolMember | POST /pool/exit or /pool/didnt-start |
+
+Keep wire fields in declaration order. Increment Seq every 10 seconds and on
+withdrawal, with Until at most 30 seconds ahead. Follow `event.next` on LIST
+even on an empty page. Use a new alias after expiry, withdrawal or commit.
+Save a pending reservation atomically **before** voting yes. Retry lost responses
+with the same IDs and recover before seat reuse. Keep the original alias, member,
+declaration and session when reopening. A failed start consumes the alias.
+
+### Example adapter
+
+The C++17 helper in `yougame_pool.hpp` takes the same config. In your service
+implementation let `Wire` serialize the kit's Offer in pool-proof-1 order.
+`Deliver` collects OFFER events and decoded host decisions for the next inbox,
+forwards CHOOSE and REPLY to the proposer on your private channel, and schedules
+retries for transient errors. Keep the private exchange asynchronous.
+
+```cpp
+// Members of your Service implementation. Open pool on the first Post or
+// from the saved reservation before the first Recover.
+void Post(std::string_view path, std::string_view member, std::string body, Signature sig) {
+  pool.Post(path, member, body, sig.data());
+}
+Inbox Read(const Entry& seat) {
+  for (const auto& offer : privateQueue.drainOffers(seat.id)) pool.Offer(Wire(offer));
+  pool.Read([&](const yg_pool_event& event) { Deliver(event); });
+  return std::exchange(inbox, Inbox{});
+}
+void Choose(const Offer& offer, Signature sig) { pool.Choose(Wire(offer), sig.data()); }
+void Recover(std::string_view id, int64_t until, Signature sig) {
+  pool.Recover(id, until, sig.data());
+}
+bool SignedExit() const { return true; }
+void Reply(const Offer& offer, std::string_view reason) { pool.Reply(Wire(offer), reason); }
+std::optional<Go> TakeGo(const Offer& offer) {
+  if (!privateQueue.linkReadyFor(offer)) return {};
+  auto decision = pool.TakeGo(Wire(offer), [&](const yg_pool_event& event) { Deliver(event); });
+  if (!decision) return {};
+  return privateQueue.takeVerifiedGo(offer, *decision);
+}
+```
+
+A proposer collects all choices before calling
+`pool.Post("/claims", member, Wire(offer), nullptr, choicesJson)`. Tell the other
+owners the held claim ID privately so they can recover it. Each committed
+decision must carry all verified yes votes. TakeGo requires a successful
+`/started` for the same roster and returns its decision once. Decode its
+base64 Ticket into the private go's signedTicket. The driver needs its own
+launch text and live link separately. Call RetryStart only after a transient
+start failure and backoff. On a stale start, discard the link and recover.
+Keep Load and Save in the kit, including the handed-off marker. Release the
+seat with signed exit or failed start and drain the answer before closing.

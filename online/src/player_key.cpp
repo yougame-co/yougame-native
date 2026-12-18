@@ -1,4 +1,5 @@
 #include "player_key.hpp"
+#include "omc_sign.hpp"
 #include <algorithm>
 #include <ctime>
 #include "../third_party/monocypher/monocypher-ed25519.h"
@@ -42,7 +43,7 @@ PlayerKeys::~PlayerKeys() { *alive_ = false; }
 bool PlayerKeys::valid(const json::Value& m) {
   const std::string profile = m.str("profile").value_or(""), session = m.str("session").value_or("");
   uint8_t publicKey[32];
-  return !profile.empty() && profile.size() <= 63 && std::all_of(profile.begin(), profile.end(), [](unsigned char c) { return c >= 32 && c <= 126; }) && unhex(session, publicKey, 32);
+  return (!m.get("seat") || m.integer("seat", 0, 7)) && !profile.empty() && profile.size() <= 63 && std::all_of(profile.begin(), profile.end(), [](unsigned char c) { return c >= 32 && c <= 126; }) && unhex(session, publicKey, 32);
 }
 
 void PlayerKeys::load(const std::string& name, std::function<void(std::shared_ptr<Key>)> done, bool create) {
@@ -92,21 +93,20 @@ void PlayerKeys::seat(const std::string& slug, const json::Value& m, const std::
     return done(Answer::bad("badRequest", "Expected a profile and a session public key."));
   const std::string profile = *m.str("profile"), session = *m.str("session");
   const auto alive = alive_;
-  const auto name = testScope.empty() ? site_ + "/player/" + slug + "/" + profile + "/" + (account.empty() ? "guest" : account)
+  const auto seat = uint8_t(m.integer("seat", 0, 7).value_or(0));
+  auto name = testScope.empty() ? site_ + "/player/" + slug + "/" + profile + "/" + (account.empty() ? "guest" : account)
                                       : site_ + "/test-replay/" + testScope;
-  load(name, [this, done, profile, session, alive, account, fetch, wait, test = !testScope.empty()](std::shared_ptr<Key> key) {
+  if (seat) name += "/seat/" + std::to_string(seat);
+  load(name, [this, done, profile, seat, session, alive, account, fetch, wait, test = !testScope.empty()](std::shared_ptr<Key> key) {
     if (!key) return done(Answer::bad("unavailable", "Couldn't make a player key."));
     auto finished = std::make_shared<bool>(false);
-    const auto finish = [this, alive, finished, session, profile, key, done, test] {
+    const auto finish = [this, alive, finished, session, seat, profile, key, done, test] {
       if (!*alive || *finished) return;
       *finished = true;
       const int64_t notAfter = now() + 12 * 3600;
       uint8_t sessionKey[32];
       unhex(session, sessionKey, sizeof sessionKey);
-      std::string message = "omc deleg1" + profile;
-      message.append(reinterpret_cast<const char*>(sessionKey), sizeof sessionKey);
-      message += '\0';
-      for (int i = 7; i >= 0; --i) message += static_cast<char>(notAfter >> (i * 8));
+      const auto message = omcDelegationBytes(profile, std::string(reinterpret_cast<char*>(sessionKey), 32), seat, notAfter);
       Object out;
       out.str("player", hex(key->publicKey, sizeof key->publicKey)).num("notAfter", notAfter).str("delegation", key->sign(message));
       if (test) out.flag("testReplaySeat", true);

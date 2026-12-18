@@ -33,8 +33,8 @@ int omc_udp_probe(omc_udp*, const char* address, const char* queue, const void* 
  * and port this socket has outside the player's router: "198.51.100.7:51234". Else 0. */
 int omc_udp_seen(const omc_udp*, char address[22]);
 /* The other side's addresses from go, as the matchmaker observed them, best first, at most 4. From now on
- * the socket sends to all of them, takes packets only from them, and keeps the first that answers with a
- * real packet. It never takes an address from the other player. 0 = ok.
+ * the socket sends to all of them and keeps the first that authenticates. By default only listed
+ * addresses are eligible. See omc_udp_set_migration. 0 = ok.
  * Test switch: with OMC_TEST_FORCE_RELAY=1 in the environment (games never set it) it keeps no direct entry
  * and says so on stderr, so only omc_udp_relay's relay carries the match ("omc: path relay"). */
 int omc_udp_peers(omc_udp*, const char* const* addresses, int n);
@@ -62,11 +62,17 @@ void omc_udp_say_path(omc_udp*, const omc_session*);
 const void* omc_udp_secret(const omc_udp*); /* OMC_SECRET bytes */
 void omc_udp_send(void* udp, const void* packet, size_t len);
 
+/* Opt in before polling to challenge a fresh, authenticated source at a changed IP or port.
+ * Keep the old path until a signed response arrives. Both peers must use the poll API.
+ * Relay-only sockets stay relay-only. Serialize polling with sends, as for the session itself. */
+void omc_udp_set_migration(omc_udp*, int enabled);
 /* Hands waiting packets to the session. Waits up to wait_us for the first one. */
 void omc_udp_poll(omc_udp*, omc_session*, uint32_t wait_us);
+/* Nonblocking poll with an injected session clock, also used for challenge expiry and retries. */
+void omc_udp_poll_at(omc_udp*, omc_session*, uint64_t now_us);
 uint64_t omc_now_us(void);
 
-/* The same in two steps, if you want the packets yourself: one waiting packet (0 = none), then
+/* Raw reads do not enable migration. For the initial address: one waiting packet (0 = none), then
  * omc_udp_accept once omc_receive has said it is really theirs. */
 #define OMC_PACKET 1200
 size_t omc_udp_read(omc_udp*, uint8_t packet[OMC_PACKET], uint32_t wait_us);

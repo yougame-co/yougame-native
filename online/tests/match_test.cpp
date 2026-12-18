@@ -326,6 +326,73 @@ void equivalence() {
                         std::string("[]"),std::string()})
     assert(run(bad).find("OMC_EQUIV=")==std::string::npos);
 }
+void engineRelease() {
+  // A room request has no random session field. Pin the old bytes even with a fingerprint.
+  {
+    Clock clock; Copy c(clock,"alice");
+    c.find("room",R"({"room":"abcdef"})");
+    assert(c.ticketLine==R"(yg {"id":4294967298,"type":"mpTicket","players":2,"mode":"unranked","ranked":false,"lobby":{"version":1,"minPlayers":2,"maxLocalPlayers":1,"compatibility":"test"},"omc_fingerprint":")"
+           +std::string(64,'f')+"\",\"room\":\"abcdef\"}\n");
+  }
+  const auto file=MatchConfig::read(R"({"slug":"game","staging":true,"pool":"test","omc_engine_release":"0.9.47-RC"})",{});
+  {
+    Clock clock; Copy a(clock,"alice"),b(clock,"bob");
+    a.match->configure(file); a.find();
+    b.match->configure(MatchConfig::read(R"({"engine_release":"older"})",file));
+    b.find("queue",R"({"engine_release":"0.9.47-RC"})");
+    for (auto* c:{&a,&b}) {
+      assert(str(c->once("mpTicket"),"omc_engine_release")=="0.9.47-RC");
+      assert(c->site.tickets==1);
+      for (const auto& r:c->site.requests) if (r.url.find("/api/multiplayer/ticket")!=std::string::npos)
+        assert(str(value(r.body),"omc_engine_release")=="0.9.47-RC");
+    }
+    go(a,0);go(b,1);pair(a,b);
+    assert(field(a.take(),"OMC_ENGINE_RELEASE")=="0.9.47-RC");
+  }
+  for (const auto& release:{std::string("!"),std::string(64,'~')}) {
+    Clock clock; Copy c(clock,"alice"); c.match->configure(file);
+    c.find("queue",Object().str("omc_engine_release",release).text().c_str());
+    assert(str(c.once("mpTicket"),"omc_engine_release")==release);
+  }
+  for (const auto& raw:std::vector<std::string>{"null","42","\"\"",R"("a\nb")",R"("a\u0000b")",R"("a b")",
+                                               R"("\u007f")",R"("\u00e9")",json::quote(std::string(65,'x'))}) {
+    for (bool inFile:{false,true}) {
+      Clock clock; Copy c(clock,"alice");
+      auto options=Object().raw("engine_release",raw).text();
+      c.match->configure(inFile?MatchConfig::read(options,file):file);
+      c.match->find("queue",inFile?"{}":options);
+      std::string phase,error,ticket;
+      assert(c.match->next(phase,error,&c.calls,ticket,8192)==3 && c.asked.empty());
+      assert(error.find("omc_engine_release")!=std::string::npos && error.find("1-64")!=std::string::npos);
+    }
+  }
+}
+void singlesBytes() {
+  // Deterministic fake RNG and seat response. Compare the complete Find request,
+  // every room handshake frame on both sockets, and both driver launch buffers.
+  const auto trace=[](bool v4) {
+    Clock clock;Copy a(clock,"alice"),b(clock,"bob");
+    MatchConfig c;c.slug="game";c.profile="toy@0";c.staging=true;c.pool="test";
+    c.modes={{"singles","",2,2,1},{"teams","",4,4,2}};
+    if (v4) { c.issuerName="pool.example"; c.issuerKey=std::string(32,'x'); c.maxMinor=2; }
+    for (auto* copy:{&a,&b}) {
+      copy->fakeSeat=true;
+      copy->match->configure(c);
+      copy->find("queue",R"({"mode":"singles"})");
+    }
+    go(a,0);go(b,1);pair(a,b);
+    std::vector<std::string> frames;
+    for (auto* copy:{&a,&b}) {
+      frames.push_back(copy->ticketLine);
+      for(const auto& wire:copy->site.wires)
+        frames.insert(frames.end(),wire->sent.begin(),wire->sent.end());
+      frames.push_back(copy->take());
+      assert(frames.back().rfind("OMC_SECRET=",0)==0);
+    }
+    return frames;
+  };
+  assert(trace(false)==trace(true));
+}
 void playerCounts() {
   MatchConfig base; base.slug="game"; base.staging=true; base.pool="test";
   const auto modes=MatchConfig::read(R"({"modes":[{"id":"unranked","players":2},
@@ -605,6 +672,8 @@ void ring() {
   assert(reader.pop(&id,bytes,&n)==S::Pop::Ok && id==7 && n==5 && std::memcmp(bytes,"hello",5)==0);
   S::Writer writer{m+S::IN_RING,0};assert(writer.push(7,reinterpret_cast<const uint8_t*>("world"),5)==S::Push::Ok);
   assert(c->read(7,bytes,0)==5 && std::memcmp(bytes,"world",5)==0);
+  for(uint16_t link:{9,7}) assert(writer.push(link,bytes,5)==S::Push::Ok);
+  for(uint16_t link:{9,7}) assert(c->readAny(id,bytes)==5 && id==link);
   // Independent Rings never adopt the cached game-side descriptors, even on a rejected open.
   auto second=MatchChannel::open(handles);assert(second && second->state(7)==MatchChannel::Up);
   c.reset();assert(fcntl(fd,F_GETFD)>=0 && fcntl(out[1],F_GETFD)>=0 && fcntl(in[0],F_GETFD)>=0);
@@ -629,6 +698,8 @@ void ring() {
 
 }
 int main() {
+  engineRelease();
+  singlesBytes();
   playerCounts();
 #ifndef _WIN32
   ring();

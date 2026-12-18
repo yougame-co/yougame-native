@@ -77,6 +77,17 @@ public:
     }
 #endif
   }
+  size_t readAny(uint16_t& id, uint8_t* bytes) override {
+    auto* ring = memory + S::IN_RING;
+    const auto n = S::load_acquire(ring) - readAt;
+    if (!n || n > S::SLOTS) return 0;
+    const auto* slot = ring + S::RING_HEADER + readAt % S::SLOTS * S::STRIDE;
+    const auto len = S::get16le(slot);
+    id = S::get16le(slot + 2);
+    if (len <= S::MAX_DATAGRAM) std::memcpy(bytes, slot + 8, len);
+    S::store_release(ring + 64, ++readAt);
+    return len <= S::MAX_DATAGRAM ? len : 0;
+  }
   size_t read(uint16_t id, uint8_t* bytes, uint32_t us) override {
     const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
     auto* ring = memory + S::IN_RING;

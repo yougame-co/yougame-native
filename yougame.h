@@ -266,6 +266,9 @@ typedef struct yg_config {
   void (*on_replay_request)(void *user, const char *request_json);
   /* One bell row as JSON inside yg_update after yg_notifications_list. Copy it to keep it. */
   void (*on_notification)(void *user, const char *notification_json);
+  /* YouGame's Invite button asks the game to open a friends-only lobby inside yg_update.
+   * Set before yg_init to opt in. on_push still receives the original request. */
+  void (*on_open_lobby)(void *user);
 } yg_config;
 
 /* Picks the channel from the environment and says hello. 0 ok, -1 already started. Lines it logs
@@ -3516,7 +3519,12 @@ static void yg__send_hello_line(int is_hello) {
   yg__span none = {NULL, 0};
   yg__buf_puts(&extra, ",\"v\":\"" YG_VERSION "\",\"engine\":");
   yg__json_str(&extra, yg__g.engine, strlen(yg__g.engine));
-  if (yg__g.cfg.on_replay_request) yg__buf_puts(&extra, ",\"caps\":[\"replays\"]");
+  if (yg__g.cfg.on_open_lobby || yg__g.cfg.on_replay_request) {
+    yg__buf_puts(&extra, ",\"caps\":[");
+    if (yg__g.cfg.on_replay_request) yg__buf_puts(&extra, "\"replays\"");
+    if (yg__g.cfg.on_open_lobby) yg__buf_puts(&extra, yg__g.cfg.on_replay_request ? ",\"openLobby\"" : "\"openLobby\"");
+    yg__buf_putc(&extra, ']');
+  }
   if (yg__g.transport == YG_TRANSPORT_LOCAL) {
     /* Contract section 4: the listing slug, the build's version and channel 1. */
     double timeout = YG__LOCAL_HELLO_TIMEOUT;
@@ -3694,6 +3702,8 @@ static void yg__handle_line(char *line, size_t len) {
       if (yg__g.cfg.on_invite && !strcmp(type, "invite") &&
           yg__get(h.push, "invite", &v) && yg__is_obj(v))
         yg__g.cfg.on_invite(yg__g.cfg.user, yg__pool_copy(&pool, v.p, v.n));
+      if (yg__g.cfg.on_open_lobby && !strcmp(type, "openLobby") && yg__f_bool(h.push, "friendsOnly", 0))
+        yg__g.cfg.on_open_lobby(yg__g.cfg.user);
       if (yg__g.cfg.on_replay_request && !strcmp(type, "replayRequest") &&
           yg__get(h.push, "id", &v) && yg__is_str(v) && v.n > 2) {
         yg__buf request = {NULL, 0, 0, 0};
@@ -4741,7 +4751,7 @@ size_t yg_controls_latest(char *out, size_t cap, uint64_t *seq) {
   return n;
 }
 
-/* yg_config.caps, as one `yg {"caps":[...]}` line: names of a-z only, at most 16. */
+/* yg_config.caps, as one `yg {"caps":[...]}` line: lowercase names or openLobby, at most 16. */
 static void yg__send_caps(void) {
   const char *c = yg__g.cfg.caps;
   yg__buf b = {NULL, 0, 0, 0};
@@ -4751,7 +4761,8 @@ static void yg__send_caps(void) {
   while (*c) {
     size_t n = 0;
     while (*c == ' ' || *c == ',') ++c;
-    while (c[n] >= 'a' && c[n] <= 'z') ++n;
+    if (!strncmp(c, "openLobby", 9)) n = 9;
+    else while (c[n] >= 'a' && c[n] <= 'z') ++n;
     if (!n) {
       if (*c) {
         yg__post(YG__EV_LOG, 0, YG_LOG_WARN, NULL, "YouGame: yg_config.caps holds something other than names (a-z): not sent");

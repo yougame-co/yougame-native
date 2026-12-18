@@ -381,6 +381,15 @@ HttpReply fetch(const HttpRequest& input) {
   if (!WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) return {};
   out.status = int(status);
+  wchar_t next[34]{};
+  size = sizeof next;
+  if (WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_CUSTOM, L"Pool-Next", next, &size,
+                          WINHTTP_NO_HEADER_INDEX)) {
+    for (const auto* p = next; *p; ++p) {
+      if (*p > 127) return {};
+      out.poolNext += static_cast<char>(*p);
+    }
+  }
   wchar_t retry[32]{};
   size = sizeof retry;
   if (WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_CUSTOM, L"Retry-After", retry, &size,

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <ctime>
 
+#include "omc_release.hpp"
 #include "omc_sign.hpp"
 
 namespace ygonline {
@@ -15,10 +16,9 @@ constexpr int64_t TOKEN_MARGIN_MS = 60'000;
 constexpr int LINE_MAX_BYTES = 200 * 1024;  // yougame.h YG__LOCAL_LINE_MAX
 
 const Answer OFFLINE = Answer::bad("unreachable", "Couldn't reach YouGame. Check your connection.");
-const Answer SIGNED_OUT = Answer::bad("signedOut", "Sign in to YouGame to play online.");
 const Answer BUSY = Answer::bad("busy", "YouGame is busy. Try again in a moment.");
 
-std::string encode(const std::string& text) {
+std::string urlEncode(const std::string& text) {
   std::string out;
   char hex[4];
   for (const unsigned char c : text) {
@@ -33,7 +33,7 @@ std::string encode(const std::string& text) {
 }
 std::string form(std::initializer_list<std::pair<const char*, std::string>> fields) {
   std::string out;
-  for (const auto& [key, value] : fields) out += (out.empty() ? "" : "&") + std::string(key) + "=" + encode(value);
+  for (const auto& [key, value] : fields) out += (out.empty() ? "" : "&") + std::string(key) + "=" + urlEncode(value);
   return out;
 }
 V parsed(const std::string& body) {
@@ -52,6 +52,36 @@ std::string unhex(const std::string& s) {
 }
 std::string text(const V& v, const char* key) { return v.str(key).value_or(""); }
 
+// The game displays this line directly. Preserve the route's code, but never
+// forward an internal error or leave the player without a next step.
+std::string siteReason(const Answer& failure, int status) {
+  const auto& code = failure.code;
+  if (code == "not_open") return "This cup isn’t taking check-ins. Check the bracket for your next match.";
+  if (code == "window_closed") return "You’re outside the check-in window. Check the time on the cup page.";
+  if (code == "not_joined") return "You haven’t joined this cup. Join before checking in.";
+  if (code == "gone") return "That invite expired. Ask for a new invite.";
+  if (code == "friends_held") return "Friends play is unavailable for this game. Choose another game.";
+  if (code == "watch_off" || code == "bad_watch") return "That match isn’t available to watch. Choose another live match.";
+  if (code == "muted") return "You’re muted in this chat. Try again when the mute ends.";
+  if (code == "banned") return "You’re banned from this chat. Contact the game’s creator.";
+  if (code == "not_creator") return "Only the creator can moderate this chat. Ask the creator for help.";
+  if (code == "sign_in") return "You’re signed out. Sign in to YouGame.";
+  if (failure.error == "The tournament is full.") return "This cup is full. Choose another cup.";
+  if (failure.error == "Sign-up is closed.") return "Sign-up has closed. Choose an open cup.";
+  if (failure.error == "Use the tournament queue to join this game.") return "This cup uses a queue. Join through the tournament queue.";
+  if (failure.error == "The bracket is drawn; you can't leave now.") return "The bracket is set. Contact the host to withdraw.";
+  if (failure.error == "Not yours to delete.") return "That message belongs to someone else. Choose one of your messages.";
+  if (failure.error == "Write something first.") return "Your message is empty. Type a message before sending.";
+  if (failure.error.find("Keep it under ") == 0) return "Your message is too long. Shorten it and send again.";
+  if (status == 0) return OFFLINE.error;
+  if (status == 429) return "Too many requests. Wait a moment and try again.";
+  if (status == 403) return "This account doesn’t have access. Check your permissions on YouGame.";
+  if (status == 404) return "That item is no longer available. Refresh the list.";
+  if (status == 409) return "That option has changed. Refresh the page.";
+  if (status == 400) return "YouGame couldn’t read the request. Check your selection and try again.";
+  return "YouGame couldn’t complete the request. Try again in a moment.";
+}
+
 // The site's own refusal, in its words.
 Answer refusal(const HttpReply& reply, const V& body) {
   if (reply.status == 0) return OFFLINE;
@@ -60,6 +90,9 @@ Answer refusal(const HttpReply& reply, const V& body) {
   return Answer::bad(text(body, "code"), error.empty() ? "Couldn't go online. Try again." : error);
 }
 }  // namespace
+
+const Answer Host::SIGNED_OUT = Answer::bad("signedOut", "Sign in to YouGame to play online.");
+std::string Host::encode(const std::string& value) { return urlEncode(value); }
 
 Host::Host(Loop& loop, Platform& platform, bool staging, std::function<void(const std::string&)> say, bool appStarted)
     : loop_(loop), platform_(platform), site_(staging ? "https://staging.yougame.co" : "https://yougame.co"),
@@ -96,6 +129,8 @@ uint64_t Host::after(int64_t ms, Loop::Task task) {
 }
 
 void Host::end(std::function<void()> done) {
+  stopped_ = true;
+  stopFeeds();
   flushReceipts(2000); // leave time for replay capture and teardown within the 3 s close
   replays_.shutdown();
   code_ = {};
@@ -144,11 +179,14 @@ void Host::line(const std::string& line) {
   if (type == "matchFailed" || type == "replayDrain") return done(Answer::good("{}"));
   if (type == "hello") {
     if (slug_.empty()) {
-      slug_ = text(m, "game");
+      const auto game = text(m, "game");
+      // Match scores.ts SLUG_RE before using the name for stored sign-in or URL paths.
+      if (game.empty() || game.size() > 80 || game.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos)
+        return done(Answer::bad("badRequest", "Invalid game name. Open the game from its YouGame page."));
+      slug_ = game;
       version_ = copyVersion(text(m, "version"));
       load();
     }
-    if (slug_.empty()) return done(Answer::bad("badRequest", "Say which game this is."));
     done(Answer::good(hello()));
     // A sign-in kept without its player's name (the site was away just then): asked once more.
     if (!refresh_.empty() && (playerName_.empty() || playerId_.empty()) && !askedName_) {
@@ -184,16 +222,100 @@ void Host::line(const std::string& line) {
     return together_.request(slug_, m, done);
   }
   if (type == "gameState") return done(Answer::good("{}"));
+  if ((type == "omcQueue" || type == "mpTicket") && m.get("omc_engine_release") &&
+      !validEngineRelease(text(m, "omc_engine_release")))
+    return done(Answer::bad("badRequest", BAD_ENGINE_RELEASE));
   // A guest search of a shared pool, no YouGame account (POST /api/omc/queue): Match::find in guest mode.
   if (type == "omcQueue") { replays_.guest(true); return omcQueue(m, done); }
   if (type == "mpTicket") {
-    replays_.guest(false);
+    if (!m.get("omc_seats")) replays_.guest(false);
     if (refresh_.empty()) return done(SIGNED_OUT);
     return ticket(m, 0, false, [this, id = *id](const Answer& a, int retryAfter) { answer(id, a, retryAfter); });
   }
   // yougame.h then opens the feedback page in the browser.
   if (type == "openFeedback") return done(Answer::bad("notAvailable", "Open the YouGame app to use this."));
-  done(Answer::bad("notYet", "Open the YouGame app to use this."));
+  const auto reply = [this, id = *id](Answer a, int wait) { answer(id, a, wait); };
+  // These calls depend on the build even if no ticket has identified this copy yet.
+  const bool restricted = type == "friendsLive" || type == "friendsLobbies" ||
+                          type == "gameChatMute" || type == "gameChatMutes" || type == "gameChatDelete";
+  if (type == "mpRank" || (restricted && !refresh_.empty())) {
+    return build([this, m, reply, player = player_](const Answer& known) {
+      if (stopped_) return;
+      if (player != player_) return reply(SIGNED_OUT, 0);
+      if (!known.ok && known.code != "unknown_build") return reply(known, 0);
+      siteCall(m, reply);
+    });
+  }
+  siteCall(m, reply);
+}
+
+void Host::poolCall(const std::string& game, const V& m, std::shared_ptr<const OmcSession> guest, Answered done) {
+  const auto refused = Answer::bad("unavailable", "The pool is unavailable. Open the staging game.");
+  if (stopped_ || appStarted_ || site_ != "https://staging.yougame.co" || game.empty()) return done(refused);
+  if (slug_.empty()) { slug_ = game; load(); }
+  if (slug_ != game) return done(refused);
+  if (m.str("type") == "omcQueue" && guest) return omcQueue(m, done, std::move(guest));
+  if (m.str("type") == "playerSeat") return playerSeat(m, done);
+  if (m.str("type") == "mpTicket") {
+    if (refresh_.empty()) return done(SIGNED_OUT);
+    return ticket(m, 0, false, [done](Answer a, int) { done(std::move(a)); });
+  }
+  if (m.str("type") != "poolMember" || !m.get("headers")) return done(refused);
+  // The client constructs the path and headers. No sign-in or redirect to Rooms.
+  HttpRequest request;
+  request.url = "https://rooms-staging.yougame.co/pool" + text(m,"path");
+  request.replyLimit = 65536;
+  if (m.str("body")) {
+    request.method = "POST";
+    request.type = "application/json";
+    request.body = text(m,"body");
+  }
+  for (const auto& [k,v] : m.get("headers")->object) request.headers.emplace_back(k,v.string);
+  http(std::move(request), [this, done, player = player_](HttpReply r) {
+    if (player != player_) return done(SIGNED_OUT);
+    done(Answer::good(Object().num("status",r.status).str("body",r.body).str("next",r.poolNext).text()));
+  });
+}
+
+// Keep the same player through token acquisition, the request and at most one 401 retry.
+// No game-supplied origin, no guest fallback on a failed refresh.
+void Host::siteRequest(HttpRequest r, bool fresh, SiteDone done) {
+  auto send = [this, player = player_, r = std::move(r), fresh, done](Answer auth) mutable {
+    if (stopped_) return;
+    if (player != player_) return done(SIGNED_OUT, 0);
+    if (!auth.ok) return done(auth, 0);
+    HttpRequest wire = r;
+    wire.bearer = access_;
+    wire.url = site_ + r.url;
+    http(std::move(wire), [this, player, r = std::move(r), fresh, done](HttpReply reply) {
+      if (stopped_) return;
+      if (player != player_) return done(SIGNED_OUT, 0);
+      if (reply.status == 401) {
+        if (!fresh && !refresh_.empty()) return siteRequest(r, true, done);
+        return done(SIGNED_OUT, 0);
+      }
+      const auto v = parsed(reply.body);
+      if (reply.status >= 200 && reply.status < 300 && !v.str("error")) {
+        if (v.type != V::Type::Object) return done(Answer::bad("badReply", "Couldn't read the reply. Try again."), 0);
+        return done(Answer::good(dump(v)), 0);
+      }
+      auto failure = refusal(reply, v);
+      if (failure.code.empty()) {
+        switch (reply.status) {
+          case 400: failure.code = "bad_request"; break;
+          case 403: failure.code = "forbidden"; break;
+          case 404: failure.code = "not_found"; break;
+          case 409: failure.code = "conflict"; break;
+          case 429: failure.code = "limit"; break;
+          default: failure.code = "failed";
+        }
+      }
+      failure.error = siteReason(failure, reply.status);
+      done(failure, int(v.integer("retryAfter", 1, 86400).value_or(reply.retryAfter)));
+    });
+  };
+  if (refresh_.empty()) send(Answer::good(""));
+  else token(fresh, std::move(send));
 }
 
 // The app's answers and pushes as the game hears them ({"re":N,"ok":true,"result":{...}}, {"push":{...}}).
@@ -267,6 +389,7 @@ void Host::save() {
                                                 .str("id", playerId_).str("name", playerName_).text());
 }
 void Host::forget() {
+  stopFeeds();
   replays_.stop();
   together_.end("account");
   if (text(kept(), "refresh") == refresh_) platform_.saveSecret(site_ + "/" + slug_, "");
@@ -422,7 +545,7 @@ void Host::playerSeat(const V& m, Answered done) {
                       !refresh_.empty() && !playerId_.empty() && !buildId_.empty();
     const auto scope = test ? sha256Hex(site_ + '\0' + slug_ + '\0' + buildId_ + '\0' +
                                         playerId_.substr(2) + '\0' + text(m, "profile")) : "";
-    replays_.guest(!own && !test, scope);
+    if (!m.integer("seat", 1, 7)) replays_.guest(!own && !test, scope);
     const std::string account = own ? playerId_.substr(2) : "";  // without its "u-"
     playerKeys_.seat(slug_, m, account, [this, player = player_](std::string body, std::function<void(HttpReply)> reply) {
       token(false, [this, player, body, reply](Answer a) {
@@ -630,6 +753,7 @@ void Host::build(Ready done) {
       if (!text(v, "build_id").empty()) {
         buildId_ = text(v, "build_id");
         testBuild_ = v.flag("test_build").value_or(false);
+        branchId_ = text(v, "branch_id");
         standIn_ = text(v, "by") == "listing";
         replays_.build(standIn_ ? "" : buildId_); // a stand-in is the listing's build, not the one that recorded
       }
@@ -651,7 +775,7 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
       Object o;
       o.str("slug", slug_).str("native_build", buildId_).str("player_id", anonymousId_).str("name", playerName_.empty() ? "Player" : playerName_);
       o.flag("anonymous", false).str("queue", m.flag("ranked").value_or(false) ? "ranked" : "casual");
-      for (const char* key : {"links_flag", "players", "mode", "lobby", "public", "direct", "room"})
+      for (const char* key : {"links_flag", "players", "mode", "lobby", "public", "direct", "room", "local_players", "omc_seats", "omc_major", "omc_minor"})
         if (const V* value = m.get(key)) o.raw(key, dump(*value));
       if (text(m, "afterMatch") == "stay") o.str("after_match", "stay");
       // This copy's omc name tag (Match::find puts it on the request): the site finds the copy's replay-equivalence
@@ -659,6 +783,7 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
       if (const std::string tag = text(m, "omc_fingerprint");
           tag.size() == 64 && tag.find_first_not_of("0123456789abcdef") == std::string::npos)
         o.str("omc_fingerprint", tag);
+      if (auto release = m.str("omc_engine_release")) o.str("omc_engine_release", *release);
       // The Ed25519 public key a queue Find's session will sign this match's receipt with (Match::find makes it before
       // the ticket): the site signs it into the go so the receipt links to this seat. Only 64 lower-case hex goes on.
       if (const std::string key = text(m, "omc_session");
@@ -694,6 +819,8 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
           for (const char* key : {"url", "ticket", "room", "queue", "rating", "rank", "ice", "server", "world", "playlist", "reason",
                                   "bestOf", "winsRequired", "rulesVersion", "direct", "tourney"})
             if (const V* value = v.get(key)) out.raw(key, dump(*value));
+          if (m.integer("omc_major", 1, 1))
+            if (const auto* eq = v.get("equiv")) out.raw("equiv", dump(*eq));
           const V* player = v.get("player");
           out.raw("player", Object().str("id", player ? text(*player, "id") : "").text());
           rooms_.remember(v);
@@ -721,12 +848,14 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
 // queue Find's session key (omc_seed, Match::findKey) signs the request, the guest player key delegates the seat, and
 // the answer's socket opens exactly as written with its upgrade signed by the same key (Rooms::guest). No account.
 struct Host::OmcAsk {
-  std::string mode, channel, name, build, om, fingerprint, profile, pub;
+  std::string mode, channel, name, build, om, fingerprint, engineRelease, profile, pub;
   V seat;  // {profile, session}: what PlayerKeys delegates
+  std::vector<V> seats;
+  int minor = 0;
 };
-void Host::omcQueue(const V& m, Answered done) {
+void Host::omcQueue(const V& m, Answered done, std::shared_ptr<const OmcSession> session) {
   std::string hexSeed = text(m, "omc_seed"), seed = unhex(hexSeed);
-  auto session = std::make_shared<const OmcSession>(seed);
+  if (!session) session = std::make_shared<const OmcSession>(seed);
   crypto_wipe(hexSeed.data(), hexSeed.size());
   crypto_wipe(seed.data(), seed.size());
   const std::string fingerprint = unhex(text(m, "omc_fingerprint")), profile = text(m, "profile");
@@ -742,42 +871,67 @@ void Host::omcQueue(const V& m, Answered done) {
   ask->mode = text(m, "mode").empty() ? "unranked" : text(m, "mode");
   ask->channel = text(m, "channel"), ask->name = text(m, "name"), ask->build = text(m, "copy_build"), ask->om = text(m, "own_mm");
   ask->fingerprint = fingerprint, ask->profile = profile, ask->pub = pub, ask->seat = seatAsk;
+  ask->engineRelease = text(m, "omc_engine_release");
+  if (const auto* seats = m.get("omc_seats")) {
+    if (seats->array.empty() || seats->array.size() > 8 || !m.integer("omc_major", 1, 1) || !m.integer("omc_minor", 0, 255))
+      return done(Answer::bad("badRequest", "Invalid guest seats."));
+    ask->seats = seats->array;
+    ask->minor = int(*m.integer("omc_minor", 0, 255));
+  }
   omcSeat(session, ask, false, done);
 }
 // The seat's delegation (notAfter by the site's clock once a refusal named it) and the body, then the post. `again`: this
 // is the one re-sign after a 401 "clock".
-void Host::omcSeat(std::shared_ptr<const OmcSession> session, std::shared_ptr<const OmcAsk> ask, bool again, Answered done) {
-  playerKeys_.seat(slug_, ask->seat, "", [](std::string, std::function<void(HttpReply)> reply) { reply({}); },
-                   [this, session, ask, again, done, player = player_](Answer seat) {
-    if (player != player_) return done(Answer::bad("cancelled", "The search ended."));
-    const std::string &mode = ask->mode, &channel = ask->channel, &name = ask->name, &build = ask->build, &om = ask->om,
-                      &fingerprint = ask->fingerprint, &profile = ask->profile, &pub = ask->pub;
-    if (!seat.ok) return done(seat);
-    const V s = parsed(seat.result);
-    const std::string key = unhex(text(s, "player")), delegation = unhex(text(s, "delegation"));
-    const auto notAfter = s.integer("notAfter", 1, 9007199254740991LL);
-    if (key.size() != 32 || delegation.size() != 64 || !notAfter) return done(Answer::bad("unavailable", "Couldn't make a player key."));
-    Object pool;
-    pool.str("profile", profile).str("fingerprint", omcBase64(fingerprint)).str("mode", mode);
-    if (!channel.empty()) pool.str("channel", channel);
-    if (!name.empty()) pool.str("name", name);
-    Object seatOut;
-    seatOut.str("player", omcBase64(key)).num("notAfter", *notAfter).str("delegation", omcBase64(delegation));
-    Object identity;
-    identity.str("session", omcBase64(pub)).raw("seats", "[" + seatOut.text() + "]");
-    Object body;
-    body.str("game", slug_).raw("pool", pool.text()).raw("identities", "[" + identity.text() + "]");
-    if (!build.empty() && build.size() <= 256) body.str("build", build);
-    // The game's own matchmaker (crossplay MATCHMAKER-PROTOCOL.md own_mm), signed into the ticket as `om`.
-    if (!om.empty() && om.size() <= 32 && om.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
-      body.str("own_mm", om);
-    // An agent's test copy (web lib/agent-test-mark.ts): production answers it and seats nothing. Its run's pool tag goes
-    // in the user agent (agent_test.hpp onlineUserAgent), which the route reads on staging.
-    if (agentTest) body.flag("omc_agent_test", true);
-    omcPost(session, ask, body.text(), again, done);
-  });
+void Host::omcSeat(std::shared_ptr<const OmcSession> session, std::shared_ptr<OmcAsk> ask, bool again, Answered done, size_t index, std::string rows) {
+  // Find has already obtained all OMC1 delegations through playerSeat. Only re-sign
+  // after clock correction. The legacy queue still obtains seat zero here.
+  const size_t count = std::max<size_t>(1, ask->seats.size());
+  if (index < count) {
+    const auto append = [this, session, ask, again, done, player = player_, index, rows](Answer seat) {
+      if (player != player_) return done(Answer::bad("cancelled", "The search ended."));
+      if (!seat.ok) return done(seat);
+      const V s = parsed(seat.result);
+      const auto key = unhex(text(s, "player")), delegation = unhex(text(s, "delegation"));
+      const auto notAfter = s.integer("notAfter", 1, 9007199254740991LL);
+      if (key.size() != 32 || delegation.size() != 64 || !notAfter)
+        return done(Answer::bad("unavailable", "Couldn't make a player key."));
+      // Keep the exact rows posted on the retry for the local Match handoff.
+      if (again && !ask->seats.empty()) ask->seats[index] = s;
+      auto row = Object().str("player", omcBase64(key)).num("notAfter", *notAfter).str("delegation", omcBase64(delegation));
+      omcSeat(session, ask, again, done, index + 1, rows + (index ? "," : "") + row.text());
+    };
+    if (!again && !ask->seats.empty()) return append(Answer::good(dump(ask->seats[index])));
+    auto request = ask->seat;
+    if (index) {
+      V seat;
+      seat.type = V::Type::Number;
+      seat.number = double(index);
+      request.object.emplace_back("seat", std::move(seat));
+    }
+    return playerKeys_.seat(slug_, request, "", {}, append);
+  }
+  const std::string &mode = ask->mode, &channel = ask->channel, &name = ask->name, &build = ask->build, &om = ask->om,
+                    &fingerprint = ask->fingerprint, &profile = ask->profile, &pub = ask->pub;
+  Object pool;
+  pool.str("profile", profile).str("fingerprint", omcBase64(fingerprint)).str("mode", mode);
+  if (!ask->engineRelease.empty()) pool.str("engine_release", ask->engineRelease);
+  if (!channel.empty()) pool.str("channel", channel);
+  if (!name.empty()) pool.str("name", name);
+  if (!ask->seats.empty()) pool.num("major", 1).num("minor", ask->minor);
+  Object identity;
+  identity.str("session", omcBase64(pub)).raw("seats", "[" + rows + "]");
+  Object body;
+  body.str("game", slug_).raw("pool", pool.text()).raw("identities", "[" + identity.text() + "]");
+  if (!build.empty() && build.size() <= 256) body.str("build", build);
+  // The game's own matchmaker (crossplay MATCHMAKER-PROTOCOL.md own_mm), signed into the ticket as `om`.
+  if (!om.empty() && om.size() <= 32 && om.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
+    body.str("own_mm", om);
+  // An agent's test copy (web lib/agent-test-mark.ts): production answers it and seats nothing. Its run's pool tag goes
+  // in the user agent (agent_test.hpp onlineUserAgent), which the route reads on staging.
+  if (agentTest) body.flag("omc_agent_test", true);
+  omcPost(session, ask, body.text(), again, done);
 }
-void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<const OmcAsk> ask, std::string body, bool again, Answered done) {
+void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<OmcAsk> ask, std::string body, bool again, Answered done) {
   const auto clock = wallClock ? wallClock : [] { return int64_t(std::time(nullptr)); };
   auto& platform = platform_;
   const auto skew = omcSkew_;
@@ -807,6 +961,12 @@ void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<co
       if (ticket.empty()) return done(Answer::bad("badAnswer", "YouGame's queue answered a socket this game can't open."));
       Object out;
       out.str("ticket", ticket).str("queue", text(v, "queue")).str("mode", text(v, "mode"));
+      if (!ask->seats.empty()) {
+        V seats;
+        seats.type = V::Type::Array;
+        seats.array = ask->seats;
+        out.raw("omc_seats", dump(seats)).num("omc_skew", *skew);
+      }
       const V* p = v.get("player");
       out.raw("player", Object().str("id", p ? text(*p, "id") : "").str("name", p ? text(*p, "name") : "").text());
       return done(Answer::good(out.text()));

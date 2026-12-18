@@ -4,6 +4,7 @@
 #include "match.hpp"
 #include "host.hpp"
 #include "omc_sign.hpp"
+#include "omc/omc1.h"
 #include "monocypher-ed25519.h"
 #include <cassert>
 #include <cstdio>
@@ -67,6 +68,7 @@ void vectors() {
 struct Clock:Loop {
   int64_t at=1000000;
   int64_t now() const override {return at;}
+  int64_t wall() const override {return 1800000000000LL;}
   void pump() {for (int i=0;i<80;++i) turn();}
 };
 struct Wire {
@@ -182,8 +184,100 @@ struct Copy {
 };
 
 // Find → POST → the socket exactly as answered, its upgrade signed → proposal → accept → go → the room, unsigned.
+void couchGuest() {
+  Copy c;
+  MatchConfig cfg;cfg.slug="game";cfg.profile="toy@0";cfg.fingerprint=std::string(64,'a');
+  cfg.modes={{"teams","",4,4,2}};cfg.seats=2;cfg.issuerKey=std::string(32,'x');cfg.staging=true;
+  c.match->configure(cfg);c.find();
+  CHECK(c.site.posts()==1);
+  const auto& post=c.site.post(0);
+  const auto pub=checkSigned(post.headers,post.url,post.body);
+  auto body=value(post.body);
+  CHECK(num(*body.get("pool"),"major")==1);
+  CHECK(!body.get("pool")->get("engine_release"));
+  const auto& seats=body.get("identities")->array[0].get("seats")->array;
+  CHECK(seats.size()==2 && str(seats[0],"player")!=str(seats[1],"player"));
+  for(int i=0;i<2;i++)
+    CHECK(verifies(unb64(str(seats[i],"delegation")),unb64(str(seats[i],"player")),
+                   omcDelegationBytes("toy@0",pub,i,num(seats[i],"notAfter"))));
+}
+// The computer is two days fast. Both re-signed seats and T look expired
+// locally, so only the server clock can carry this Find through admission.
+void couchClock() {
+  Copy c;
+  const int64_t server=c.wall-2*86400;
+  c.site.queueReplies.push_back({401,Object().str("code","clock").num("time",server).text()});
+  OmcSession issuer(std::string(32,90));
+  const auto fp=omcSha256("teams");
+  MatchConfig cfg;cfg.slug="game";cfg.profile="toy@0";cfg.fingerprint=hexOf(fp);
+  cfg.modes={{"teams","",3,3,2}};cfg.seats=2;cfg.staging=true;
+  cfg.issuerName="pool.example";cfg.issuerKey=issuer.publicKey();
+  cfg.engineRelease="0.9.47";
+  c.match->configure(cfg);c.find();
+  CHECK(c.site.posts()==2 && c.phase()=="queue");
+  const auto& retry=c.site.post(1);
+  const auto pub=checkSigned(retry.headers,retry.url,retry.body);
+  const auto body=value(retry.body);
+  CHECK(str(*body.get("pool"),"engine_release")=="0.9.47");
+  const auto& seats=body.get("identities")->array[0].get("seats")->array;
+  CHECK(seats.size()==2 && header(retry.headers,"omc-time")==std::to_string(server));
+  const std::string roster{2,3,3,4, 0,0,0,0, 1,0,1,0, 2,1,0,1};
+  const std::string policy(4,0),proposal(32,'a'),offer="couch";
+  const auto proposalData=Object().num("major",1).str("offer",hexOf(offer)).str("roster",hexOf(roster))
+                                  .str("policy",hexOf(policy)).raw("peers",R"(["a","b"])");
+  auto q=c.site.wires.at(0);
+  q->message(Object().str("type","proposal").str("id",proposal).raw("omc1",proposalData.text()).text());
+  c.loop.pump();
+  CHECK(!q->sent.empty());
+  const auto accept=value(q->sent.back());
+  CHECK(str(accept,"type")=="accept" && accept.get("identity"));
+  CHECK(str(*accept.get("identity"),"engine_release")=="0.9.47");
+  const auto& accepted=accept.get("identity")->get("seats")->array;
+  CHECK(accepted.size()==2);
+  const auto be=[](uint64_t n,int width){
+    std::string b;
+    while(width--) b+=char(n>>(8*width));
+    return b;
+  };
+  const auto field=[&](char k,const std::string& b){return k+be(b.size(),4)+b;};
+  auto ticket=field(1,cfg.issuerName)+field(2,cfg.issuerKey.substr(0,8))+field(3,std::string(16,'t'))+
+              field(4,fp+cfg.profile+'\0'+"teams");
+  for(int i=0;i<2;++i) {
+    CHECK(dump(accepted[i])==dump(seats[i]) && num(seats[i],"notAfter")==server+43200);
+    const auto player=unb64(str(seats[i],"player"));
+    CHECK(verifies(unb64(str(seats[i],"delegation")),player,omcDelegationBytes(cfg.profile,pub,i,server+43200)));
+    ticket+=field(5,std::string{0,char(i),0}+player);
+  }
+  ticket+=field(5,std::string{1,0,1}+OmcSession(std::string(32,70)).publicKey())+
+          field(6,be(server+600,8))+field(7,roster)+field(8,policy)+field(9,omcSha256(offer));
+  ticket+=field(15,issuer.sign("omc1 ticket"+ticket));
+  auto pair=Object().num("peer",1).str("secret",std::string(64,'1'));
+  auto commit=Object().num("major",1).str("ticket",hexOf(ticket)).raw("pairs","["+pair.text()+"]");
+  q->message(Object().str("type","go").str("proposal",proposal).str("room","abcdef").num("slot",0)
+                     .raw("omc1",commit.text()).text());
+  c.loop.pump();
+  CHECK(c.site.wires.size()==2);
+  auto room=c.site.wires.back();
+  room->message(R"({"t":"welcome","me":"a","players":[{"id":"a"},{"id":"b"}]})");
+  c.loop.pump();
+  const auto link=Object().str("k","link").str("v","yes").num("major",1).num("minor",0).str("ticket",hexOf(omcSha256(ticket)));
+  room->message(Object().str("t","msg").str("from","b").raw("d",link.text()).text());
+  c.pass(10);
+  omc_config_v4 config{};omc_callbacks_v4 cb{};unsigned char minor;
+  config.struct_size=sizeof config;config.roster.struct_size=sizeof config.roster;cb.struct_size=sizeof cb;
+  CHECK(c.match->takeMesh(&config,&cb,&minor)==1 && config.unix_time==uint64_t(server));
+  CHECK(config.engine_release && std::string(config.engine_release)=="0.9.47");
+  CHECK(config.me->n_seats==2);
+  for(int i=0;i<2;++i) {
+    const auto& seat=config.me->seats[i];
+    CHECK(seat.not_after==uint64_t(server+43200));
+    CHECK(!std::memcmp(seat.delegation,unb64(str(seats[i],"delegation")).data(),64));
+  }
+  cb.done(cb.ctx);
+  std::puts("guest: clock retry through OMC1 acceptance and launch ok");
+}
 void flow() {
-  Copy c;c.find("{\"guest\":true,\"own_mm\":\"bo-mm\"}");
+  Copy c;c.find(R"({"guest":true,"own_mm":"bo-mm","omc_engine_release":"0.9.47-RC"})");
   CHECK(c.askedType("omcQueue") && !c.askedType("mpTicket"));
   for (const auto& a:c.asked) if (str(a,"type")!="omcQueue") CHECK(str(a,"omc_seed").empty());  // only the in-process host sees the key
   CHECK(c.site.posts()==1);
@@ -194,6 +288,7 @@ void flow() {
   const auto b=value(r.body);
   CHECK(str(b,"game")=="game" && str(b,"own_mm")=="bo-mm" && !b.get("omc_agent_test"));
   const auto* pool=b.get("pool");CHECK(pool);
+  CHECK(str(*pool,"engine_release")=="0.9.47-RC" && !b.get("omc_engine_release"));
   CHECK(str(*pool,"profile")=="toy@0" && unb64(str(*pool,"fingerprint"))==std::string(32,'\xff') && str(*pool,"mode")=="unranked" && str(*pool,"name")=="test");
   const auto* ids=b.get("identities");CHECK(ids && ids->array.size()==1);
   const auto& id=ids->array[0];CHECK(unb64(str(id,"session"))==session);
@@ -383,6 +478,6 @@ void hostOnly() {
 }
 }  // namespace
 int main() {
-  vectors();flow();queueClock();refusals();badSockets();socketClock();optIn();rejoin();hostOnly();
+  vectors();couchGuest();couchClock();flow();queueClock();refusals();badSockets();socketClock();optIn();rejoin();hostOnly();
   std::puts("guest: all ok");
 }

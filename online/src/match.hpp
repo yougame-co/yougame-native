@@ -3,6 +3,7 @@
 #pragma once
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -25,9 +26,12 @@ public:
   virtual State state(uint16_t id) const = 0;
   virtual void send(uint16_t id, const void*, size_t) = 0;
   virtual size_t read(uint16_t id, uint8_t*, uint32_t) = 0;
+  // The direct ring is shared. Reading one link at a time would discard siblings.
+  virtual size_t readAny(uint16_t&, uint8_t*) { return 0; }
 };
 struct MatchConfig {
   std::string slug, version, pool, fingerprint, profile, dataDir, copyBuild;
+  std::optional<std::string> engineRelease; // absent = unknown, present but empty = invalid
   bool staging = false;
   bool agentTest = false;  // YOUGAME_AGENT_TEST=1 (agent_test.hpp): never online unless staging; not read from JSON
   enum class PeerFault { None, Drop, Silent };
@@ -43,8 +47,12 @@ struct MatchConfig {
   std::vector<Mode> modes;
   // Resolved for each Find. Keep the declaration intact for the next search.
   Mode selected{};
+  // Set only by the engine's opt-in call, never by a room or Find JSON.
+  std::string issuerName, issuerKey;
+  uint8_t maxMinor = 0;
+  bool omc1() const { return selected.players > 2 && !modes.empty() && issuerKey.size() == 32; }
   static MatchConfig read(const std::string& json, MatchConfig defaults);
-  bool validCounts() const;
+  const char* validationError() const;
   std::string roomTarget(const json::Value& invite) const;
 };
 // State and requests live on Loop. Snapshot methods take a mutex; frame/driver calls
@@ -82,6 +90,7 @@ public:
   int take(void* out, size_t cap);
   int status(char* out, size_t cap) const;
   int link(void* out);
+  int takeMesh(void* config, void* callbacks, unsigned char* minor);
   // Version 2: status changes, or the link and ticket together (1 status, 2 ready, 3 failed, 0 none).
   int next(std::string& phase, std::string& text, void* link, std::string& ticket, size_t max);
 private:
@@ -94,10 +103,35 @@ private:
   void begin();
   void ticket(bool renew = false);
   void seat();
+  void portSeats();
+  void updateSeatRequest();
+  bool guestSeats(const V&);
+  struct Delegation {
+    std::string player, signature, voucher; // raw bytes
+    uint64_t expiry = 0;
+    bool verified(const std::string& profile, const std::string& pub, uint8_t index) const;
+  };
+  std::vector<Delegation> localSeats_;
+  int64_t guestSkew_ = 0; // seconds ahead of the local clock for this Find
   void findKey();
   void connect(const std::string& room);
   void frame(const V&, bool held = false);
   void players(const V&);
+  struct Mesh;
+  std::shared_ptr<Mesh> mesh_, readyMesh_;
+  std::string offerDigest_, offerRoster_, offerPolicy_, roomRelay_;
+  std::vector<std::string> offerPeers_;
+  V roomPlayers_;
+  bool meshOffer(const V&);
+  std::string meshAccept(const std::string&) const;
+  bool meshCommit(const V&);
+  void meshFrame(const V&, const std::string&);
+  void meshOpen();
+  void meshTick();
+  void meshAbort(bool admission);
+  void meshEnd();
+  bool meshDone(bool closing);
+  bool meshClosed(int64_t id);
   void preparing(const V&);
   void stopPreparing(bool show);
   void peer(const V&);
@@ -121,6 +155,7 @@ private:
   std::string refusal(const std::string& type,const V& answer); // words(answer); logs a request the app doesn't know
   void sweepReceipts(bool ending);
   void show(const std::string& phase, const std::string& text, const std::string& error = "");
+  std::string matchEquiv(const V* go = nullptr) const;
   std::string ticketBytes() const;
   Loop& loop_; Platform& platform_; MatchConfig config_, active_; Send write_; Channel channelOpen_;
   std::map<int64_t, Pending> pending_;
@@ -151,7 +186,7 @@ private:
   std::shared_ptr<MatchChannel> channel_;
   std::string channelHandles_;
   std::shared_ptr<Link> current_;
-  std::weak_ptr<Link> given_;
+  std::weak_ptr<void> given_;
   mutable std::mutex snapshot_;
   std::string status_ = "{\"phase\":\"idle\",\"text\":\"\"}", output_;
   bool failed_ = false, handed_ = false, receiptSeen_ = false, taken_ = false;

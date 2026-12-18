@@ -2,6 +2,7 @@
 #include <fstream>
 #include <map>
 #include "player_key.hpp"
+#include "omc_sign.hpp"
 using namespace ygonline;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 struct Clock : Loop { int64_t at = 0; int64_t now() const override { return at; } };
@@ -107,5 +108,25 @@ int main() {
   const auto test = testSeat(keys, 'a');
   CHECK(test != guest && test != account && testSeat(second, 'a') == test);
   CHECK(testSeat(keys, 'b') != test && fetches == calls);
+  // The same guest controller retains its own key, and signs its actual local index.
+  auto extra=request;
+  extra.object.emplace_back("seat",*json::parse("1"));
+  keys.seat("toy",extra,"",offline,done);
+  out=json::parseLoose(answer.result);
+  CHECK(answer.ok && out->str("player")!=guest && !out->get("voucher"));
+  const auto decode=[](const std::string& hex){
+    std::string bytes;
+    for(size_t i=0;i<hex.size();i+=2) bytes+=char(std::stoi(hex.substr(i,2),nullptr,16));
+    return bytes;
+  };
+  const auto pk=decode(*out->str("player")), sig=decode(*out->str("delegation"));
+  for (int i=0;i<2;i++) {
+    const auto bytes=omcDelegationBytes(*request.str("profile"),decode(*request.str("session")),i,*out->integer("notAfter",0,INT64_MAX));
+    CHECK((crypto_ed25519_check((const uint8_t*)sig.data(),(const uint8_t*)pk.data(),(const uint8_t*)bytes.data(),bytes.size())==0)==(i==1));
+  }
+  second.seat("toy",extra,"",offline,done);
+  CHECK(json::parseLoose(answer.result)->str("player")==out->str("player"));
+  extra.object.back().second=*json::parse("8");
+  CHECK(!PlayerKeys::valid(extra));
   std::puts("player key: ok");
 }

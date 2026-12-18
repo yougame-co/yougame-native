@@ -77,9 +77,10 @@ void appStaging() {
 
   env("YOUGAME_STAGING","1");
   stagingLogs=0;
-  nativeFile=R"({"staging":false})";
-  auto s=ensure();
+  nativeFile=R"({"staging":false,"engine_release":"0.9.47"})";
+  auto s=ensure(-1,R"({"omc_engine_release":"0.9.48"})");
   assert(s && s->config.staging && s->routed.staging && stagingLogs==1);
+  assert(s->config.engineRelease=="0.9.47" && s->routed.engineRelease=="0.9.48");
   close(nullptr);
   nativeFile="{}";
 
@@ -200,6 +201,9 @@ void unknownMode() {
   assert(next(&ev,out)==YG_MATCH_FAILED && std::string(ev.text).find("queue")!=std::string::npos);
   find("queue",R"({"seats":0})"); s->loop.turn();
   assert(!s->client && s->outgoing.empty() && next(&ev,out)==YG_MATCH_FAILED);
+  find("queue",R"({"omc_engine_release":false})"); s->loop.turn();
+  assert(!s->client && s->outgoing.empty() && next(&ev,out)==YG_MATCH_FAILED);
+  assert(std::string(ev.text).find("omc_engine_release")!=std::string::npos);
   // The known modes would start the real client (yg_init's thread, the app's local channel), so
   // check the gate itself rather than a live start.
   assert(knownMode(YG_MATCH_MODE_QUEUE) && knownMode(YG_MATCH_MODE_FRIEND) && knownMode(YG_MATCH_MODE_ROOM));

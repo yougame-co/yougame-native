@@ -64,7 +64,7 @@ else()
     list(APPEND online_system "-framework CoreFoundation" "-framework Security")
   endif()
 endif()
-add_library(yougame_online SHARED src/receipts.cpp src/online.cpp src/match.cpp src/match_link.cpp src/player_key.cpp src/host.cpp src/rooms.cpp src/together.cpp src/links.cpp src/replays.cpp ${online_platform}
+add_library(yougame_online SHARED src/receipts.cpp src/online.cpp src/match.cpp src/mesh.cpp src/match_link.cpp src/player_key.cpp src/host.cpp src/site_calls.cpp src/pool.cpp src/rooms.cpp src/together.cpp src/links.cpp src/replays.cpp ${online_platform}
   "${online_link}/main.cpp" "${online_link}/channel.cpp" "${online_link}/netinfo.cpp"
   "${online_link}/wire.cpp" "${online_link}/policy.cpp" "${online_link}/json.cpp"
   "${online_link}/random.cpp")
@@ -114,7 +114,7 @@ endif()
 
 option(YGONLINE_WIN_SMOKE "Build the Windows online smoke program" OFF)
 if(WIN32 AND YGONLINE_WIN_SMOKE)
-  add_executable(win_smoke tests/win_smoke.cpp src/win.cpp src/replays.cpp src/player_key.cpp src/match.cpp src/match_link.cpp
+  add_executable(win_smoke tests/win_smoke.cpp src/win.cpp src/replays.cpp src/player_key.cpp src/match.cpp src/mesh.cpp src/match_link.cpp
     "${online_link}/main.cpp" "${online_link}/channel.cpp" "${online_link}/netinfo.cpp"
     "${online_link}/wire.cpp" "${online_link}/policy.cpp" "${online_link}/json.cpp"
     "${online_link}/random.cpp")
@@ -134,7 +134,7 @@ endif()
 option(YGONLINE_POSIX_SMOKE "Build the macOS and Linux smoke program (the library then keeps secrets in files)" OFF)
 if(NOT WIN32 AND YGONLINE_POSIX_SMOKE)
   # match.cpp holds Platform's file defaults (listFiles, readFile, removeFile) that posix.cpp's vtable needs.
-  add_executable(posix_smoke tests/posix_smoke.cpp src/posix.cpp src/match.cpp src/match_link.cpp src/replays.cpp src/player_key.cpp
+  add_executable(posix_smoke tests/posix_smoke.cpp src/posix.cpp src/match.cpp src/mesh.cpp src/match_link.cpp src/replays.cpp src/player_key.cpp
     "${online_link}/main.cpp" "${online_link}/channel.cpp" "${online_link}/netinfo.cpp"
     "${online_link}/wire.cpp" "${online_link}/policy.cpp" "${online_link}/json.cpp"
     "${online_link}/random.cpp")

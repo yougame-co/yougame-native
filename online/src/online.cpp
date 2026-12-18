@@ -32,10 +32,12 @@ static char* match_getenv(const char* name) {
 #include "agent_test.hpp"
 #include "host.hpp"
 #include "match.hpp"
+#include "pool.hpp"
 #include "monocypher-ed25519.h"
 #include "test_fault.hpp"
 #include "win.hpp"
 
+struct yg_pool { std::shared_ptr<ygonline::Pool> client; };
 namespace {
 using namespace ygonline;
 using Say = void (*)(void*, const char*, size_t);
@@ -49,6 +51,7 @@ std::atomic<bool> apiEnabled{false}; // set once a game calls yougame_online_mat
 using ToApp = int (*)(void*, const char*, size_t);
 std::mutex relayLock;
 ToApp relayOut=nullptr; void* relayTo=nullptr;
+int relayStaging=-1; // guarded by relayLock, same setting the game passes to host.open
 bool relayEver=false;   // once relayed, a detached relay never falls back to the library's own client
 std::string relayHello; // the result of the app's answer to the game's own hello (it carries netBroker)
 bool relayUp() { std::lock_guard lock(relayLock); return relayOut!=nullptr; }
@@ -83,6 +86,39 @@ struct Session {
   bool client=false, connected=false, relayed=false;
   std::deque<std::string> outgoing;
 
+  // A disjoint part of the private relay range. Pool calls must survive
+  // cancellation of a simultaneous Find, and never become game SDK replies.
+  int64_t poolId=2*PRIVATE_ID;
+  std::map<int64_t,Answered> poolPending;
+  void poolAnswer(int64_t id,Answer a) {
+    auto it=poolPending.find(id);
+    if (it==poolPending.end()) return;
+    auto done=std::move(it->second);
+    poolPending.erase(it);
+    done(std::move(a));
+  }
+  void poolCall(const std::string& game, bool app, const json::Value& m, std::shared_ptr<const OmcSession> guest, Answered done) {
+    const auto down=Answer::bad("unavailable","The pool connection closed. Reopen the game.");
+    if (closing || app!=relayUp()) return done(down);
+    if (!routed.staging || (!config.slug.empty() && config.slug!=game))
+      return done(Answer::bad("wrong_game","This pool needs its staging game. Open the registered listing on staging."));
+    if (!app) return host->poolCall(game,m,std::move(guest),std::move(done));
+    if (guest) return done(down); // session secrets never go through the app
+    const auto id=++poolId;
+    Object out;
+    out.num("id",id);
+    for (const auto& [key,value]:m.object) out.raw(key,dump(value));
+    const auto line="yg "+out.text();
+    poolPending.emplace(id,std::move(done));
+    {
+      std::lock_guard guard(relayLock);
+      if (relayOut && relayOut(relayTo,line.data(),line.size())==0) {
+        loop.after(15000,[this,id,down]{poolAnswer(id,down);});
+        return;
+      }
+    }
+    poolAnswer(id,down);
+  }
   bool resolveStaging(bool requested) {
     if (appStaging && !requested && !stagingLogged) {
       stagingLogged=true;
@@ -425,6 +461,11 @@ void heard(void*,const char* line,size_t len) {
       if (const auto* g=r?r->get("game"):nullptr; g && (s->config.slug.empty() || s->config.version.empty()))
         s->learn(*g,"slug");
       if (!app && Host::concerns(text)) s->host->heard(text);
+      if (app) if (auto id=v.integer("re",2*PRIVATE_ID,9007199254740991LL)) {
+        s->poolAnswer(*id,v.flag("ok")==true && r ? Answer::good(dump(*r)) :
+          Answer::bad(v.str("code").value_or("unavailable"),"The app refused the pool request. Restart the game."));
+        return;
+      }
       if (!apiEnabled) return;
       if (app) {
         if (auto re=v.integer("re",PRIVATE_ID,9007199254740991LL)) {
@@ -442,7 +483,7 @@ void heard(void*,const char* line,size_t len) {
       if (join || (!invite.empty() && s->match->claimHelloRoom())) {
         const auto target=s->config.roomTarget(join?*v.get("push"):*r);
         auto active=s->readConfig(target);
-        if (active.validCounts()) s->initClient(active);
+        if (!active.validationError()) s->initClient(active);
         if (join) s->match->line(text);
         else s->match->find("room",target,std::move(active));
       } else if (const auto* p=v.get("push"); p && ((app && s->relayed) || p->str("type")=="roomPreparing"))
@@ -451,12 +492,12 @@ void heard(void*,const char* line,size_t len) {
   } catch (...) {}
 }
 int connects(void*,const char* line,size_t len) { const auto s=get(); return s && localRequest(line,len,s->own); }
-int relay(void*,int,ToApp toApp,void* to) {
+int relay(void*,int staging,ToApp toApp,void* to) {
   // Stdio has no host.close callback. Run the same bounded FIFO shutdown
   // before detaching, without taking relayLock while waiting for the worker.
   if (!toApp) close(nullptr);
   { std::lock_guard lock(relayLock); relayOut=toApp; relayTo=toApp?to:nullptr;
-    if (toApp) { relayEver=true; relayHello.clear(); }
+    if (toApp) { relayStaging=staging; relayEver=true; relayHello.clear(); }
   }
   if (toApp) if (auto s=get()) s->loop.post([s] { s->host->appStarted(); });
   return 1;
@@ -473,7 +514,7 @@ void find(const char* mode,const char* target) {
     const bool known=knownMode(m);
     s->loop.post([s,mode=m,options,known]{
       auto active=s->readConfig(options);
-      if (known && active.validCounts()) s->initClient(active,mode=="queue" && active.guest);
+      if (known && !active.validationError()) s->initClient(active,mode=="queue" && active.guest);
       s->match->find(mode,options,std::move(active));
     });
   } catch (...) {}
@@ -513,8 +554,64 @@ int next(yg_match_event* ev,void* linkOut) {
     return ev->kind=kind;
   } catch (...) { return YG_MATCH_NOTHING; }
 }
+int enableOmc1(const char* name,const unsigned char* key,unsigned char minor) {
+  try {
+    const std::string issuer=name?name:"";
+    if (key && (issuer.empty() || issuer.size()>64)) return 0;
+    auto s=ensure(-1,"{}");
+    if (!s || s->closing) return 0;
+    std::string bytes=key?std::string(reinterpret_cast<const char*>(key),32):"";
+    s->loop.post([s,issuer,bytes,minor]{
+      s->config.issuerName=issuer; s->config.issuerKey=bytes; s->config.maxMinor=minor;
+      s->match->configure(s->config);
+    });
+    return 1;
+  } catch (...) { return 0; }
+}
+int takeOmc1(void* config,void* callbacks,unsigned char* minor) {
+  try { auto s=get(); return s?s->match->takeMesh(config,callbacks,minor):0; }
+  catch (...) { return -1; }
+}
+yg_pool* poolOpen(const yg_pool_config* c,char* error) {
+  if (error) copyText(error,256,"Couldn't open the pool. Check the game settings.");
+  if (!c || !c->game) return nullptr;
+  try {
+    bool app;
+    int staging;
+    {
+      std::lock_guard lock(relayLock);
+      app=relayOut!=nullptr;
+      staging=app ? relayStaging : -1;
+      if (relayEver && !app) return nullptr;
+    }
+    auto s=ensure(staging);
+    if (!s || s->closing) return nullptr;
+    auto config=*c;
+    if (app) config.guest=0; // the app always mints its own admission
+    auto send=[weak=std::weak_ptr<Session>(s),game=std::string(c->game),app](
+        json::Value m,std::shared_ptr<const OmcSession> guest,Answered done) {
+      auto session=weak.lock();
+      if (!session || session->closing) return done(Answer::bad("closed","The game closed. Start it again."));
+      session->loop.post([session,game,app,m=std::move(m),guest=std::move(guest),done=std::move(done)]{
+        session->poolCall(game,app,m,guest,done);
+      });
+    };
+    auto client=Pool::open(config,std::move(send),error);
+    return client ? new yg_pool{std::move(client)} : nullptr;
+  } catch (...) { return nullptr; }
+}
+int poolSubmit(yg_pool* p,const yg_pool_request* r) {
+  try { return p && r && p->client->submit(*r); } catch (...) { return 0; }
+}
+int poolRead(yg_pool* p,yg_pool_event* e) {
+  try { return p && e && p->client->read(*e); } catch (...) { return 0; }
+}
+int poolRegistered(yg_pool* p,int status,const char* response,char* error) {
+  try { return p && p->client->registered(status,response,error); } catch (...) { return 0; }
+}
+const yg_pool_api POOL={poolOpen,poolSubmit,poolRead,[](yg_pool* p){delete p;},poolRegistered};
 const yg_host HOST={nullptr,open,write,close,heard,connects,relay};
-const yg_match_api MATCH={find,cancel,take,link,status,receipt,matchOver,next,hold};
+const yg_match_api MATCH={find,cancel,take,link,status,receipt,matchOver,next,hold,enableOmc1,takeOmc1};
 }
 #ifdef _WIN32
 #define YG_EXPORT __declspec(dllexport)
@@ -536,4 +633,6 @@ extern "C" YG_EXPORT void yougame_online_replay_root(const char* path) {
 extern "C" YG_EXPORT const yg_host* yougame_online_host(int version) { return version>=1 && version<=3?&HOST:nullptr; }
 // A shared library's marker that Find waits for the app to name the game (match.cpp logs the same token).
 extern "C" YG_EXPORT const char yougame_online_find_waits_for_app[]="yougame_online_find_waits_for_app";
-extern "C" YG_EXPORT const yg_match_api* yougame_online_match(int version) { if (version<1 || version>3) return nullptr; apiEnabled=true; return &MATCH; }
+extern "C" YG_EXPORT const yg_match_api* yougame_online_match(int version) { if (version<1 || version>4) return nullptr; apiEnabled=true; return &MATCH; }
+
+extern "C" YG_EXPORT const yg_pool_api* yougame_online_pool(int version) { return version==1?&POOL:nullptr; }

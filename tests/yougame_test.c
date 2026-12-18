@@ -1342,6 +1342,12 @@ static const char replay_meta[] =
   "{\"id\":\"r\",\"match\":true,\"format\":\"omr\",\"build\":{\"id\":\"old\","
   "\"sha256\":\"abc\",\"netplay_key\":\"v2\"},\"engine_release\":\"yg5\",\"receipt\":\"result\",\"size\":257}";
 static int replay_fired;
+static int open_lobby_fired;
+static void on_open_lobby(void *user) {
+  CHECK(user == &chat_fired);
+  ++open_lobby_fired;
+}
+
 static void on_replay_request(void *user, const char *request) {
   CHECK(user == &chat_fired && yg__g.in_update);
   CHECK_STR(request, replay_meta);
@@ -1361,6 +1367,7 @@ static void test_typed_calls(void) {
   c.on_chat_message = on_chat_message;
   c.on_tournament_checkin = on_tournament_checkin;
   c.on_replay_request = on_replay_request;
+  c.on_open_lobby = on_open_lobby;
   stdio_open();
   CHECK(yg_init(&c) == 0);
   CHECK(peer_line(&app, line, sizeof line, 2000));
@@ -1368,7 +1375,7 @@ static void test_typed_calls(void) {
   pump_ms(100);
   CHECK(yg_ready());
 
-  CHECK_HAS(line, "\"caps\":[\"replays\"]");
+  CHECK_HAS(line, "\"caps\":[\"replays\",\"openLobby\"]");
   typed_answer(&r, yg_profile_get(NULL, on_result, &r), "profileGet", "", "{}");
   typed_answer(&r, yg_profile_get("bo", on_result, &r), "profileGet", ",\"username\":\"bo\"", "{}");
   typed_answer(&r, yg_players_block("bo", on_result, &r), "playerBlock", ",\"username\":\"bo\"", "{}");
@@ -1388,6 +1395,12 @@ static void test_typed_calls(void) {
   pump_ms(100);
   CHECK(notification_fired == 1);
   CHECK_STR(last_push_type, "notification");
+  peer_send(&app, "yg {\"push\":{\"type\":\"openLobby\",\"friendsOnly\":false}}\n");
+  peer_send(&app, "yg {\"push\":{\"type\":\"openLobby\",\"friendsOnly\":true}}\n");
+  CHECK(open_lobby_fired == 0);
+  pump_ms(100);
+  CHECK(open_lobby_fired == 1);
+  CHECK_STR(last_push_type, "openLobby");
   typed_answer(&r, yg_invites_list(on_result, &r), "invitesList", "", "{}");
   typed_answer(&r, yg_invites_accept("i", on_result, &r), "invitesAccept", ",\"invite\":\"i\"", "{}");
   typed_answer(&r, yg_invites_decline("i", on_result, &r), "invitesDecline", ",\"invite\":\"i\"", "{}");

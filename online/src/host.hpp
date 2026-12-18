@@ -1,7 +1,8 @@
 // What a game started on its own hears when no YouGame app is open (with it open, only the net*/direct* requests and
 // matchReceipt come here): hello, signIn, signOut, playerSeat, matchReceipt, mpTicket and
-// together and the net*/direct* requests, answered as the app's local channel answers them (desktop/src/local-channel.ts).
+// the game-facing site calls (site_calls.cpp), together and the net*/direct* requests, answered as the app's local channel answers them (desktop/src/local-channel.ts).
 #pragma once
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -28,7 +29,10 @@ public:
   static bool concerns(const std::string& line);
   void heard(const std::string& line);
   void end(std::function<void()> done = {});  // `done`: the sign-in is kept safely, the loop may stop
-  void appStarted() { appStarted_ = true; replays_.stop(); }
+  void appStarted() { appStarted_ = true; stopFeeds(); replays_.stop(); }
+  // Internal pool client only. Not a general game-controlled HTTP call.
+  void poolCall(const std::string& game, const json::Value& request,
+                std::shared_ptr<const OmcSession> guest, Answered done);
   void matchOver() { replays_.matchOver(); }
   bool replayResult(const std::string& bytes);
   bool agentTest = false;  // YOUGAME_AGENT_TEST=1 (agent_test.hpp): tickets say so, so production can refuse the seat
@@ -42,6 +46,25 @@ private:
   std::string hello() const;
   void http(HttpRequest request, std::function<void(HttpReply)> done);
   uint64_t after(int64_t ms, Loop::Task task);
+
+  static const Answer SIGNED_OUT;
+  using SiteDone = std::function<void(Answer, int)>;
+  static std::string encode(const std::string& value);
+  void siteRequest(HttpRequest request, bool fresh, SiteDone done);
+  void siteCall(const json::Value& message, SiteDone done, bool poll = false);
+  std::set<std::pair<int64_t, std::string>> deciding_;
+  struct Feed {
+    uint64_t timer = 0;
+    int64_t started = 0, chatFrom = 0;
+    std::string cursor;
+    std::deque<std::string> heard;
+    bool first(const std::string& id);
+  };
+  std::map<std::string, Feed> feeds_;
+  uint64_t feedGeneration_ = 0;
+  void stopFeeds();
+  void follow(const std::string& call, const json::Value& page, bool poll, int retry);
+  bool stopped_ = false;
 
   void load();
   void save();
@@ -86,10 +109,11 @@ private:
   void receiptsLater(int64_t delay);
   void drainReceipts();
   void ticket(const json::Value& message, int tries, bool fresh, std::function<void(Answer, int)> done);
-  void omcQueue(const json::Value& message, Answered done);
+  void omcQueue(const json::Value& message, Answered done, std::shared_ptr<const OmcSession> session = {});
   struct OmcAsk;  // a guest search's pool and seat fields (host.cpp)
-  void omcSeat(std::shared_ptr<const OmcSession> session, std::shared_ptr<const OmcAsk> ask, bool again, Answered done);
-  void omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<const OmcAsk> ask, std::string body, bool again, Answered done);
+  void omcSeat(std::shared_ptr<const OmcSession> session, std::shared_ptr<OmcAsk> ask, bool again, Answered done,
+               size_t index = 0, std::string rows = {});
+  void omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<OmcAsk> ask, std::string body, bool again, Answered done);
 
   Loop& loop_;
   Platform& platform_;
@@ -101,7 +125,7 @@ private:
   Replays replays_;
   bool appStarted_ = false;
 
-  std::string slug_, clientId_, buildId_, anonymousId_;
+  std::string slug_, clientId_, buildId_, branchId_, anonymousId_;
   std::string programSha_;  // this program's SHA-256 (64 lower-case hex), read once by build()
   std::string version_;  // the first hello's version ("" when it sent none we can pass on)
   bool testBuild_ = false;

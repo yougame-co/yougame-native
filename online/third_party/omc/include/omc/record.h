@@ -83,6 +83,7 @@ int omc_record_result(const omc_record*, omc_result* out);
 /* Save and load. omc_record_save allocates *out; free it with omc_free. */
 int omc_record_save(const omc_record*, uint8_t** out, size_t* len);
 omc_record* omc_record_load(const void* data, size_t len);
+/* Atomic create. An existing path is left intact and returns nonzero. */
 int omc_record_save_file(const omc_record*, const char* path);
 omc_record* omc_record_load_file(const char* path);
 void omc_free(void*);

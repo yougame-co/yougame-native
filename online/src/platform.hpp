@@ -31,6 +31,7 @@ struct HttpReply {
   int status = 0;  // 0: no answer (offline, refused, timed out)
   std::string body;
   int retryAfter = 0;  // seconds, when the server says
+  std::string poolNext{};  // signed pagination cursor for GET /pool/entries
 };
 
 struct WsHandlers {
