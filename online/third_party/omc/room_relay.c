@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "omc/room_relay.h"
+#include "omc/mesh.h"
 
 enum {
   PACKET_MAX = OMC_PACKET, /* the most an omc_link carries */
@@ -181,6 +182,8 @@ static void link_done(void* ctx) {
 struct omc_room_relay {
   omc_room_host host;
   int up, room_relay, peer_relay, peer_left_said, failed_send_said;
+  int mesh;
+  uint8_t local_id, remote_id;
   char peer[ID_MAX + 1];
   char said_relay[ID_MAX + 1]; /* a capability that came before its sender was the peer */
   const char* fail;
@@ -269,7 +272,7 @@ static int text(const char* vb, const char* ve, char* out, size_t cap) {
       c = *vb == 'n' ? '\n' : *vb == 't' ? '\t' : *vb == 'r' ? '\r' : *vb == '"' || *vb == '\\' || *vb == '/' ? *vb : 0;
       if (!c) return -1; /* \u and friends: never in an id, a kind or base64 */
     }
-    if (n + 1 >= cap) return -1;
+    if (!c || n + 1 >= cap) return -1;
     out[n++] = c;
   }
   out[n] = 0;
@@ -461,6 +464,7 @@ static void arrived(omc_room_relay* r, const char* d, size_t n) {
   uint8_t b[PACKET_MAX];
   const size_t len = b64_decode(d, n, b);
   if (!len) return;
+  if (r->mesh && (len < 34 || memcmp(b, "OMC1", 4) || b[24] != r->remote_id || b[25] != r->local_id)) return;
   lock(&p->m);
   if (p->closed) {
     unlock(&p->m);
@@ -556,4 +560,172 @@ void omc_rr_end(omc_room_relay* r) {
   r->peer[0] = r->said_relay[0] = 0;
   r->peer_relay = r->peer_left_said = 0;
   r->fail = NULL;
+}
+
+/* Keep the existing room-thread queues and link lifetimes, one per relayed
+ * pair. The match side owns only links and never dereferences the room. */
+struct omc_room_mesh_v4 {
+  uint8_t local, n;
+  int started;
+  char ids[OMC_MAX_PEERS][ID_MAX + 1];
+  omc_room_relay* pair[OMC_MAX_PEERS];
+};
+
+typedef struct {
+  uint8_t local, n, next, path[OMC_MAX_PEERS];
+  omc_link link[OMC_MAX_PEERS];
+} room_links;
+
+static void room_send(void* ctx, uint8_t to, const void* packet, size_t len) {
+  room_links* l = ctx;
+  const uint8_t* b = packet;
+  if (to >= l->n || to == l->local || !b || len < 34 || len > PACKET_MAX ||
+      memcmp(b, "OMC1", 4) || b[24] != l->local || b[25] != to) return;
+  l->link[to].send(l->link[to].ctx, b, len);
+}
+
+static size_t room_read(void* ctx, uint8_t* from, uint8_t* path, void* packet, size_t cap) {
+  room_links* l = ctx;
+  uint8_t b[PACKET_MAX];
+  int tried;
+  if (!packet || !from || !path) return 0;
+  for (tried = 0; tried < l->n; tried++) {
+    uint8_t i = l->next;
+    size_t n;
+    l->next = (uint8_t)((i + 1) % l->n);
+    if (i == l->local) continue;
+    n = l->link[i].read(l->link[i].ctx, b, 0);
+    if (n < 34 || n > cap || n > PACKET_MAX || memcmp(b, "OMC1", 4) || b[24] != i || b[25] != l->local) continue;
+    memcpy(packet, b, n);
+    *from = i, *path = l->path[i];
+    return n;
+  }
+  return 0;
+}
+
+static void room_done(void* ctx) {
+  room_links* l = ctx;
+  int i;
+  for (i = 0; i < l->n; i++)
+    if (l->link[i].done) l->link[i].done(l->link[i].ctx);
+  free(l);
+}
+
+void omc_room_mesh_free_v4(omc_room_mesh_v4* r) {
+  int i;
+  if (!r) return;
+  for (i = 0; i < r->n; i++) omc_rr_free(r->pair[i]);
+  free(r);
+}
+
+omc_room_mesh_v4* omc_room_mesh_new_v4(const omc_room_host* host, uint8_t local, uint8_t n,
+                                        const char* const ids[]) {
+  omc_room_mesh_v4* r;
+  int i, j;
+  if (!ids || n < 2 || n > OMC_MAX_PEERS || local >= n) return NULL;
+  for (i = 0; i < n; i++) {
+    if (!ids[i] || !*ids[i] || strlen(ids[i]) > ID_MAX) return NULL;
+    for (j = 0; j < i; j++) if (!strcmp(ids[j], ids[i])) return NULL;
+  }
+  r = calloc(1, sizeof *r);
+  if (!r) return NULL;
+  r->local = local, r->n = n;
+  for (i = 0; i < n; i++) {
+    omc_room_relay* p;
+    strcpy(r->ids[i], ids[i]);
+    if (i == local) continue;
+    if (!(p = r->pair[i] = omc_rr_new(host))) {
+      omc_room_mesh_free_v4(r);
+      return NULL;
+    }
+    p->mesh = 1, p->local_id = local, p->remote_id = (uint8_t)i;
+    omc_rr_peer(p, ids[i]);
+  }
+  return r;
+}
+
+void omc_room_mesh_socket_v4(omc_room_mesh_v4* r, int up) {
+  int i;
+  for (i = 0; i < r->n; i++) if (r->pair[i]) {
+    omc_rr_socket(r->pair[i], up);
+    if (!up) r->pair[i]->peer_relay = 0;
+  }
+}
+
+int omc_room_mesh_can_relay_v4(const omc_room_mesh_v4* r, uint8_t peer) {
+  return r && peer < r->n && r->pair[peer] && omc_rr_can_relay(r->pair[peer]);
+}
+
+int omc_room_mesh_frame_v4(omc_room_mesh_v4* r, const char* frame, size_t len) {
+  char t[16], id[ID_MAX + 1];
+  const char *e, *v, *end;
+  int i, result = OMC_RR_HOST;
+  if (!r || !frame) return result;
+  e = frame + len;
+  if (key_text(frame, e, "t", t, sizeof t) < 0) return result;
+  if (!strcmp(t, "omc") || !strcmp(t, "msg")) {
+    if (!strcmp(t, "msg")) {
+      char k[16];
+      if (!find(frame, e, "d", &v, &end) || key_text(v, end, "k", k, sizeof k) < 0 ||
+          strcmp(k, "relay")) return OMC_RR_HOST;
+      /* Some rooms broadcast msg. Never apply a capability for another pair. */
+      if (key_text(v, end, "to", id, sizeof id) < 0 || strcmp(id, r->ids[r->local])) return OMC_RR_TAKEN;
+    }
+    if (key_text(frame, e, "from", id, sizeof id) > 0)
+      for (i = 0; i < r->n; i++)
+        if (r->pair[i] && !strcmp(id, r->ids[i])) return omc_rr_frame(r->pair[i], frame, len);
+    return OMC_RR_TAKEN;
+  }
+  for (i = 0; i < r->n; i++) {
+    omc_room_relay* p = r->pair[i];
+    if (!p) continue;
+    if (omc_rr_frame(p, frame, len) == OMC_RR_PEER_LEFT) result = OMC_RR_PEER_LEFT;
+    if (!strcmp(t, "welcome") && p->room_relay) {
+      char to[6 * ID_MAX + 3];
+      quote(to, p->peer);
+      snprintf(p->frame, sizeof p->frame, "{\"t\":\"msg\",\"d\":{\"k\":\"relay\",\"v\":\"1\",\"to\":%s}}", to);
+      send_text(p, p->frame);
+    }
+  }
+  return result;
+}
+
+int omc_room_mesh_start_v4(omc_room_mesh_v4* r, const omc_link_choice_v4 c[], omc_callbacks_v4* cb) {
+  room_links* l;
+  int i;
+  if (!r || r->started || !c || !cb || cb->struct_size != sizeof *cb) return -1;
+  for (i = 0; i < r->n; i++) if (r->pair[i]) {
+    if ((c[i].mine != OMC_RR_YES && c[i].mine != OMC_RR_NO) ||
+        (c[i].theirs != OMC_RR_YES && c[i].theirs != OMC_RR_NO)) return -1;
+    if (c[i].mine && c[i].theirs) {
+      if (!c[i].direct.send || !c[i].direct.read) return -1;
+    } else if (!omc_rr_can_relay(r->pair[i])) return -1;
+  }
+  l = calloc(1, sizeof *l);
+  if (!l) return -1;
+  l->local = r->local, l->n = r->n;
+  for (i = 0; i < r->n; i++) if (r->pair[i]) {
+    int relay = omc_rr_start(r->pair[i], c[i].mine, c[i].theirs, c[i].link_close, &l->link[i]);
+    if (relay < 0) {
+      /* Release only the pipes acquired here. Direct links still belong to the caller. */
+      int j;
+      for (j = 0; j < i; j++) if (l->path[j] == OMC_PATH_RELAY) {
+        link_done(l->link[j].ctx);
+        pipe_release(r->pair[j]->pipe);
+        r->pair[j]->pipe = NULL;
+      }
+      free(l);
+      return -1;
+    }
+    if (!relay) l->link[i] = c[i].direct;
+    l->path[i] = relay ? OMC_PATH_RELAY : OMC_PATH_DIRECT;
+  }
+  r->started = 1;
+  cb->ctx = l, cb->send = room_send, cb->read = room_read, cb->done = room_done;
+  return 0;
+}
+
+void omc_room_mesh_pump_v4(omc_room_mesh_v4* r) {
+  int i;
+  for (i = 0; i < r->n; i++) if (r->pair[i]) omc_rr_pump(r->pair[i]);
 }

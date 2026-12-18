@@ -11,6 +11,7 @@
 
 #include "omc/identity.h"
 #include "omc/record.h"
+#include "omc/slack.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -140,11 +141,26 @@ size_t omc_sizeof_stats(void);
 omc_session* omc_session_new(const omc_config*); /* copies everything. NULL: a setting is refused */
 void omc_session_free(omc_session*);
 
+/* Sized opt-in for OMC0. Set both struct_size fields to sizeof their own
+ * struct. A configured engine release takes precedence over the legacy
+ * binary offer (both use HELLO field 10). See docs/SUGGEST.md. */
+typedef struct {
+  uint32_t struct_size;
+  omc_config base;
+  uint32_t suggest; /* 0 or 1 */
+  /* 1 for a host already trimming its frame rate from frames_ahead.
+   * Keep Orca's two-frame emergency wait. Mutually exclusive with base.pacing. */
+  uint32_t external_pacing;
+} omc_config_omc0_v4;
+size_t omc_sizeof_config_omc0_v4(void);
+omc_session* omc_session_new_omc0_v4(const omc_config_omc0_v4*);
+
 /* Say what you can play, before the first omc_update. `fingerprint`: 32 bytes. */
 int omc_offer_mode(omc_session*, const char* mode, const uint8_t* fingerprint);
 
 /* Give it every packet that arrives. `now_us`: any clock that only goes forward. Returns 1 when the
- * packet authenticated. Reordered packets can pass too. Use omc_udp_poll for address changes. */
+ * packet authenticated for routing. SUGGEST always returns 0. For queued packets
+ * pass their arrival stamp on the update clock. Use omc_udp_poll for address changes. */
 int omc_receive(omc_session*, const void* packet, size_t len, uint64_t now_us);
 
 /* Call once per frame, all the time: in menus and loading screens too. Returns what to do, in
@@ -271,6 +287,49 @@ typedef struct {
 #define OMC_RTT_KEPT 8
 /* Returns -1 for an unknown size without touching the output, otherwise 0. */
 int omc_get_stats(const omc_session*, omc_stats*);
+
+/* This match's arrival slack (omc/slack.h): for each of their inputs, how long before this side started its
+ * frame it arrived, measured from omc_receive's time (pass the time a packet arrived, not when it was
+ * read, for an honest number; the round trip and frames_ahead use that time too). */
+void omc_get_slack(const omc_session*, omc_slack*);
+
+/* ---- input suggestions (optional; both sides must offer them: omc_config_omc0_v4.suggest) ----
+ * Between frames, the local pad changed: what the next omc_add_input for a port will most likely get goes to the other
+ * side at once, in a SUGGEST packet, and it guesses with it until our real input arrives. Real inputs, checkpoints and
+ * results never change, so a match plays the same with or without them.
+ *
+ * From a pad sampler on another thread, without ever touching the session there: on the session's thread, after each
+ * omc_update, copy what a SUGGEST needs into a context (omc_suggest_prepare); on the sampler's, build packets from that
+ * copy alone (omc_suggest_build). Guard the context with your own lock; send the packets on the session's transport,
+ * one send at a time with the session's own sends. Use one context for the match or the single-thread API, never
+ * both. The context contains session key material. Clear it when done. clean must be safe on the sampler thread. */
+typedef struct {
+  int ok;               /* a match is playing and both sides offered suggestions */
+  uint32_t frame;       /* where the next omc_add_input lands: the next frame to run + the delay */
+  uint32_t num;         /* the newest suggestion number built (kept across prepares) */
+  uint32_t sent;        /* packets built (kept across prepares) */
+  uint8_t match, ports, host, ident;
+  uint8_t id[8], key[32];
+  uint16_t input_bytes;
+  void (*clean)(uint8_t* input);
+} omc_suggest_ctx;
+/* Session's thread. Keeps `num` and `sent`; zero the context once before the first call. */
+void omc_suggest_prepare(const omc_session*, omc_suggest_ctx*);
+/* Any thread; reads and writes only the context. One packet into `out` (cap: at least 1200 bytes): its length, or 0
+ * when there is nothing to send (no match playing, not offered by both, or not a port played here). */
+size_t omc_suggest_build(omc_suggest_ctx*, int port, const void* input, uint8_t* out, size_t cap);
+/* Both in one, for a game that suggests on the session's own thread. */
+size_t omc_suggest_packet(omc_session*, int port, const void* input, uint8_t* out, size_t cap);
+typedef struct {
+  int negotiated;    /* both sides offered them, for this match */
+  uint32_t sent;     /* built by omc_suggest_packet (prepare/build users: omc_suggest_ctx.sent) */
+  uint32_t received; /* theirs that arrived */
+  uint32_t used;     /* frames that first ran on a suggestion of theirs */
+  uint32_t helped;   /* of those, right where repeating their last input would have been wrong */
+  uint32_t hurt;     /* wrong where repeating would have been right */
+  uint32_t judge_off; /* times their suggestions were set aside for doing more harm than good */
+} omc_suggest_stats;
+void omc_get_suggest(const omc_session*, omc_suggest_stats*);
 
 /* A worker saves live evidence under $OMC_DATA_DIR/Matches (default per-user data).
  * omc_session_free drains outstanding writes.

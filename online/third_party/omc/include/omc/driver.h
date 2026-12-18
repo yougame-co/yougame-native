@@ -37,6 +37,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "omc/archive.h"
 #include "omc/record.h"
 #include "omc/session.h"
 #include "omc/udp.h" /* omc_link */
@@ -108,6 +109,9 @@ typedef struct {
   /* Optional continuous clock for paced updates and packets. Unlike frame_clock_us this
    * advances between frames and is independent of the replay budget. Default: omc_now_us. */
   uint64_t (*session_clock_us)(void* ctx);
+  /* Optional. Snapshot the current verified mode policy when opening a public session.
+   * Keep this pointer and callback context alive until free drains the evidence worker. */
+  const omc_archive* archive;
 } omc_drv_host;
 
 /* note() codes: "meeting", "connected", "their-pick", "loading", "playing", "slow", "over", "record",
@@ -195,6 +199,9 @@ int omc_drv_ticket(omc_drv*, const void* bytes, size_t len);
  * link->done once when the match no longer uses it (also when it never starts, and from omc_drv_free).
  * The link lives until done. */
 int omc_drv_link(omc_drv*, const omc_link*);
+/* The supplied monotonic clock covers link arrivals, session updates and
+ * timeouts even without pacing. Its context lives until link.done. */
+int omc_drv_link_clock(omc_drv*, const omc_link*, omc_clock clock);
 
 /* ---- starting a match by hand (a menu item); the launcher's start needs none of these ---- */
 int omc_drv_host_code(omc_drv*, char code[64]); /* a join code for a friend (OMC_CODE bytes); 0 = ok */

@@ -247,7 +247,8 @@ typedef struct yg_config {
    * Must outlive yg_shutdown(). */
   const yg_host *host;
   /* What the game asks the app for, said once at the start (stdio only; NULL or "": nothing): names
-   * split by spaces or commas, from sdk.md "Native builds" (`yg {"caps":[...]}`). "pads" hands the game
+   * split by spaces or commas, from sdk.md "Native builds" (`yg {"caps":[...]}`): a-z then a-z or 0-9, with an
+   * optional ":<number>" (e.g. "omc1:0"); a token that isn't one is left out with a log line. "pads" hands the game
    * the player's controllers (yg_pads_latest), "controls" runs them through the player's controller
    * settings and sends those too (yg_controls_latest), "rumble" lets the game rumble them. The app reads
    * only the first caps line of a run: leave this NULL if the game writes its own. */
@@ -4793,7 +4794,20 @@ size_t yg_controls_latest(char *out, size_t cap, uint64_t *seq) {
   return n;
 }
 
-/* yg_config.caps, as one `yg {"caps":[...]}` line: lowercase names or openLobby, at most 16. */
+/* yg_config.caps, as one `yg {"caps":[...]}` line, at most 16. A capability is openLobby or a lowercase name
+ * (a-z, then a-z or 0-9) with an optional ":<number>" (e.g. "omc1:0", omc's OMC1 with its highest minor).
+ * Each token is checked alone: one the app can't read is left out with a log line, and the rest still go. */
+static int yg__cap_ok(const char *t, size_t n) {
+  size_t i = 0;
+  if (n == 9 && !strncmp(t, "openLobby", 9)) return 1;
+  if (n == 0 || n > 24 || t[0] < 'a' || t[0] > 'z') return 0;
+  while (i < n && ((t[i] >= 'a' && t[i] <= 'z') || (t[i] >= '0' && t[i] <= '9'))) ++i;
+  if (i == n) return i <= 16;
+  if (i > 16 || t[i] != ':' || i + 1 == n || n - i - 1 > 3) return 0;
+  for (++i; i < n; ++i)
+    if (t[i] < '0' || t[i] > '9') return 0;
+  return 1;
+}
 static void yg__send_caps(void) {
   const char *c = yg__g.cfg.caps;
   yg__buf b = {NULL, 0, 0, 0};
@@ -4803,33 +4817,23 @@ static void yg__send_caps(void) {
   while (*c) {
     size_t n = 0;
     while (*c == ' ' || *c == ',') ++c;
-    if (!strncmp(c, "openLobby", 9)) n = 9;
-    else while (c[n] >= 'a' && c[n] <= 'z') ++n;
-    if (!n) {
-      if (*c) {
-        yg__post(YG__EV_LOG, 0, YG_LOG_WARN, NULL, "YouGame: yg_config.caps holds something other than names (a-z): not sent");
-        yg__buf_free(&b);
-        return;
-      }
-      break;
+    if (!*c) break;
+    while (c[n] && c[n] != ' ' && c[n] != ',') ++n;
+    if (!yg__cap_ok(c, n)) {
+      yg__post(YG__EV_LOG, 0, YG_LOG_WARN, NULL, "YouGame: yg_config.caps has a token that isn't a capability name (a-z, 0-9, optional :number): left out");
+    } else if (count == 16) {
+      yg__post(YG__EV_LOG, 0, YG_LOG_WARN, NULL, "YouGame: yg_config.caps has more than 16 capabilities: the rest are left out");
+    } else if (b.len + n + 4 + 3 > 3 + 256 + 1) { /* the app ignores a signal over 256 bytes */
+      yg__post(YG__EV_LOG, 0, YG_LOG_WARN, NULL, "YouGame: yg_config.caps is too long for the app: the rest are left out");
+    } else {
+      if (count++) yg__buf_puts(&b, ",");
+      yg__buf_puts(&b, "\"");
+      yg__buf_put(&b, c, n);
+      yg__buf_puts(&b, "\"");
     }
-    if (n > 16 || count == 16 || (c[n] && c[n] != ' ' && c[n] != ',')) {
-      yg__post(YG__EV_LOG, 0, YG_LOG_WARN, NULL, "YouGame: yg_config.caps holds something other than names (a-z): not sent");
-      yg__buf_free(&b);
-      return;
-    }
-    if (count++) yg__buf_puts(&b, ",");
-    yg__buf_puts(&b, "\"");
-    yg__buf_put(&b, c, n);
-    yg__buf_puts(&b, "\"");
     c += n;
   }
   yg__buf_puts(&b, "]}\n");
-  if (b.len > 3 + 256 + 1) { /* the app ignores a signal over 256 bytes */
-    yg__post(YG__EV_LOG, 0, YG_LOG_WARN, NULL, "YouGame: yg_config.caps is too long for the app: not sent");
-    yg__buf_free(&b);
-    return;
-  }
   if (!count || b.failed) {
     yg__buf_free(&b);
     return;

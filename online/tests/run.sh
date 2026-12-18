@@ -12,7 +12,7 @@ export CLANG_MODULE_CACHE_PATH="$O/module-cache"
 # include tree in tests/omc-reference. Bundles only need the vendored headers.
 check_abi() {
   c++ -std=c++17 -Wall -Wextra -Werror -I "$1" -fsyntax-only tests/omc1_abi.cpp
-  echo "OMC1 status ABI (7317e736): $1 ok"
+  echo "OMC1 status ABI (211fae14): $1 ok"
 }
 check_abi third_party/omc/include
 reference=${OMC_REFERENCE_INCLUDE:-tests/omc-reference/include}

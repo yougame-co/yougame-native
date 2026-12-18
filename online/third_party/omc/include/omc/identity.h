@@ -59,9 +59,9 @@ typedef struct {
 /* No seats yet. Call it for every session. `session`: a key to use again, or NULL for a new one. */
 int omc_identity_new(omc_identity*, const omc_key* session);
 /* The player's seat a launcher hands the game (omc-client -matchmade): OMC_IDENTITY, hex of the session key's
- * secret[32] ‖ player[32] ‖ not_after[8, big-endian] ‖ delegation[64], the player key's signed "this session
- * plays seat 0 for me". With it the game's receipts name the player its ticket names. Like omc_identity_new
- * plus that seat. Returns 0 handed, 1 none (play as a guest: omc_identity_new), -1 bad or for another profile. */
+ * secret[32] followed by one or more (player[32] ‖ not_after[8, big-endian] ‖ delegation[64]) rows
+ * in local seat order, all delegated to that session. Like omc_identity_new plus those seats.
+ * Returns 0 handed, 1 none (play as a guest: omc_identity_new), -1 bad or for another profile. */
 int omc_identity_handed(omc_identity*, const char* profile);
 /* The same from the hex text itself (a ticket handed in process, omc/driver.h), NULL = none. */
 int omc_identity_from_hex(omc_identity*, const char* hex, const char* profile);

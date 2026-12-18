@@ -72,11 +72,32 @@ void omc_udp_poll(omc_udp*, omc_session*, uint32_t wait_us);
 void omc_udp_poll_at(omc_udp*, omc_session*, uint64_t now_us);
 uint64_t omc_now_us(void);
 
+/* A session-local monotonic source. A zero-initialized clock uses omc_now_us.
+ * Keep ctx alive through the last poll. Use the same source for omc_update. */
+typedef struct {
+  uint64_t (*read_us)(const void* ctx);
+  const void* ctx;
+} omc_clock;
+uint64_t omc_clock_now_us(omc_clock clock);
+
 /* Raw reads do not enable migration. For the initial address: one waiting packet (0 = none), then
  * omc_udp_accept once omc_receive has said it is really theirs. */
 #define OMC_PACKET 1200
 size_t omc_udp_read(omc_udp*, uint8_t packet[OMC_PACKET], uint32_t wait_us);
 void omc_udp_accept(omc_udp*);
+
+/* The same read split in two, for a game that receives on its own thread to stamp each packet when it
+ * arrives (a session's RTT and pace then leave out the time a packet waited to be read):
+ * - omc_udp_recv waits up to wait_us for one datagram and copies it with its sender. It touches only the
+ *   socket, so it may run on one other thread beside everything else here. 0 = nothing came.
+ * - omc_udp_take then does, on the session's thread, everything else omc_udp_read does with it (relay and
+ *   probe packets, a matchmade game's address check): 1 = nothing useful, else its length. Then
+ *   omc_receive and omc_udp_accept as after omc_udp_read. */
+typedef struct {
+  uint8_t addr[16]; /* the sender, kept as the socket gave it */
+} omc_udp_from;
+size_t omc_udp_recv(omc_udp*, uint8_t packet[OMC_PACKET], omc_udp_from* from, uint32_t wait_us);
+size_t omc_udp_take(omc_udp*, uint8_t packet[OMC_PACKET], size_t n, const omc_udp_from* from);
 
 /* A connection someone else supplies, for players a direct one can't reach. It carries whole packets of
  * up to OMC_PACKET bytes to the one other player. It may lose, repeat or reorder them, and must not
@@ -95,6 +116,7 @@ typedef struct {
   void (*done)(void* ctx);
 } omc_link;
 void omc_link_poll(const omc_link*, omc_session*, uint32_t wait_us); /* in place of omc_udp_poll */
+void omc_link_poll_clock(const omc_link*, omc_session*, uint32_t wait_us, omc_clock clock);
 /* The secret in a join code, without opening a socket. 0 = ok. Any other secret both players have works
  * as well: only the socket needs a join code. */
 int omc_code_secret(const char* code, uint8_t secret[OMC_SECRET]);

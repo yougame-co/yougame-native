@@ -1199,6 +1199,15 @@ static void test_pads(void) {
   CHECK_HAS(line, "\"type\":\"hello\"");
   CHECK(!peer_line(&app, line, sizeof line, 150));
   yg_shutdown();
+  /* One token the app can't read is left out on its own: the others, omc's "omc1:0" included, still go. */
+  app.len = 0;
+  c.caps = "pads, omc1:0 bad\"x  Caps, controls:12 x:1a, rumble";
+  CHECK(yg_init(&c) == 0);
+  CHECK(peer_line(&app, line, sizeof line, 2000));
+  CHECK_HAS(line, "\"type\":\"hello\"");
+  CHECK(peer_line(&app, line, sizeof line, 2000));
+  CHECK_STR(line, "yg {\"caps\":[\"pads\",\"omc1:0\",\"controls:12\",\"rumble\"]}");
+  yg_shutdown();
   dup2(saved_in, STDIN_FILENO);
   dup2(saved_out, STDOUT_FILENO);
   close(saved_in);

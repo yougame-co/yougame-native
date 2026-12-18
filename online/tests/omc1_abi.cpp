@@ -1,4 +1,4 @@
-// Pin the 64-bit ABI from libomc 7317e736. Compile against either include tree.
+// Pin the 64-bit ABI from libomc 211fae14. Compile against either include tree.
 #include "omc/omc1.h"
 #include <cstddef>
 
