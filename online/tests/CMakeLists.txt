@@ -1,5 +1,5 @@
 # Mirror run.sh with a fake platform and the real Win32 replay file operations.
-add_library(online_test_core STATIC ../src/host.cpp ../src/site_calls.cpp ../src/pool.cpp ../src/receipts.cpp ../src/rooms.cpp
+add_library(online_test_core STATIC ../src/host.cpp ../src/site_calls.cpp ../src/pool.cpp ../src/shared.cpp ../src/receipts.cpp ../src/rooms.cpp
   ../src/together.cpp ../src/links.cpp ../src/player_key.cpp ../src/match.cpp ../src/mesh.cpp
   ../src/match_link.cpp ../src/replays.cpp "${online_link}/json.cpp")
 target_compile_features(online_test_core PUBLIC cxx_std_17)
@@ -11,7 +11,7 @@ if(MSVC)
 else()
   target_compile_options(online_test_core PUBLIC -UNDEBUG)
 endif()
-foreach(suite host site_calls pool rooms together player_key match mesh guest runtime faults receipts replays)
+foreach(suite host site_calls pool shared rooms together player_key match mesh guest runtime faults receipts replays)
   add_executable(online_${suite} ${suite}_test.cpp)
   target_link_libraries(online_${suite} PRIVATE online_test_core)
   add_test(NAME online_${suite} COMMAND online_${suite} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")

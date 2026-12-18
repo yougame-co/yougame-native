@@ -376,6 +376,14 @@ long long yg_tournaments_cheers(const char *cup, yg_callback cb, void *user);
 long long yg_tournaments_chat(const char *cup, const char *before, const char *after, yg_callback cb, void *user);
 /* Post to the cup's chat. The answer holds the new line under "message". */
 long long yg_tournaments_chat_send(const char *cup, const char *body, yg_callback cb, void *user);
+/* Submit a signed result by receipt ID. Match is the bracket pairing ID. */
+long long yg_tournaments_report(const char *cup, const char *match, const char *receipt, yg_callback cb, void *user);
+/* Public live listings. Pass NULL for optional mode, cup or cursor. */
+long long yg_live_list(const char *game, const char *mode, const char *cup, const char *after, yg_callback cb, void *user);
+/* Request a read-only grant by shared match ID. Keep the answer private. */
+long long yg_live_watch_match(const char *match, yg_callback cb, void *user);
+/* Public OMR archives. Pass NULL for unused filters. Verify before Watch. */
+long long yg_replay_list_shared(const char *game, const char *mode, const char *player, const char *cup, const char *after, yg_callback cb, void *user);
 /* List saved replays for this game. */
 long long yg_replay_list(yg_callback cb, void *user);
 /* Claim this Watch and then call yg_replay_read. For an acknowledgement use
@@ -4464,6 +4472,40 @@ long long yg_tournaments_chat(const char *cup, const char *before, const char *a
 
 long long yg_tournaments_chat_send(const char *cup, const char *body, yg_callback cb, void *user) {
   return yg__cup_text("tournamentsChatSend", cup, "body", body, cb, user);
+}
+
+long long yg_tournaments_report(const char *cup, const char *match, const char *receipt, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "cup", cup);
+  yg__text_field(&extra, "match", match);
+  yg__text_field(&extra, "receipt", receipt);
+  return yg__send_fields("tournamentsReport", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_live_list(const char *game, const char *mode, const char *cup, const char *after, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "game", game);
+  if (mode && *mode) yg__text_field(&extra, "mode", mode);
+  if (cup && *cup) yg__text_field(&extra, "cup", cup);
+  if (after && *after) yg__text_field(&extra, "after", after);
+  return yg__send_fields("liveList", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_live_watch_match(const char *match, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "match", match);
+  return yg__send_fields("liveWatch", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_replay_list_shared(const char *game, const char *mode, const char *player, const char *cup, const char *after, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "scope", "shared");
+  if (game && *game) yg__text_field(&extra, "game", game);
+  if (mode && *mode) yg__text_field(&extra, "mode", mode);
+  if (player && *player) yg__text_field(&extra, "player", player);
+  if (cup && *cup) yg__text_field(&extra, "cup", cup);
+  if (after && *after) yg__text_field(&extra, "after", after);
+  return yg__send_fields("replayList", &extra, 30, cb, user);
 }
 
 long long yg_replay_list(yg_callback cb, void *user) { return yg_call("replayList", NULL, 30, cb, user); }

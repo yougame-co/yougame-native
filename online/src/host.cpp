@@ -209,6 +209,9 @@ void Host::line(const std::string& line) {
   if (slug_.empty()) return done(Answer::bad("badRequest", "Say hello first."));
   if (type == "signIn") return signIn(done);
   if (type == "signOut") return signOut(done);
+  if ((type == "replayList" && m.get("scope")) ||
+      (type == "replayRead" && text(m, "replayId").rfind("shared:", 0) == 0))
+    return siteCall(m, [this, id = *id](Answer a, int wait) { answer(id, a, wait); });
   if (type == "replayList") return replayGet("", done);
   if (type == "replayRead") {
     const auto replay = text(m, "replayId");

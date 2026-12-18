@@ -84,6 +84,8 @@ struct Site : Platform {
     auto r = q.front(); q.pop_front(); return r;
   }
   void http(HttpRequest r, std::function<void(HttpReply)> done) override {
+    if (r.url.find("/.well-known/omc/issuer.json") != std::string::npos)
+      return done({200, Object().str("results", r.url.substr(0, r.url.find('/', 8)) + "/api/results").text()});
     asked.push_back(r);
     auto answer = [this, r, done] {
       if (testBuild && r.url.find("/api/native/builds/by-file?") != std::string::npos)

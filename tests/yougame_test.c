@@ -1527,6 +1527,10 @@ static void test_typed_calls(void) {
   reply(&app, line_id(line), "\"ok\":true,\"result\":{\"claimed\":true}");
   typed_answer(&r, yg_call("replayClaim", "{\"id\":\"r\"}", 2, on_result, &r), "replayClaim",
                ",\"replayId\":\"r\"", "{\"claimed\":true}");
+  typed_answer(&r, yg_live_list("toy", NULL, NULL, "a", on_result, &r), "liveList", ",\"game\":\"toy\",\"after\":\"a\"", "{}");
+  typed_answer(&r, yg_live_watch_match("m", on_result, &r), "liveWatch", ",\"match\":\"m\"", "{}");
+  typed_answer(&r, yg_tournaments_report("c","p","r",on_result,&r), "tournamentsReport", ",\"cup\":\"c\",\"match\":\"p\",\"receipt\":\"r\"", "{}");
+  typed_answer(&r, yg_replay_list_shared("toy",NULL,NULL,NULL,NULL,on_result,&r), "replayList", ",\"scope\":\"shared\",\"game\":\"toy\"", "{}");
   typed_answer(&r, yg_replay_list(on_result, &r), "replayList", "", "{\"replays\":[{\"id\":\"r\"}]}");
   typed_answer(&r, yg_replay_read("r", on_result, &r), "replayRead", ",\"replayId\":\"r\"", "{\"replay\":{\"frames\":[1]}}");
   typed_answer(&r, yg_live_watch("abc123", on_result, &r), "liveWatch", ",\"room\":\"abc123\"", "{\"room\":\"abc123\"}");

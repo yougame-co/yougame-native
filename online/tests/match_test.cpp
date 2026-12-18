@@ -86,6 +86,8 @@ struct Site:Platform {
     return Platform::listFiles(dir, suffix);
   }
   void http(HttpRequest r,std::function<void(HttpReply)> done) override {
+    if (r.url.find("/.well-known/omc/issuer.json") != std::string::npos)
+      return done({200, Object().str("results", r.url.substr(0, r.url.find('/', 8)) + "/api/results").text()});
     requests.push_back(r); HttpReply a; a.status=200;
     if (r.url.find("/oauth/game-client")!=std::string::npos) a.body=R"({"client_id":"fixture"})";
     else if (r.url.find("/oauth/device_authorization")!=std::string::npos) a.body=R"({"device_code":"fixture","user_code":"fixture","verification_uri":"https://staging.yougame.co/link","verification_uri_complete":"https://staging.yougame.co/link?code=fixture","expires_in":600,"interval":5})";

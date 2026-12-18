@@ -35,6 +35,8 @@ struct Site : Platform {
   }
 
   void http(HttpRequest r, std::function<void(HttpReply)> done) override {
+    if (r.url.find("/.well-known/omc/issuer.json") != std::string::npos)
+      return done({200, Object().str("results", r.url.substr(0, r.url.find('/', 8)) + "/api/results").text()});
     asked.push_back(r);
     if (slow) {
       later.push_back([this, r, done] { slow = false; asked.pop_back(); http(r, done); slow = true; });

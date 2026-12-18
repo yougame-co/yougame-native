@@ -219,6 +219,27 @@ static inline void yg_online_replay_root(const char *path) {
   memcpy(&call, &entry, sizeof call);
   call(path);
 }
+/* Submit the kit's signed public OMR packet. 1 = queued for asynchronous
+ * receipt confirmation and publication. Never pass a personal recording. */
+static inline int yg_online_archive(const void *packet, size_t len) {
+  typedef int (*publish)(const void *, size_t);
+  publish call;
+  void *entry = yg_online_symbol("yougame_online_archive");
+  if (!entry) return 0;
+  memcpy(&call, &entry, sizeof call);
+  return call(packet, len);
+}
+/* With one signature, hand off the kit's length-prefixed vote and the
+ * corresponding public OMR separately. Only the vote leaves until the other
+ * session signature verifies. The library copies both before returning. */
+static inline int yg_online_archive_vote(const void *vote, size_t vote_len, const void *file, size_t len) {
+  typedef int (*publish)(const void *, size_t, const void *, size_t);
+  publish call;
+  void *entry = yg_online_symbol("yougame_online_archive_vote");
+  if (!entry) return 0;
+  memcpy(&call, &entry, sizeof call);
+  return call(vote, vote_len, file, len);
+}
 /* Legacy exports have shorter tables. Static storage zeroes the missing tail.
  * Only the first caller copies the prefix, so readers can keep the table forever.
  * Keep symbol lookup and library calls outside the lock. */

@@ -205,12 +205,13 @@ void Host::matchReceipt(const std::string& bytes, std::function<void(Answer, int
 
 void Host::sendReceipt(Receipt r, std::function<void(HttpReply)> done) {
   sending_.insert(r.id);
-  HttpRequest q;
-  q.method = "POST";
-  q.url = site_ + "/api/results/receipts";
-  q.type = "application/octet-stream";
-  q.body = r.bytes;
-  http(std::move(q), [this, r = std::move(r), done](HttpReply reply) mutable {
+  const auto send = [bytes = r.bytes](const std::string&, HttpRequest& q) {
+    q.method = "POST";
+    q.type = "application/octet-stream";
+    q.body = bytes;
+    return true;
+  };
+  sharedRequest("results", "/receipts", send, [this, r = std::move(r), done](HttpReply reply) mutable {
     sending_.erase(sending_.find(r.id));
     const bool later = retry(reply.status);
     {

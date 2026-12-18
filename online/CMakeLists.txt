@@ -64,7 +64,7 @@ else()
     list(APPEND online_system "-framework CoreFoundation" "-framework Security")
   endif()
 endif()
-add_library(yougame_online SHARED src/receipts.cpp src/online.cpp src/match.cpp src/mesh.cpp src/match_link.cpp src/player_key.cpp src/host.cpp src/site_calls.cpp src/pool.cpp src/rooms.cpp src/together.cpp src/links.cpp src/replays.cpp ${online_platform}
+add_library(yougame_online SHARED src/receipts.cpp src/online.cpp src/match.cpp src/mesh.cpp src/match_link.cpp src/player_key.cpp src/host.cpp src/site_calls.cpp src/pool.cpp src/shared.cpp src/rooms.cpp src/together.cpp src/links.cpp src/replays.cpp ${online_platform}
   "${online_link}/main.cpp" "${online_link}/channel.cpp" "${online_link}/netinfo.cpp"
   "${online_link}/wire.cpp" "${online_link}/policy.cpp" "${online_link}/json.cpp"
   "${online_link}/random.cpp")
@@ -108,7 +108,7 @@ if(MINGW)
   target_link_options(yougame_online PRIVATE -Wl,--exclude-all-symbols)
 elseif(UNIX AND NOT APPLE)
   # Hidden visibility leaves the C++ library's own templates exported, where they could mix with the game's.
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/online.map" "{ global: yougame_online_host; yougame_online_match; yougame_online_replay_root; yougame_online_staging; local: *; };\n")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/online.map" "{ global: yougame_online_host; yougame_online_match; yougame_online_replay_root; yougame_online_archive; yougame_online_archive_vote; yougame_online_staging; local: *; };\n")
   target_link_options(yougame_online PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/online.map")
 endif()
 

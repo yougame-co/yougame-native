@@ -115,6 +115,11 @@ std::string invites(const V& page, const std::string& slug, int64_t now, bool ar
 
 void Host::siteCall(const V& m, SiteDone done, bool poll) {
   const auto type = str(m, "type");
+  if (type == "tournamentsHandle") return done(Answer::good(R"({"ok":true})"),0);
+  if (type.rfind("tournaments",0) == 0 && (m.str("scope") == "shared" ||
+      str(m,"cup").rfind("omc-",0) == 0 || type == "tournamentsReport")) return sharedCup(m,done,poll);
+  if (type == "liveList" || (type == "liveWatch" && m.get("match"))) return sharedLive(m, done);
+  if (type == "replayList" || type == "replayRead") return sharedReplay(m, done);
   const auto it = std::find_if(std::begin(routes), std::end(routes), [&](const Route& r) { return type == r.type; });
   if (it == std::end(routes)) return done(Answer::bad("notYet", "Open the YouGame app to use this."), 0);
   if (refresh_.empty() && !it->publicRead) return done(SIGNED_OUT, 0);
@@ -312,15 +317,19 @@ void Host::follow(const std::string& call, const V& page, bool poll, int retry) 
   const auto now = loop_.wall();
   if (added) feed.started = now;
   int64_t delay = 15000;
-  if (call == "tournamentsMine") {
+  const bool shared = call.rfind("sharedMine/",0) == 0;
+  if (shared || call == "tournamentsMine") {
     if (const auto* cups = page.get("cups")) for (const auto& cup : cups->array) {
       const auto *you = cup.get("you"), *window = cup.get("checkIn");
-      if (cup.str("status") != "open" || !uuid(str(cup, "id")) || !window || !you ||
+      const auto id = str(cup,"id");
+      const bool valid = shared ? id.size() == 68 && id.rfind("omc-",0) == 0 &&
+        id.find_first_not_of("0123456789abcdef",4) == id.npos : uuid(id);
+      if (cup.str("status") != "open" || !valid || !window || !you ||
           you->flag("joined") != true || you->flag("checkedIn") != false) continue;
       const auto start = timestamp(str(cup, "startsAt"));
       const auto opens = start - window->integer("minutes", 5, 240).value_or(0) * 60000;
       if (now < opens) delay = std::min(delay, opens - now);
-      if (opens <= now && now < start && feed.first(str(cup, "id") + "/" + std::to_string(start)))
+      if ((!shared || cup.flag("checkInOpen") == true) && opens <= now && now < start && feed.first(str(cup, "id") + "/" + std::to_string(start)))
         push(Object().str("type", "checkin").raw("cup", dump(cup)).text());
     }
   } else if (call == "invitesList") {
@@ -354,14 +363,35 @@ void Host::follow(const std::string& call, const V& page, bool poll, int retry) 
     }
     if (fresh.size() > 1) push(Object().str("type", "gameChat").raw("messages", fresh + "]").text());
   }
-  feed.timer = after(std::max<int64_t>(delay, int64_t(retry) * 1000), [this, call, generation = feedGeneration_] {
+  if (shared) {
+    const auto next = str(page,"next");
+    delay = std::min(delay,feed.mineDelay);
+    // A page from an explicit cursor isn't necessarily the first. Restart
+    // from the beginning on subscription and after every bounded scan.
+    const bool restart = added && !page.get("cups");
+    if (restart || (++feed.minePages < 16 && next.size() == 68 && next.rfind("omc-",0) == 0 &&
+        next.find_first_not_of("0123456789abcdef",4) == next.npos && next > feed.cursor)) {
+      feed.cursor = next;
+      feed.mineDelay = delay;
+      delay = 0;
+    } else {
+      feed.cursor.clear();
+      feed.minePages = 0;
+      feed.mineDelay = 15000;
+    }
+  }
+  feed.timer = after(std::max<int64_t>(delay, int64_t(retry) * 1000), [this, call, shared, generation = feedGeneration_] {
     if (generation != feedGeneration_) return;
     const auto found = feeds_.find(call);
     if (found == feeds_.end()) return;
     Object m;
-    m.str("type", call);
+    if (call.rfind("sharedMine/",0) == 0) m.str("type","tournamentsMine").str("scope","shared").str("game",call.substr(11));
+    else m.str("type", call);
     if (!found->second.cursor.empty()) m.str("after", found->second.cursor);
-    if (const auto request = json::parse(m.text())) siteCall(*request, [](Answer, int) {}, true);
+    if (const auto request = json::parse(m.text())) siteCall(*request, [this,shared,call,generation](Answer a,int wait) {
+      if (shared && generation == feedGeneration_ && !stopped_)
+        follow(call,a.ok ? json::parseLoose(a.result).value_or(V{}) : V{},true,wait);
+    }, true);
   });
 }
 } // namespace ygonline

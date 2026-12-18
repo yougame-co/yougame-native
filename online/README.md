@@ -102,7 +102,7 @@ finished-file ticket uses the library's sign-in (with `record_build`, the copy's
 when the site named one), then the whole file goes to the answer's rooms host.
 
 A file written with no room waits for its match's receipt (a queue or direct match whose signed
-result the library logs at `/api/results/receipts`). Only the receipt of the match that just ended
+result the library logs with the discovered results service). Only the receipt of the match that just ended
 claims a file (the game's `receipt`, or a receipt file that match left); leftovers from earlier runs
 claim nothing. It claims one file: of those there when the match ended, the newest that grew in the
 30 s before; else the first to appear within 30 s after. Files over 8 MiB less 64 KiB are skipped. Three seconds after its last
@@ -443,8 +443,23 @@ signed receipt callback uses `matchReceipt`. It needs no path or sign-in.
 
 On the local channel the in-process host accepts a signed receipt without a hello or sign-in.
 The driver hands over the final receipt on the same loop turn, even if the SDK never pumps
-again. The host journals the original bytes before posting them to YouGame's
-`/api/results/receipts` over HTTPS without account credentials.
+again. The host journals the original bytes before posting them to the discovered results
+service's `/receipts` endpoint over HTTPS without account credentials. The host reads
+`/.well-known/omc/issuer.json` once per session and refreshes it once on a 404 or 410.
+
+For a public replay, pass the kit's single-signature vote and public file to
+`yg_online_archive_vote(vote, vote_len, file, file_len)` while the host is open.
+Only the vote goes out until both receipt session signatures verify. A relay
+with both signatures can use `yg_online_archive(packet, length)` directly. The host checks both
+sharing flags, confirms the exact receipt in the log and posts to the discovered
+archive. It retries transient failures in this session. Never pass a personal recording.
+Shared `replayRead` returns the OMR bytes and receipt as base64, plus the manifest
+and ordered signatures. The bundled headers have no archive verifier. Before Watch,
+the consuming kit must check the evidence and expected policy with `omc_archive_verify`.
+
+Use `omc_drv_session(driver)` during the match for the kit's `LivePublisher`.
+The [shared SDK examples](https://yougame.co/sdk.md#shared-replays-live-and-cups)
+cover read-only Watch grants and signing cup operations with the game's player key.
 
 The host keeps up to 64 pending receipts of at most 32 KiB each for 14 days per site.
 A full queue drops the oldest receipt. Timeouts, 408, 429 and server errors retry with

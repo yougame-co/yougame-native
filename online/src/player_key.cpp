@@ -77,6 +77,20 @@ void PlayerKeys::load(const std::string& name, std::function<void(std::shared_pt
   done(key);
 }
 
+// The same seat-zero identity as playerSeat. Only the two tournament
+// domains can be signed here. No seed or signing primitive crosses the ABI.
+void PlayerKeys::cup(const std::string& slug, const std::string& profile, const std::string& account,
+                     const std::string& testScope, std::function<void(std::string, CupSign)> done) {
+  const auto name = testScope.empty() ? site_ + "/player/" + slug + "/" + profile + "/" + (account.empty() ? "guest" : account)
+                                      : site_ + "/test-replay/" + testScope;
+  load(name, [done](std::shared_ptr<Key> key) {
+    if (!key) return done("", {});
+    done(hex(key->publicKey,32), [key](bool reader, const std::string& canonical) {
+      return key->sign((reader ? "omc tournament read1" : "omc tournament1") + omcSha256(canonical));
+    });
+  });
+}
+
 // A separate guest key per test scope. Only the replay uploader can ask for this signature.
 // Never generate a replacement key on retry: it would not hold the original seat.
 void PlayerKeys::testReplay(const std::string& scope, const std::string& receipt, const std::string& digest,

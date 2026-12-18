@@ -11,6 +11,9 @@ public:
   static bool valid(const json::Value& m);
   void seat(const std::string& slug, const json::Value& m, const std::string& account, Fetch fetch, Answered done,
             int64_t wait = 3000, const std::string& testScope = {});
+  using CupSign = std::function<std::string(bool reader, const std::string& canonical)>;
+  void cup(const std::string& slug, const std::string& profile, const std::string& account,
+           const std::string& testScope, std::function<void(std::string, CupSign)> done);
   void testReplay(const std::string& scope, const std::string& receipt, const std::string& digest,
                   const std::string& name, std::function<void(std::string)> done);
   // The site's clock, Unix seconds, as a refusal named it: delegations from now on run by it.

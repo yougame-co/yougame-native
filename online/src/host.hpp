@@ -34,6 +34,7 @@ public:
   void poolCall(const std::string& game, const json::Value& request,
                 std::shared_ptr<const OmcSession> guest, Answered done);
   void matchOver() { replays_.matchOver(); }
+  void archive(std::string packet, int attempt = 0);
   bool replayResult(const std::string& bytes);
   bool agentTest = false;  // YOUGAME_AGENT_TEST=1 (agent_test.hpp): tickets say so, so production can refuse the seat
   std::function<int64_t()> wallClock;  // Unix seconds, for the guest queue's signatures; empty: this computer's clock
@@ -50,6 +51,22 @@ private:
   static const Answer SIGNED_OUT;
   using SiteDone = std::function<void(Answer, int)>;
   static std::string encode(const std::string& value);
+  // Anonymous shared services never receive the game's OAuth bearer.
+  using Prepare = std::function<bool(const std::string&, HttpRequest&)>;
+  using Received = std::function<void(HttpReply)>;
+  struct Issuer {
+    std::map<std::string, std::string> bases;
+    int low = 1, high = 0;
+  };
+  std::shared_ptr<const Issuer> issuer_;
+  std::vector<std::function<void()>> discovering_;
+  void discover(std::function<void()> ready);
+  void sharedRequest(std::string service, std::string suffix, Prepare prepare, Received done, bool again = false);
+  void sharedCup(const json::Value& m, SiteDone done, bool poll, bool identified = false);
+  void cupWatch(std::string match, std::string cup, std::string game, std::string mode, SiteDone done, std::string after = {});
+  std::map<std::string,std::string> profiles_;
+  void sharedLive(const json::Value& m, SiteDone done, std::string expectedCup = {});
+  void sharedReplay(const json::Value& m, SiteDone done);
   void siteRequest(HttpRequest request, bool fresh, SiteDone done);
   void siteCall(const json::Value& message, SiteDone done, bool poll = false);
   std::set<std::pair<int64_t, std::string>> deciding_;
@@ -57,6 +74,8 @@ private:
     uint64_t timer = 0;
     int64_t started = 0, chatFrom = 0;
     std::string cursor;
+    int minePages = 0;
+    int64_t mineDelay = 15000;
     std::deque<std::string> heard;
     bool first(const std::string& id);
   };

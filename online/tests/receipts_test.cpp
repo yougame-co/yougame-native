@@ -22,6 +22,8 @@ struct ReceiptSite : Site {
     return writable ? Site::replayJournal(key) : ReplayJournalFile{};
   }
   void http(HttpRequest r, std::function<void(HttpReply)> done) override {
+    if (r.url.find("/.well-known/omc/issuer.json") != std::string::npos)
+      return done({200, Object().str("results", r.url.substr(0, r.url.find('/', 8)) + "/api/results").text()});
     assert(r.method == "POST" && r.type == "application/octet-stream" && r.headers.empty() && r.bearer.empty());
     assert(r.url == endpoint);
     asked.push_back(r);

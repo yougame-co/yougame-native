@@ -624,6 +624,31 @@ extern "C" YG_EXPORT int yougame_online_staging(int requested) {
   try { return ygonline::MatchConfig::read(readNativeConfig(),{}).staging; }
   catch (...) { return 0; }
 }
+extern "C" YG_EXPORT int yougame_online_archive_vote(const void* vote, size_t n, const void* file, size_t len) {
+  try {
+    auto s = get();
+    if (!s || s->closing || !vote || n < 5 || n > 4100 || !file || !len || len > (8u << 20)) return 0;
+    auto v = static_cast<const unsigned char*>(vote);
+    if (v[0] || v[1] || 4u + (v[2] << 8) + v[3] != n) return 0;
+    std::string packet(static_cast<const char*>(vote),n);
+    packet.append(static_cast<const char*>(file),len);
+    s->loop.post([s, packet = std::move(packet)]() mutable {
+      if (!s->closing) s->host->archive(std::move(packet));
+    });
+    return 1;
+  } catch (...) { return 0; }
+}
+// The kit hands off a policy-checked public packet, never a local replay path.
+extern "C" YG_EXPORT int yougame_online_archive(const void* data, size_t len) {
+  try {
+    auto s = get();
+    if (!s || s->closing || !data || len < 5 || len > (8u << 20) + 4100) return 0;
+    s->loop.post([s, packet = std::string(static_cast<const char*>(data), len)]() mutable {
+      if (!s->closing) s->host->archive(std::move(packet));
+    });
+    return 1;
+  } catch (...) { return 0; }
+}
 extern "C" YG_EXPORT void yougame_online_replay_root(const char* path) {
   try {
     std::lock_guard lock(sessions);
