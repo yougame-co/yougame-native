@@ -15,7 +15,7 @@ app, the feedback call can open the game's YouGame page in the player's browser.
 Pin a release tag (each tag is also a zip on the repo's Releases page):
 
 ```sh
-git clone --depth 1 --branch v0.1.14 https://github.com/yougame-co/yougame-native
+git clone --depth 1 --branch v0.1.15 https://github.com/yougame-co/yougame-native
 ```
 
 | Path | What it is |
@@ -779,6 +779,11 @@ picks the friend in YouGame's own overlay over the game; nothing opens a browser
 | `friendRoom`     | `{room, players, mode?}`: the player took a friend's invite in the overlay and the site confirmed it. Send `mpFriendRoom {room}` to get that room's ticket |
 | `join`           | `{room, players, teamsLobby?, inviteMode?, invite?}`: the same room, as the YouGame app's own join push (a Doubles invite carries `teamsLobby: 1`). Comes right after `friendRoom`; a game acts on one of the two. `invite` is the id of the invite the player just accepted: a join with an id the game hasn't seen is a fresh acceptance, even into a room the player left, so let it in when the player is in no room; a bare or repeated join for a room they left can be dropped |
 | `inviteNotShown` | The overlay took an `mpInvite` but never showed the picker. Nothing else happened                                                                          |
+
+Never check a private code against `social?part=rooms`. It omits invite-only and password rooms.
+Use `mpFriendRoom {room}` for the verified invite or pass `room` straight to `mpTicket` with the host's lobby settings.
+A DM code can go to `mpTicket` too, but invite-only rooms still require a verified YouGame invite.
+Clear “Joining” on seat confirmation or show the refusal. See [Joining a friend's private room](https://yougame.co/sdk.md#joining-a-friends-private-room).
 
 ### Friends lobby v2: declare seats, teams and modes
 

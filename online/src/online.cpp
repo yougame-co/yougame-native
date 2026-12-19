@@ -97,12 +97,18 @@ struct Session {
     poolPending.erase(it);
     done(std::move(a));
   }
-  void poolCall(const std::string& game, bool app, const json::Value& m, std::shared_ptr<const OmcSession> guest, Answered done) {
+  // Every pool call goes through the broker that admitted the search: this process's Host,
+  // the app over stdio (Relay), or the app's local channel through our own client (Client).
+  // A changed broker fails the call instead of renewing the ticket somewhere else.
+  enum class PoolRoute { Host, Relay, Client };
+  void poolCall(const std::string& game, PoolRoute route, const json::Value& m, std::shared_ptr<const OmcSession> guest, Answered done) {
     const auto down=Answer::bad("unavailable","The pool connection closed. Reopen the game.");
-    if (closing || app!=relayUp()) return done(down);
+    const bool relay=relayUp();
+    if (closing || (route==PoolRoute::Relay ? !relay : route==PoolRoute::Client ? relay || !client || !connected : relay))
+      return done(down);
     if (!routed.staging || (!config.slug.empty() && config.slug!=game))
       return done(Answer::bad("wrong_game","This pool needs its staging game. Open the registered listing on staging."));
-    if (!app) return host->poolCall(game,m,std::move(guest),std::move(done));
+    if (route==PoolRoute::Host) return host->poolCall(game,m,std::move(guest),std::move(done));
     if (guest) return done(down); // session secrets never go through the app
     const auto id=++poolId;
     Object out;
@@ -110,6 +116,14 @@ struct Session {
     for (const auto& [key,value]:m.object) out.raw(key,dump(value));
     const auto line="yg "+out.text();
     poolPending.emplace(id,std::move(done));
+    if (route==PoolRoute::Client) {
+      const auto text=line+"\n";
+      if (yg_write_line(text.data(),text.size())==0) {
+        loop.after(15000,[this,id,down]{poolAnswer(id,down);});
+        return;
+      }
+      return poolAnswer(id,down);
+    }
     {
       std::lock_guard guard(relayLock);
       if (relayOut && relayOut(relayTo,line.data(),line.size())==0) {
@@ -365,7 +379,16 @@ int privateWrite(void* ctx,const char* line,size_t len) {
 void privateHeard(void* ctx,const char* line,size_t len) {
   auto* s=static_cast<Session*>(ctx); const std::string text(line,len);
   if (Host::leaves(text)==1) s->privateOwn=true;
-  s->loop.post([s,text,run=s->hostRun.load()]{if (run!=s->hostRun) return; if (Host::concerns(text)) s->host->heard(text); s->match->line(text,Match::Broker::App);});
+  s->loop.post([s,text,run=s->hostRun.load()]{if (run!=s->hostRun) return;
+    // The app's answer to a pool call our client sent over its local channel.
+    const auto at=text.find('{');
+    if (const auto v=at==std::string::npos?std::optional<json::Value>{}:json::parseLoose(text.substr(at)))
+      if (const auto id=v->integer("re",2*PRIVATE_ID,9007199254740991LL)) {
+        const auto* r=v->get("result");
+        return s->poolAnswer(*id,v->flag("ok")==true && r ? Answer::good(dump(*r)) :
+          Answer::bad(v->str("code").value_or("unavailable"),"The app refused the pool request. Restart the game."));
+      }
+    if (Host::concerns(text)) s->host->heard(text); s->match->line(text,Match::Broker::App);});
 }
 bool localRequest(const char* line,size_t len,bool own) {
   const std::string text(line,len); const auto at=text.find('{');
@@ -572,9 +595,9 @@ int takeOmc1(void* config,void* callbacks,unsigned char* minor) {
   try { auto s=get(); return s?s->match->takeMesh(config,callbacks,minor):0; }
   catch (...) { return -1; }
 }
-yg_pool* poolOpen(const yg_pool_config* c,char* error) {
+yg_pool* openPool(yg_pool_config config,char* error,yg_pool_seat_identity* identity) {
   if (error) copyText(error,256,"Couldn't open the pool. Check the game settings.");
-  if (!c || !c->game) return nullptr;
+  if (!config.game) return nullptr;
   try {
     bool app;
     int staging;
@@ -584,21 +607,47 @@ yg_pool* poolOpen(const yg_pool_config* c,char* error) {
       staging=app ? relayStaging : -1;
       if (relayEver && !app) return nullptr;
     }
-    auto s=ensure(staging);
+    auto s=identity ? get() : ensure(staging);
     if (!s || s->closing) return nullptr;
-    auto config=*c;
-    if (app) config.guest=0; // the app always mints its own admission
-    auto send=[weak=std::weak_ptr<Session>(s),game=std::string(c->game),app](
+    std::shared_ptr<const PoolFind> find;
+    auto route=app ? Session::PoolRoute::Relay : Session::PoolRoute::Host;
+    if (identity) {
+      find=s->match->poolFind();
+      if (!find || find->game!=config.game || (app && find->guest)) {
+        if (error) copyText(error,256,"Start a joint pool search and wait for admission.");
+        return nullptr;
+      }
+      route=!find->app ? Session::PoolRoute::Host : app ? Session::PoolRoute::Relay : Session::PoolRoute::Client;
+      config.mode=find->mode.c_str(); config.pool=find->pool.c_str();
+      config.fingerprint=find->fingerprint.c_str(); config.profile=find->profile.c_str();
+      config.channel=find->channel.c_str(); config.guest=find->guest;
+    } else if (app) config.guest=0; // the app always mints its own admission
+    auto send=[weak=std::weak_ptr<Session>(s),game=std::string(config.game),route](
         json::Value m,std::shared_ptr<const OmcSession> guest,Answered done) {
       auto session=weak.lock();
       if (!session || session->closing) return done(Answer::bad("closed","The game closed. Start it again."));
-      session->loop.post([session,game,app,m=std::move(m),guest=std::move(guest),done=std::move(done)]{
-        session->poolCall(game,app,m,guest,done);
+      session->loop.post([session,game,route,m=std::move(m),guest=std::move(guest),done=std::move(done)]{
+        session->poolCall(game,route,m,guest,done);
       });
     };
-    auto client=Pool::open(config,std::move(send),error);
+    auto client=Pool::open(config,std::move(send),error,find.get());
+    if (client && find) {
+      std::memcpy(identity->public_session,find->session->publicKey().data(),32);
+      copyText(identity->build_id,sizeof identity->build_id,find->build.c_str());
+      copyText(identity->declaration,sizeof identity->declaration,matchHex(omcSha256(poolSeatDeclaration(find->ticket))));
+    }
     return client ? new yg_pool{std::move(client)} : nullptr;
   } catch (...) { return nullptr; }
+}
+yg_pool* poolOpen(const yg_pool_config* c,char* error) {
+  return c ? openPool(*c,error,nullptr) : nullptr;
+}
+yg_pool* poolOpenSeat(const yg_pool_seat_config* c,yg_pool_seat_identity* identity,char* error) {
+  if (!c || !identity) return nullptr;
+  yg_pool_config config{};
+  config.game=c->game; config.declaration=c->declaration; config.seat=c->seat;
+  config.ctx=c->ctx; config.key=c->key;
+  return openPool(config,error,identity);
 }
 int poolSubmit(yg_pool* p,const yg_pool_request* r) {
   try { return p && r && p->client->submit(*r); } catch (...) { return 0; }
@@ -609,7 +658,7 @@ int poolRead(yg_pool* p,yg_pool_event* e) {
 int poolRegistered(yg_pool* p,int status,const char* response,char* error) {
   try { return p && p->client->registered(status,response,error); } catch (...) { return 0; }
 }
-const yg_pool_api POOL={poolOpen,poolSubmit,poolRead,[](yg_pool* p){delete p;},poolRegistered};
+const yg_pool_api POOL={poolOpen,poolSubmit,poolRead,[](yg_pool* p){delete p;},poolRegistered,poolOpenSeat};
 const yg_host HOST={nullptr,open,write,close,heard,connects,relay};
 const yg_match_api MATCH={find,cancel,take,link,status,receipt,matchOver,next,hold,enableOmc1,takeOmc1};
 }
@@ -660,4 +709,4 @@ extern "C" YG_EXPORT const yg_host* yougame_online_host(int version) { return ve
 extern "C" YG_EXPORT const char yougame_online_find_waits_for_app[]="yougame_online_find_waits_for_app";
 extern "C" YG_EXPORT const yg_match_api* yougame_online_match(int version) { if (version<1 || version>4) return nullptr; apiEnabled=true; return &MATCH; }
 
-extern "C" YG_EXPORT const yg_pool_api* yougame_online_pool(int version) { return version==1?&POOL:nullptr; }
+extern "C" YG_EXPORT const yg_pool_api* yougame_online_pool(int version) { return version==1 || version==2 ? &POOL : nullptr; }

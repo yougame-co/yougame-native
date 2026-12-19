@@ -96,7 +96,7 @@ typedef struct yg_match_api {
  * no network waits. Strings are copied. sign/key run only inside submit/read.
  * The registered service signs member proofs. Never ship its secret in a game.
  * session_seed is the driver's fresh 32 bytes, also used on restart for this claim.
- * The player key stays with playerSeat. See README "Joint pool member". */
+ * The player key stays with playerSeat. See README "Joint pool". */
 typedef struct yg_pool yg_pool;
 typedef struct yg_pool_config {
   const char *game, *service, *declaration, *pool, *mode, *channel;
@@ -110,6 +110,18 @@ typedef struct yg_pool_config {
    * arguments before returning. Never use a player's sign-in for this. */
   int (*owner_post)(void *, const char *url, const char *body);
 } yg_pool_config;
+/* v2. After a staging queue Find with joint_pool: true. Only public peer
+ * keys are needed (registered server or peer's authenticated Find session). */
+typedef struct yg_pool_seat_config {
+  const char *game, *declaration, *seat; /* declaration: ignored, see identity.declaration */
+  void *ctx;
+  int (*key)(void *, const char *owner, unsigned char public_key[32]);
+} yg_pool_seat_config;
+typedef struct yg_pool_seat_identity {
+  unsigned char public_session[32];
+  char build_id[80]; /* Entry.BuildID, immediately after Withdraw */
+  char declaration[65]; /* Entry.Declaration: Rooms derives it from the Find ticket */
+} yg_pool_seat_identity;
 enum {
   YG_POOL_REGISTER = 1, YG_POOL_ENTRY, YG_POOL_LIST, YG_POOL_OFFER, YG_POOL_CHOOSE,
   YG_POOL_CLAIM, YG_POOL_VOTE, YG_POOL_REPLY, YG_POOL_CANCEL, YG_POOL_RECOVER,
@@ -128,7 +140,7 @@ typedef struct yg_pool_event {
   char next[33]; /* LIST: Pool-Next, even for an empty page */
   char signature[89]; /* CHOOSE: send privately to the proposer */
   char reason[128]; /* REPLY: private reason. Decision: failed_start if cancelled at launch. */
-  /* ENTRY only. Keep locally for the driver. Prefix with the hex session_seed
+  /* v1 ENTRY only. Keep locally for the driver. Prefix with the hex session_seed
    * for OMC_IDENTITY. Never include either field in the private exchange. */
   char identity_suffix[209]; /* player, big-endian expiry, delegation (hex) */
   char voucher[2049]; /* optional OMC_VOUCHER (hex) */
@@ -142,6 +154,9 @@ typedef struct yg_pool_api {
   /* Registration alone requires the listing owner's same-origin POST. Submit
    * REGISTER with owner_post installed, then supply the response here. */
   int (*registered)(yg_pool *, int status, const char *response, char error[256]);
+  /* NULL on v1. Returns NULL until Find is admitted. Send the public key
+   * privately to peers. Leave request.signature NULL in this mode. */
+  yg_pool *(*open_seat)(const yg_pool_seat_config *, yg_pool_seat_identity *, char error[256]);
 } yg_pool_api;
 
 /* All entry points resolve the identical library, from the game's folder only. Never unload:
@@ -287,8 +302,16 @@ static inline const yg_pool_api *yg_online_pool(void) {
   yg_pool_entry call;
   void *entry = yg_online_symbol("yougame_online_pool");
   if (!entry) return NULL;
+  static yg_pool_api older;
+  static int ready;
+  const yg_pool_api *api;
   memcpy(&call, &entry, sizeof call);
-  return call(1);
+  api = call(2);
+  if (api) return api;
+  api = call(1);
+  if (!api) return NULL;
+  yg_online_publish_prefix(&older, &ready, api, offsetof(yg_pool_api, open_seat));
+  return &older;
 }
 static inline const yg_match_api *yg_online_match(void) {
   typedef const yg_match_api *(*yg_match_entry)(int version);

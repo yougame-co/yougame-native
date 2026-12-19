@@ -289,6 +289,7 @@ Match::Match(Loop& l, Platform& p, MatchConfig c, Send s, Channel open)
 Match::~Match() { omc_rr_free(rr_); wipe(request_); wipe(findSeed_); wipe(sessionSeed_); wipe(identity_); wipe(secret_); wipe(output_); }
 void Match::resetSnapshot() {
   std::lock_guard lock(snapshot_); failed_=false; readyMesh_.reset(); wipe(output_); handed_=true; taken_=false; opponent_.clear();
+  poolFind_.reset();
 }
 void Match::show(const std::string& phase,const std::string& text,const std::string& error) {
   const std::string shown=phase=="queue" && !accepted_.empty()?"proposed":phase;
@@ -346,6 +347,10 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
   if (mode=="room" && str(t,"room").empty()) return fail("Choose the room to join.");
   searchText_= mode=="friend"? "Waiting for "+name+"..." : mode=="invite"? "Pick a friend in YouGame..." : mode=="room"? "Waiting for your friend..." : "Looking for an opponent...";
   const auto& selected=active_.selected;
+  if (t.flag("joint_pool")==true && (!active_.staging || mode!="queue" || selected.players!=2 ||
+      selected.seatsPerComputer!=1 || selected.pool.empty() || unhex(active_.fingerprint).size()!=32 ||
+      t.flag("ranked")==true || (!guest() && !str(t,"channel").empty())))
+    return fail("Choose a shared two-player queue on staging for this pool.");
   Object lobby; lobby.num("version",1).num("minPlayers",selected.minPlayers).num("maxLocalPlayers",selected.seatsPerComputer);
   // A manifest that declares its pools per mode (modes[].pool) queues in that mode's pool with no extra line.
   if (active_.omc1()) lobby.str("compatibility","OMC1:"+selected.pool);
@@ -378,6 +383,7 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
     platform_.log("YouGame online: test search ("+mode+"), "+requestType_+", pool "+(at==std::string::npos? std::string("none") : ua.substr(at+mark.size())));
   }
   if (mode=="queue" || active_.omc1()) findKey();
+  if (t.flag("joint_pool")==true && findSeed_.empty()) return fail("Couldn't make the match's signing key.");
   finding_=true; helloTries_=0; helloAt_=0;
   show("queue",searchText_);
   hello();
@@ -413,7 +419,7 @@ void Match::hello() {
       return fail(ONLINE_UNAVAILABLE);
     }
     // A private client or a cached stdio hello can be the first place we see the invitation.
-    if (finding_ && broker_ && !withoutApp_ && !guest() && mode_=="queue" &&
+    if (finding_ && broker_ && !withoutApp_ && !guest() && mode_=="queue" && parse(target_).flag("joint_pool")!=true &&
         !str(*r,"room").empty() && claimHelloRoom())
       return find("room",config_.roomTarget(*r));
     if (finding_ && broker_) begin();
@@ -470,6 +476,22 @@ void Match::ticket(bool renew) {
       return failMatch("Couldn't get a ticket for the room.");
     }
     if (active_.omc1() && guest() && !guestSeats(*result)) return meshAbort(true);
+    // Joint-pool admission ends here. Never join a second queue or put this
+    // Find's seed in a legacy match ticket for the game driver.
+    if (parse(target_).flag("joint_pool")==true) {
+      const auto verified=poolProgram(str(*result,"ticket"));
+      const auto sha=verified.empty()?platform_.programSha256():verified;
+      if (unhex(sha).size()!=32) return fail("Couldn't identify the program for this search.");
+      auto admitted=std::make_shared<PoolFind>(PoolFind{
+        std::make_shared<OmcSession>(findSeed_),str(*result,"ticket"),active_.slug,
+        active_.selected.pool,active_.selected.id,active_.profile.empty()?active_.slug+"@0":active_.profile,
+        lower(active_.fingerprint),str(parse(target_),"channel"),
+        verified.empty()?"declared:"+lower(sha)+":0":"verified:"+verified,guest(),loop_.now(),!guest() && !withoutApp_});
+      wipe(findSeed_); wipe(request_);
+      std::lock_guard lock(snapshot_);
+      poolFind_=std::move(admitted);
+      return;
+    }
     ticket_=*result; ticketAt_=loop_.now();
     if (renew) return connect(room_.empty()?friendRoom_:room_);
     if (!active_.omc1()) seat();

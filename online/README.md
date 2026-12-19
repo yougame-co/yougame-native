@@ -520,19 +520,53 @@ Set `YOUGAME_AGENT_TEST=1` or `YOUGAME_AGENT_COPY=1` before launch. Other seats 
 Each active switch logs once per session as `OMC_FAULT pool <value> active` or `OMC_FAULT drop-peer <value> active`.
 Invalid values log `OMC_FAULT pool ignored` or `OMC_FAULT drop-peer ignored` once without echoing the input.
 
-## Joint pool member
+## Joint pool
 
-Use `yg_online_pool()` from `yougame_online.h` (export `yougame_online_pool(1)`).
-A missing library or an older library returns null. Keep ordinary Find available.
-This is a separate optional table. The existing Match and Host versions are unchanged.
+Seat mode: YouGame staging only for now.
 
-A pool has three participants. The listing owner registers its matchmaker once.
-That member signs listings, choices and votes. Each computer proves its own seat.
-Rooms records claims and decisions. It has **no offer, reply or private go channel**.
-The member supplies that exchange, peer keys, verified mode documents and the live link.
+**No keys for games. Servers register a key.** Use `yg_online_pool()` from
+`yougame_online.h`. The loader requests table v2, falling back to v1 with a null
+`open_seat`. A missing table returns null. Match and Host versions are unchanged.
+Each client can participate directly. Rooms records claims and decisions. Peers
+provide the private offer, reply and go channel, trusted public keys, mode documents and live link.
 The reference wire is [JOINT-POOL.md](../../../rooms/JOINT-POOL.md).
 
-### Setup
+### Direct client (v2)
+
+1. Check `api && api->open_seat` before using the option. Start a two-player
+   staging queue Find with `"joint_pool":true`, for example
+   `{"joint_pool":true,"staging":true,"mode":"race","pool":"shared","profile":"kart","omc_fingerprint":"<64 hex>"}`.
+   Standalone guests add `"guest":true` and supply the listing slug in the target or manifest.
+   This Find obtains admission without opening
+   a second queue. Poll match status for errors while waiting for admission.
+2. Fill `yg_pool_seat_config` with the listing slug, fresh alias (32 lowercase
+   hex digits), context and trusted peer public-key lookup. Its `declaration` is
+   ignored: `identity.declaration` is the digest Rooms derives from the ticket.
+   Call `api->open_seat(&config, &identity, error)` on the poll thread, retrying
+   while Find is pending. The output is a `yg_pool_seat_identity`. Exchange
+   `identity.public_session` over the authenticated private channel. The lookup
+   returns a peer's Find public key or a registered server's public key.
+3. Use `<slug>:seat-<alias>` as Owner and your proposing Offer.Member, and
+   `identity.declaration` as Entry.Declaration. Include
+   `identity.build_id` as Entry.BuildID directly after Withdraw. It identifies a
+   site-verified published program or a self-declared program and protocol major.
+   Leave `request.signature` null. The library keeps Find's key and ticket private,
+   obtains the player delegation and signs every operation. REGISTER is unavailable.
+   ENTRY returns no driver seed, identity suffix or voucher.
+4. Use the calls below. Each write has a fresh ID and 25-second proof. A transient
+   transport retry reuses both. Recover a lost commit by claim ID before acting on
+   a 409. Keep this handle through exit or failed start. Closing the last handle
+   and cancelling Find discards the session. A new Find cannot recover the old key.
+   Every call goes through the broker that admitted the Find (the app over stdio,
+   the app's local channel, or this process for guests), ticket renewals included.
+5. After a crash, ENTRY on the new Find fails with reason `busy` and a body
+   `{"ID":<claim>,"Seat":<old alias>}`. Submit that body as EXIT to release the old
+   seat, then publish again. Rooms also frees it two hours after commit.
+6. If a renewal's program check differs from `identity.build_id`, the library asks
+   once more and keeps the previous ticket while it is live. Otherwise writes fail
+   with "program check changed": withdraw the alias and start a new Find.
+
+### Optional registered service (v1)
 
 - Use the staging build and the normal `yg_online_host()` connection. Set `game` to
   the listing slug, `service` to the registered local name, `declaration` to the
@@ -565,7 +599,7 @@ The reference wire is [JOINT-POOL.md](../../../rooms/JOINT-POOL.md).
 
 ### Calls
 
-`open`, `submit`, `read`, `registered` and `close` take place on the poll thread.
+`open`, `open_seat`, `submit`, `read`, `registered` and `close` take place on the poll thread.
 Zero-initialize each request. `submit` copies it and returns 1 when accepted.
 Drain `read` until it returns 0. An event carries the request kind, HTTP status,
 an error with the next action or a wire response in `body`. Copy what you keep.
@@ -573,7 +607,7 @@ Call `close` before shutting down the host. Do not log tickets or private messag
 
 | Request kind (prefix YG_POOL_) | Input and result | App relay | Standalone |
 | --- | --- | --- | --- |
-| REGISTER | Signed registration via owner_post, then registered | Owner session only | Owner session only |
+| REGISTER | v1 service registration via owner_post, then registered | Owner session only | Owner session only |
 | ENTRY | Exact Entry for publish, refresh or withdrawal | mpTicket, playerSeat, poolMember | /api/multiplayer/ticket or guest /api/omc/queue, playerSeat, POST /pool/entries |
 | LIST | until in ms and optional bare After cursor in body | poolMember | GET /pool/entries |
 | OFFER | Feed an Offer from the authenticated private inbox | Private | Private |

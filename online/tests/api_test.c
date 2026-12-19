@@ -36,13 +36,17 @@ int main(int argc,char** argv) {
 #endif
   const yg_match_api* m=yg_online_match();
   const yg_pool_api* pool=yg_online_pool();
-  assert((pool!=NULL)==(argc==1));
-  if (pool) {
+  const int v1_pool=argc>1 && !strcmp(argv[1],"v3");
+  assert((pool!=NULL)==(argc==1 || v1_pool));
+  if (v1_pool) {
+    assert(pool->close && !pool->open_seat);
+  } else if (pool) {
     typedef const yg_pool_api* (*pool_fn)(int);
     pool_fn entry;
     void* symbol=yg_online_symbol("yougame_online_pool");
     memcpy(&entry,&symbol,sizeof entry);
-    assert(!entry(0) && entry(1)==pool && !entry(2));
+    assert(!entry(0) && entry(1)==pool && entry(2)==pool && !entry(3));
+    assert(pool->open_seat && !pool->open_seat(NULL,NULL,NULL));
     assert(!pool->open(NULL,NULL) && !pool->submit(NULL,NULL) && !pool->read(NULL,NULL));
   }
   assert((yg_online_symbol("yougame_online_staging")!=NULL)==(argc==1));

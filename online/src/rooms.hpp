@@ -12,6 +12,11 @@
 #include "platform.hpp"
 
 namespace ygonline {
+// A hint for constructing a public Entry. Rooms verifies the signed ticket.
+std::string poolProgram(const std::string& ticket);
+// The JSON Rooms hashes for a seat's Declaration (empty if the ticket lacks a field), and the expiry in Unix seconds.
+std::string poolSeatDeclaration(const std::string& ticket);
+int64_t poolTicketExpiry(const std::string& ticket);
 // One answer to a game's request: `result` is a JSON value when ok, else a code and a plain sentence.
 struct Answer {
   bool ok = false;

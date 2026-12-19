@@ -345,6 +345,40 @@ void runtime(bool app) {
   s.host.reset();s.retired.clear();
 }
 }
+// A Find admitted over the app's local channel keeps every pool call (ticket renewal included)
+// on that channel, and never falls back to the in-process host when it goes away.
+void poolClientRoute() {
+  Session s;apiEnabled=true;
+  s.platform=std::make_unique<Site>("alice");s.config.slug="game";s.config.version="v1";s.config.staging=true;
+  s.privateHost={&s,privateOpen,privateWrite,privateClose,privateHeard,privateConnects,nullptr};
+  s.makeHost(s.config);
+  s.match=std::make_unique<Match>(s.loop,*s.platform,s.config,[&](const std::string& line){s.outgoing.push_back(line);return true;});
+  yg_config cfg{};cfg.game_slug="";cfg.log=[](void*,int,const char*){};
+  assert(yg_init(&cfg)==0);
+  yg__g.transport=YG_TRANSPORT_LOCAL;yg__g.local_state=YG__CONNECTED;yg__g.hello_done=1;yg__g.ready=1;
+  s.client=true;s.connected=true;privateOpen(&s,1,yg__host_say,nullptr);
+  std::optional<Answer> got;
+  const auto m=value(R"({"type":"mpTicket","mode":"race","omc_session":"00"})");
+  s.poolCall("game",Session::PoolRoute::Client,m,nullptr,[&](Answer a){got=std::move(a);});
+  auto* out=yg__take_out();assert(out);
+  const std::string line(out->line,out->len);free(out->line);free(out);
+  assert(!yg__take_out() && !privateConnects(&s,line.data(),line.size()));
+  const auto sent=value(line.substr(line.find('{')));
+  const auto id=sent.integer("id",2*PRIVATE_ID,9007199254740991LL);
+  assert(id && str(sent,"type")=="mpTicket" && !got);
+  const auto answer="yg "+Object().num("re",*id).flag("ok",true).raw("result",R"({"ticket":"renewed"})").text()+"\n";
+  privateHeard(&s,answer.data(),answer.size());
+  s.loop.turn();
+  assert(got && got->ok && str(value(got->result),"ticket")=="renewed");
+  // The same answer is never also handed to the match or the game.
+  char statusText[1024];assert(s.match->status(statusText,sizeof statusText)>0 && str(value(statusText),"phase")=="idle");
+  s.connected=false;got.reset();
+  s.poolCall("game",Session::PoolRoute::Client,m,nullptr,[&](Answer a){got=std::move(a);});
+  assert(got && !got->ok && got->code=="unavailable" && !yg__take_out());
+  s.closing=true;s.loop.turn();s.host->end();s.loop.turn();
+  yg_shutdown();s.client=false;
+  s.host.reset();s.retired.clear();
+}
 void untouchedWithoutApi() { // a game that never called yougame_online_match() keeps today's behaviour
   apiEnabled=false;Session s;
   s.platform=std::make_unique<Site>("alice");s.config.slug="game";s.config.version="v1";
@@ -355,4 +389,4 @@ void untouchedWithoutApi() { // a game that never called yougame_online_match() 
   char text[1024];assert(s.match->status(text,sizeof text)>0 && str(value(text),"phase")!="room");
   assert(s.outgoing.empty() && heard.size()==1);
 }
-int main() {untouchedWithoutApi();runtime(false);runtime(true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();shutdown();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}
+int main() {untouchedWithoutApi();poolClientRoute();runtime(false);runtime(true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();shutdown();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}

@@ -370,6 +370,23 @@ bool containsDirect(const std::string &text) {
 }
 } // namespace
 
+std::string poolProgram(const std::string& ticket) {
+  const auto info=ticketInfo(ticket);
+  return info ? str(*info,"poolProgram") : "";
+}
+std::string poolSeatDeclaration(const std::string& ticket) {
+  const auto info=ticketInfo(ticket);
+  const auto* l=info ? info->get("l") : nullptr;
+  const auto k=info ? info->integer("k",1,64) : std::nullopt;
+  if (!l || !k || !info->str("g") || !info->str("m") || !l->str("compatibility")) return "";
+  return "[\"pool-seat-declaration-1\","+json::quote(str(*info,"g"))+","+json::quote(str(*info,"m"))+","+
+         std::to_string(*k)+","+json::quote(str(*l,"compatibility"))+"]";
+}
+int64_t poolTicketExpiry(const std::string& ticket) {
+  const auto info=ticketInfo(ticket);
+  return info ? info->integer("exp",0,9007199254740991LL).value_or(0) : 0;
+}
+
 struct Rooms::Impl {
   struct State : std::enable_shared_from_this<State> {
     struct Entry {

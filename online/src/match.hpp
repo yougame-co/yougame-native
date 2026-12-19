@@ -55,6 +55,15 @@ struct MatchConfig {
   const char* validationError() const;
   std::string roomTarget(const json::Value& invite) const;
 };
+class OmcSession;
+// An admitted joint-pool Find. Only the public key crosses the pool ABI.
+struct PoolFind {
+  std::shared_ptr<const OmcSession> session;
+  std::string ticket, game, pool, mode, profile, fingerprint, channel, build;
+  bool guest;
+  int64_t issued;
+  bool app = false; // admitted by the YouGame app (stdio relay or its local channel), not this process
+};
 // State and requests live on Loop. Snapshot methods take a mutex; frame/driver calls
 // never wait for HTTP, sign-in, an app reply or a socket. Send must deliver answers asynchronously.
 class Match {
@@ -66,6 +75,10 @@ public:
   ~Match();
   void configure(MatchConfig defaults) { config_ = std::move(defaults); } // loop thread, before find
   void resetSnapshot(); // calling thread, before posting find/cancel
+  std::shared_ptr<const PoolFind> poolFind() const {
+    std::lock_guard lock(snapshot_);
+    return poolFind_;
+  }
   bool claimHelloRoom() { if (joinedHello_) return false; joinedHello_=true; return true; }
   bool requestedHello(int64_t id) const {
     const auto it=pending_.find(id);
@@ -188,6 +201,7 @@ private:
   std::shared_ptr<Link> current_;
   std::weak_ptr<void> given_;
   mutable std::mutex snapshot_;
+  std::shared_ptr<const PoolFind> poolFind_;
   std::string status_ = "{\"phase\":\"idle\",\"text\":\"\"}", output_;
   bool failed_ = false, handed_ = false, receiptSeen_ = false, taken_ = false;
   std::string shownPhase_ = "idle", text_; // snapshot includes proposed while the socket remains in queue
