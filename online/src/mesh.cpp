@@ -134,25 +134,6 @@ struct Match::Mesh {
   }
 };
 
-// Existing rooms checkIdentity format. This binds the acceptance to the
-// proposal without ever giving another peer the session seed or vouchers.
-std::string Match::meshAccept(const std::string& id) const {
-  OmcSession session(findSeed_);
-  std::string rows="[";
-  for (const auto& seat:localSeats_) {
-    if (rows.size()>1) rows+=',';
-    rows+=Object().str("player",omcBase64(seat.player)).num("notAfter",seat.expiry)
-                  .str("delegation",omcBase64(seat.signature)).text();
-  }
-  auto identity=Object().str("session",omcBase64(session.publicKey()))
-      .str("profile",active_.profile.empty()?active_.slug+"@0":active_.profile)
-      .str("fingerprint",omcBase64(decode(active_.fingerprint))).str("mode",active_.selected.id)
-      .raw("seats",rows+"]").str("sig",omcBase64(session.sign("yougame accept1"+decode(id))));
-  if (active_.engineRelease) identity.str("engine_release",*active_.engineRelease);
-  return Object().str("type","accept").str("proposal",id).raw("identity",identity.text())
-                 .str("commit_digest",matchHex(offerDigest_)).text();
-}
-
 bool Match::meshOffer(const V& f) {
   const auto* o=f.get("omc1");
   if (!o || !o->integer("major",1,1)) return false;
@@ -283,7 +264,7 @@ void Match::meshFrame(const V& f,const std::string& kind) {
     auto id=str(f,"id");
     if (decode(id).size()!=16 || !meshOffer(f)) return meshAbort(true);
     accepted_=id;
-    return send(conn_,meshAccept(id));
+    return send(conn_,acceptFrame(id,active_.selected.id));
   }
   if (kind=="cancelled" && !mesh_ && str(f,"proposal")==accepted_) {
     accepted_.clear(); offerDigest_.clear(); return;

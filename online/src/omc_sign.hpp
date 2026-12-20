@@ -55,6 +55,21 @@ inline std::string omcBase64(const std::string& bytes, bool url = false) {
   if (!url) while (out.size() % 4) out += '=';
   return out;
 }
+// Only canonical, padded standard base64. Reject the entire value on a bad suffix.
+inline std::string omcDecodeBase64(const std::string& s) {
+  constexpr auto digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  unsigned int acc=0, bits=0;
+  std::string out;
+  for (char c : s) {
+    if (c=='=') break;
+    const char* digit=std::strchr(digits,c);
+    if (!digit || !c) return {};
+    acc=(acc<<6) | unsigned(digit-digits);
+    bits+=6;
+    if (bits>=8) out+=char(acc>>(bits-=8));
+  }
+  return omcBase64(out)==s ? out : "";
+}
 // What the player key signs (crossplay IDENTITY.md "Keys"): "omc deleg1" ‖ profile ‖ session key ‖ seat u8 ‖ not after
 // u64 big-endian.
 inline std::string omcDelegationBytes(const std::string& profile, const std::string& session32, uint8_t seat, uint64_t notAfter) {

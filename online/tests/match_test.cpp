@@ -1,5 +1,6 @@
 // Offline match flow through the real Host/Rooms, plus a fake app and datagram ring.
 #include "match.hpp"
+#include "omc_sign.hpp"
 #include "host.hpp"
 #include "monocypher-ed25519.h"
 #include "ring.hpp"
@@ -19,6 +20,8 @@
 using namespace ygonline;
 namespace ygonline {
 struct MatchTest {
+  static bool hasFindSeed(const Match& m) { return !m.findSeed_.empty(); }
+  static const std::string& placement(const Match& m) { return m.signedTicket_; }
   static void ready(Match& m) { m.output_=std::string(96,'x'); m.handed_=true; m.failed_=false; m.phase_="matched"; }
   static void wipes(Match& m,bool cancel) {
     m.sessionSeed_=std::string(32,'s'); m.identity_=std::string(272,'i'); m.secret_=std::string(64,'k'); ready(m);
@@ -154,6 +157,7 @@ struct Copy {
       const auto line="yg "+dump(v)+"\n";
       if (!match || !match->line(line)) game.push_back(line);
     });
+    host->wallClock=[this]{return loop.wall()/1000;};
     match=std::make_unique<Match>(loop,site,cfg,[this](const std::string& text){
       const auto v=value(text.substr(text.find('{')));asked.push_back(v);
       if (str(v,"type")=="mpTicket") ticketLine=text;
@@ -194,14 +198,18 @@ struct Copy {
   std::string take() {if(!calls.ctx)assert(match->link(&calls)==1);char bytes[4096];const int n=match->take(bytes,sizeof bytes);assert(n>0);return std::string(bytes,size_t(n));}
 };
 const std::string proposal(32,'a');
-void go(Copy& c,int slot,const std::string& equiv="") {
+V go(Copy& c,int slot,const std::string& equiv="",const std::string& encoded="",const std::string& access="") {
   assert(c.site.wires.size()==1);auto q=c.site.wires[0];assert(q->url.find("accept=1")!=std::string::npos);
   q->message(Object().str("type","proposal").str("id",proposal).text());c.loop.pump();
   assert(!q->sent.empty() && str(value(q->sent.back()),"type")=="accept");
   auto frame=Object().str("type","go").str("proposal",proposal).str("room","abcdef").num("slot",slot);
+  const auto accept=value(q->sent.back());
   if (!equiv.empty()) frame.raw("equiv",equiv);
+  if (!encoded.empty()) frame.str("signedTicket",encoded);
+  if (!access.empty()) frame.str("ticket",access);
   q->message(frame.text());c.loop.pump();
   assert(c.site.wires.size()==2 && q->open);
+  return accept;
 }
 const char* const PLAYERS="[{\"id\":\"alice\"},{\"id\":\"bob\"}]";
 void welcome(Copy& c,const std::string& me,const std::string& host="alice",const char* players=PLAYERS) {
@@ -218,7 +226,9 @@ void pair(Copy& a,Copy& b,const char* players=PLAYERS) {
 // aDirect: alice's own direct link comes up but bob's doesn't; alice closes hers and both relay.
 void relayed(bool roomRelays,bool aDirect=false,MatchConfig::PeerFault fault=MatchConfig::PeerFault::None) {
   Clock clock;Copy a(clock,"alice",false,fault!=MatchConfig::PeerFault::None,fault),b(clock,"bob");
-  a.direct=aDirect;b.direct=false;a.find();b.find();go(a,0);go(b,1);
+  a.direct=aDirect;b.direct=false;a.find();b.find();
+  const std::string placement("relay\0\xff",7);
+  go(a,aDirect?1:0,"",omcBase64(placement));go(b,aDirect?0:1,"",omcBase64(placement));
   auto aw=a.site.wires.back(),bw=b.site.wires.back();
   // The room passes a frame on only to a seat it has welcomed; until then it waits here.
   struct Held {bool up=false;std::vector<std::string> frames;};auto ah=std::make_shared<Held>(),bh=std::make_shared<Held>();
@@ -257,7 +267,8 @@ void relayed(bool roomRelays,bool aDirect=false,MatchConfig::PeerFault fault=Mat
   if(aDirect) assert(num(a.once("directClose"),"link")==1);
   else assert(!a.askedType("directClose"));
   assert(!b.askedType("directClose"));
-  a.take();b.take();
+  for(auto* copy:{&a,&b})
+    assert(copy->take().find("OMC_SIGNED_TICKET="+matchHex(placement)+"\n")!=std::string::npos);
   const std::string hello="relayed packet";uint8_t got[1200];
   a.calls.send(a.calls.ctx,hello.data(),hello.size());a.match->tick();clock.pump();
   if(fault==MatchConfig::PeerFault::Silent) {
@@ -272,6 +283,7 @@ void relayed(bool roomRelays,bool aDirect=false,MatchConfig::PeerFault fault=Mat
   // The restarted room welcomes us first. The same link carries packets once the peer is back.
   aw->drop();clock.pump();a.pass(10);
   assert(a.site.tickets==2 && a.site.wires.back()->url!=aw->url);
+  assert(MatchTest::placement(*a.match)==placement);
   aw=a.site.wires.back();aw->forward=route(bw,bh,"alice");bw->forward=route(aw,ah,"bob");
   welcome(a,"alice","alice","[{\"id\":\"alice\"}]");
   for(const auto& log:a.site.logs) assert(log.find("other player left")==std::string::npos);
@@ -455,6 +467,152 @@ void playerCounts() {
                     R"("players":4,"minPlayers":0)",R"("players":4,"seatsPerComputer":5)"})
     refused(MatchConfig::read(std::string(R"({"modes":[{"id":"unranked",)")+fields+"}]}",base),"{}");
 }
+void placementTickets() {
+  std::string bytes;
+  for(int i=0;i<1024;++i) bytes+=char(i);
+  const auto encoded=omcBase64(bytes);
+  for(int host:{0,1}) {
+    Clock clock;Copy a(clock,"alice",true),b(clock,"bob");
+    a.delaySeat=true;a.find();b.find();
+    assert(!a.lateSeat.empty() && a.site.wires.empty());
+    a.host->line(a.lateSeat);clock.pump();
+    if (host) a.pass(181000); // go without room access forces renewal before connecting
+    const auto access=b64(R"({"p":"alice","g":"game","m":"unranked","q":"casual","k":2,"rn":100001,"exp":100002})")+".fixture";
+    auto accept=go(a,host,"",encoded,host?"":access);
+    if (!host) assert(a.site.wires.back()->url.find(access)!=std::string::npos);
+    assert(accept.get("identity") && str(*accept.get("identity"),"mode")=="unranked");
+    assert(a.site.tickets==1+host);
+    go(b,1-host,"",encoded);pair(a,b);
+    std::string phase,text,launch;
+    assert(a.match->next(phase,text,&a.calls,launch,8192)==2);
+    assert(field(launch,"OMC_MACHINE")==std::to_string(host));
+    assert(field(launch,"OMC_SIGNED_TICKET")==matchHex(bytes));
+    assert(field(b.take(),"OMC_SIGNED_TICKET")==matchHex(bytes));
+    const auto& seat=accept.get("identity")->get("seats")->array.at(0);
+    const auto identity=field(launch,"OMC_IDENTITY");
+    assert(identity.substr(64,64)==matchHex(omcDecodeBase64(str(seat,"player"))));
+    assert(identity.substr(144)==matchHex(omcDecodeBase64(str(seat,"delegation"))));
+    // A rematch uses the same driver session. Each result closes only the held queue.
+    for (int round=0;round<2;++round) {
+      a.match->receipt("round-"+std::to_string(round));clock.pump();
+      assert(a.phase()=="matched" && MatchTest::placement(*a.match)==bytes);
+    }
+    a.match->cancel();clock.pump();
+    assert(MatchTest::placement(*a.match).empty());
+  }
+  // 1025 bytes have the same encoded length as 1024. Reject after decoding too.
+  for(const auto& bad:{omcBase64(bytes+"x"),omcBase64(bytes+"xyz"),encoded+"!",std::string("AQ==junk"),std::string("Af==")}) {
+    Clock clock;Copy a(clock,"alice"),b(clock,"bob");a.find();b.find();
+    go(a,0,"",bad);go(b,1);pair(a,b);
+    assert(a.take().find("OMC_SIGNED_TICKET=")==std::string::npos);
+  }
+  {
+    Clock clock;Copy c(clock,"alice");c.find("queue",R"({"omc_fingerprint":""})");
+    assert(!go(c,0,"",encoded).get("identity") && MatchTest::placement(*c.match).empty());
+  }
+  {
+    Clock clock;Copy c(clock,"alice");c.find();go(c,0,"",encoded);
+    assert(MatchTest::placement(*c.match)==bytes);
+    c.find();assert(MatchTest::placement(*c.match).empty());
+  }
+  {
+    Clock clock;Copy c(clock,"alice");c.find();go(c,0,"",encoded);
+    c.pass(61000);assert(c.phase()=="queue" && MatchTest::placement(*c.match).empty());
+    c.delaySeat=true;
+    auto q=c.site.wires.front();
+    q->message(R"({"type":"cancelled","reason":"didnt-start"})");clock.pump();
+    const std::string next(32,'b');
+    q->message(Object().str("type","proposal").str("id",next).text());clock.pump();
+    assert(c.phase()=="queue" && !c.lateSeat.empty());
+    c.host->line(c.lateSeat);clock.pump();
+    assert(c.phase()=="proposed" && value(q->sent.back()).get("identity"));
+    q->message(Object().str("type","go").str("room","abcdef").str("proposal",proposal).str("signedTicket",encoded).text());
+    clock.pump();assert(c.phase()=="proposed" && MatchTest::placement(*c.match).empty());
+    q->message(Object().str("type","go").str("room","abcdef").str("proposal",next).num("slot",0).text());
+    clock.pump();assert(c.phase()=="room" && MatchTest::placement(*c.match).empty());
+  }
+}
+void placementRetries() {
+  const std::string bytes="placement",encoded=omcBase64(bytes),next(32,'b');
+  const auto offer=Object().str("type","proposal").str("id",next).text();
+  const auto cancelled=Object().str("type","cancelled").str("reason","didnt-start").str("proposal",proposal).text();
+  const auto close=R"(yg {"push":{"type":"direct","event":"close","link":1,"code":"peer_left"}})";
+  // A v1 link() claims the launch even before the caller supplies a large enough buffer.
+  for(bool peer:{false,true}) {
+    Clock clock;Copy a(clock,"alice"),b(clock,"bob");a.find();b.find();
+    go(a,0,"",encoded);go(b,1,"",encoded);pair(a,b);
+    assert(a.match->link(&a.calls)==1 && a.match->take(nullptr,0)==-2);
+    if (peer) a.site.wires.front()->message(cancelled);
+    else a.match->line(close);
+    clock.pump();
+    assert(a.phase()=="matched" && MatchTest::placement(*a.match)==bytes);
+    assert(field(a.take(),"OMC_SIGNED_TICKET")==matchHex(bytes));
+    a.calls.done(a.calls.ctx);a.calls.ctx=nullptr;a.pass(10);
+    assert(a.phase()=="idle" && !MatchTest::hasFindSeed(*a.match));
+  }
+  // An unclaimed launch is withdrawn even after the queue socket disappears.
+  // The next proposal, on either the same or a new socket, uses the original Find key.
+  enum Failure { Peer, Direct, QueueThenDirect };
+  for(auto failure:{Peer,Direct,QueueThenDirect}) {
+    Clock clock;Copy a(clock,"alice"),b(clock,"bob");a.find();b.find();
+    const auto first=go(a,0,"",encoded);go(b,1,"",encoded);pair(a,b);
+    assert(a.phase()=="matched" && first.get("identity"));
+    auto q=a.site.wires.front();
+    if (failure==QueueThenDirect) { q->drop();clock.pump(); }
+    if (failure==Peer) q->message(cancelled);
+    else a.match->line(close);
+    clock.pump();
+    assert(a.phase()=="queue" && MatchTest::placement(*a.match).empty());
+    std::string phase,text,launch;
+    assert(a.match->next(phase,text,&a.calls,launch,8192)!=2 && launch.empty());
+    if (failure==Direct) a.pass(5001);
+    if (failure!=Peer) q=a.site.wires.back();
+    assert(q->open);
+    q->message(offer);clock.pump();
+    const auto retry=value(q->sent.back());
+    assert(str(retry,"proposal")==next && retry.get("identity"));
+    assert(str(*retry.get("identity"),"session")==str(*first.get("identity"),"session"));
+    a.match->cancel();assert(!MatchTest::hasFindSeed(*a.match));
+  }
+  {
+    // A slow seat refresh must not spend the entire proposal window.
+    Clock clock;Copy c(clock,"alice");c.find();go(c,0,"",encoded);
+    c.delaySeat=true;auto q=c.site.wires.front();
+    q->message(cancelled);clock.pump();assert(!c.lateSeat.empty());
+    q->message(offer);clock.pump();c.pass(1999);assert(c.phase()=="queue");
+    c.pass(1);assert(c.phase()=="proposed");
+    const auto accept=value(q->sent.back());
+    assert(str(accept,"type")=="accept" && str(accept,"proposal")==next && !accept.get("identity"));
+    const auto count=q->sent.size();
+    c.host->line(c.lateSeat);clock.pump();assert(q->sent.size()==count);
+    q->message(Object().str("type","go").str("room","abcdef").str("proposal",next).str("signedTicket",encoded).text());
+    clock.pump();assert(c.phase()=="room" && MatchTest::placement(*c.match).empty());
+  }
+  for(bool oldFirst:{false,true}) {
+    // A 1006 during a held requeue replaces the refresh. Deliver both replies in either order.
+    Clock clock;Copy c(clock,"alice");c.find();go(c,0,"",encoded);c.pass(11000);
+    c.delaySeat=true;auto q=c.site.wires.front();
+    q->message(cancelled);clock.pump();const auto stale=c.lateSeat;
+    q->drop();clock.pump();const auto current=c.lateSeat;
+    assert(!stale.empty() && current!=stale);
+    c.host->line(oldFirst?stale:current);clock.pump();
+    c.host->line(oldFirst?current:stale);clock.pump();
+    assert(c.site.wires.size()==3);
+    q=c.site.wires.back();q->message(offer);clock.pump();
+    const auto accept=value(q->sent.back());
+    assert(accept.get("identity") && accept.get("identity")->get("seats")->array.size()==1);
+  }
+  for(int offset:{-172800,172800}) {
+    // The signed-in broker has corrected its time against the site. The game's clock has not.
+    Clock clock;Copy c(clock,"alice");
+    const auto siteTime=clock.wall()/1000+offset;
+    c.host->wallClock=[siteTime]{return siteTime;};
+    c.find();const auto accept=go(c,0,"",encoded);
+    assert(accept.get("identity"));
+    const auto& seat=accept.get("identity")->get("seats")->array.at(0);
+    assert(num(seat,"notAfter")==siteTime+43200);
+  }
+}
 void tickets(bool app) {
   Clock clock;Copy a(clock,"alice",app),b(clock,"bob",app);a.find();b.find();go(a,0);go(b,1);pair(a,b);
   assert(a.phase()=="matched" && b.phase()=="matched");
@@ -510,9 +668,15 @@ void quiet() {
     assert(a.match->next(ph,tx,&a.calls,tk,8192)==1 && ph=="queue");
   }
   {
-    Clock clock;Copy a(clock,"alice"),b(clock,"bob");a.delaySeat=true;a.find();b.find();go(a,0);go(b,1);
+    Clock clock;Copy a(clock,"alice"),b(clock,"bob");a.delaySeat=true;a.find();b.find();
+    assert(!a.lateSeat.empty() && !a.askedType("netOpen"));
     auto seatless=[&]{for(const auto& l:a.site.logs)if(l.find("no player seat")!=std::string::npos)return true;return false;};
     assert(!seatless());a.pass(4100);assert(seatless());
+    assert(!go(a,0,"",omcBase64("ignored")).get("identity"));
+    a.host->line(a.lateSeat);clock.pump(); // an answer after timeout cannot change the accepted seat
+    go(b,1);pair(a,b);
+    const auto bytes=a.take();
+    assert(bytes.find("OMC_IDENTITY=")==bytes.npos && bytes.find("OMC_SIGNED_TICKET=")==bytes.npos);
   }
 }
 // Version 2: next() reports status changes, hands the link and ticket together, a link's done() ends
@@ -700,6 +864,8 @@ void ring() {
 
 }
 int main() {
+  placementTickets();
+  placementRetries();
   engineRelease();
   singlesBytes();
   playerCounts();
@@ -780,6 +946,8 @@ int main() {
     c.find("queue",R"({"guest":true})");
     c.answer(local.front(),Answer::good(R"({"app":false,"netBroker":{"mode":"internet"}})"));
     c.answer(local.back(),Answer::good(R"({"ticket":"guest"})"));
+    assert(str(local.back(),"type")=="playerSeat");
+    c.answer(local.back(),Answer::bad("unavailable","No seat."));
     assert(str(local.back(),"type")=="netOpen");
     c.answer(local.back(),Answer::good(R"({"conn":1})"));
     const auto count=local.size();

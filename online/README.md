@@ -410,6 +410,14 @@ D0 freezes the binary values, leaving their launch transport open.
 
 ### OMC0 launch
 
+For a two-player OMC0 queue, provide the gameplay `omc_fingerprint` before calling Find.
+With one local seat, Find prepares its delegation before opening the queue socket and signs
+the proposal on acceptance. If the fingerprint or delegation is unavailable, play continues
+without the proof. A matching `go.signedTicket` supplies the optional `OMC_SIGNED_TICKET`
+line alongside `OMC_IDENTITY`. Its value is the full ticket in hex, up to 1024 decoded
+bytes. Invalid base64 or larger values are omitted. Room access renewals and rematches on
+the same driver session keep that placement. A new search or requeue starts without it.
+
 One serializer writes `NAME=value\n` ticket bytes for `omc_drv_ticket`: `OMC_SECRET`,
 `OMC_MACHINE` (0 hosts, 1 joins), `OMC_TICKET_ID` (room id), `OMC_MODE` (ticket queue, else find
 mode), `OMC_SEATS`, `OMC_PLAYER_NAME`, and when present and valid `OMC_FINGERPRINT`, `OMC_ENGINE_RELEASE`, `OMC_IDENTITY` and

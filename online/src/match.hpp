@@ -111,11 +111,12 @@ private:
   using V = json::Value;
   struct Pending { std::string type; int64_t until; uint64_t generation; std::function<void(const V&)> done; bool always = false, local = false; };  // always: answered even after a cancel
   struct Link;
-  void ask(const std::string&, const std::string&, std::function<void(const V&)> = {}, int64_t timeout = 30000, bool local = false);
+  int64_t ask(const std::string&, const std::string&, std::function<void(const V&)> = {}, int64_t timeout = 30000, bool local = false);
   void hello();
   void begin();
   void ticket(bool renew = false);
-  void seat();
+  bool canProveSeat() const;
+  void seat(bool openQueue = false);
   void portSeats();
   void updateSeatRequest();
   bool guestSeats(const V&);
@@ -136,7 +137,7 @@ private:
   std::vector<std::string> offerPeers_;
   V roomPlayers_;
   bool meshOffer(const V&);
-  std::string meshAccept(const std::string&) const;
+  std::string acceptFrame(const std::string& id, const std::string& mode) const;
   bool meshCommit(const V&);
   void meshFrame(const V&, const std::string&);
   void meshOpen();
@@ -154,6 +155,7 @@ private:
   void openLink();
   void settle(bool);
   void start();
+  bool withdrawPlacement();
   void endRoom();
   void closeConn(int64_t&);
   void closeSocket(int64_t id, bool local);
@@ -180,8 +182,10 @@ private:
   bool finding_ = false, signing_ = false, broker_ = false, links_ = false, withoutApp_ = true;
   bool paused_ = false, joinedHello_ = false;
   int64_t resumeUntil_ = 0;
+  std::optional<V> waitingProposal_; // the held queue can propose again while seat zero is refreshed
   std::string accepted_; // accepted proposal, until go or its cancellation
-  bool ready_ = false, requeue_ = false, opening_ = false, askingSeat_ = false;
+  int64_t seatRequest_ = 0; // outstanding OMC0 playerSeat request
+  bool ready_ = false, requeue_ = false, opening_ = false;
   int helloTries_ = 0, player_ = -1;
   int64_t helloAt_ = 0, conn_ = 0, held_ = 0, ticketAt_ = 0, roomAt_ = 0, goAt_ = 0;
   // An invited friend still getting the build (the app's roomPreparing push): the room waits for them. At = their
@@ -190,6 +194,7 @@ private:
   int64_t pingAt_ = 0, heldPingAt_ = 0, requeueAt_ = 0, linkAt_ = 0, droppedAt_ = 0, rejoinAt_ = 0;
   int rejoinDelay_ = 0;
   std::string room_, friendRoom_, me_, peer_, secret_, proposal_, myLink_, peerLink_, connError_;
+  std::string signedTicket_; // raw placement bytes, independent of room access and its renewals
   std::string equiv_; // OMC_EQUIV: the site's signed equivalence group for this match, "" = none
   bool framed_=false;  // a queue matched/go frame named this room: its equiv (or none) is the only one
   std::string sessionSeed_, identity_, voucher_, playerName_;

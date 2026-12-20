@@ -46,20 +46,6 @@ std::string unhex(const std::string& s, size_t n) {
     out += char(16*(std::strchr(hex,s[i])-hex) + (std::strchr(hex,s[i+1])-hex));
   return out;
 }
-std::string decode(const std::string& s) {
-  constexpr auto digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  unsigned int acc=0, bits=0;
-  std::string out;
-  for (char c : s) {
-    if (c=='=') break;
-    const char* digit=std::strchr(digits,c);
-    if (!digit || !c) return {};
-    acc=(acc<<6) | unsigned(digit-digits);
-    bits+=6;
-    if (bits>=8) out+=char(acc>>(bits-=8));
-  }
-  return omcBase64(out)==s ? out : "";
-}
 std::string proof(const std::string& path, const std::string& owner, const std::string& body) {
   return "[\"pool-proof-1\"," + json::quote(path) + "," + json::quote(owner) + "," + body + "]";
 }
@@ -249,7 +235,7 @@ int Pool::submit(const yg_pool_request& r) {
         const auto choices=json::parse(extra);
         if (v.str("Member")!=member_ || !choices || choices->object.size()!=2) return fail(invalid);
         for (auto& e:v.get("Roster")->array)
-          if (decode(str(*choices,str(e,"ID").c_str())).size()!=64) return fail(invalid);
+          if (omcDecodeBase64(str(*choices,str(e,"ID").c_str())).size()!=64) return fail(invalid);
         path="/claims"; job->headers.str("Pool-Choices",omcBase64(extra));
       }
       break;
@@ -457,7 +443,7 @@ void Pool::receive(Work job, Answer a) {
     if (status!="held" && status!="committed" && status!="cancelled" && status!="expired" && status!="declined")
       return finish(job,badReply);
     if (job->kind==YG_POOL_STARTED && status!="committed") return finish(job,badReply);
-    if (status=="committed" ? decode(str(v,"Ticket")).empty() : v.get("Ticket")!=nullptr) return finish(job,badReply);
+    if (status=="committed" ? omcDecodeBase64(str(v,"Ticket")).empty() : v.get("Ticket")!=nullptr) return finish(job,badReply);
     if (v.get("Reason")) {
       if (status!="cancelled" || v.str("Reason")!="failed_start") return finish(job,badReply);
       job->reason="failed_start";
@@ -475,7 +461,7 @@ bool Pool::verified(const V& v) const {
   if (votes.object.size()!=roster.size()) return false;
   for (auto& e:roster) {
     const auto owner=str(e,"Owner"), id=str(e,"ID");
-    const auto sig=decode(str(votes,id.c_str()));
+    const auto sig=omcDecodeBase64(str(votes,id.c_str()));
     const auto bytes=proof("/votes",owner,ballot(offer,id));
     uint8_t key[32];
     if (seatMode_ && owner==member_) std::memcpy(key,session_->publicKey().data(),32);
