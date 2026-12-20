@@ -487,7 +487,8 @@ void Match::ticket(bool renew) {
         std::make_shared<OmcSession>(findSeed_),str(*result,"ticket"),active_.slug,
         active_.selected.pool,active_.selected.id,active_.profile.empty()?active_.slug+"@0":active_.profile,
         lower(active_.fingerprint),str(parse(target_),"channel"),
-        verified.empty()?"declared:"+lower(sha)+":0":"verified:"+verified,guest(),loop_.now(),!guest() && !withoutApp_});
+        verified.empty()?"declared:"+lower(sha)+":0":"verified:"+verified,
+        active_.engineRelease,guest(),loop_.now(),!guest() && !withoutApp_});
       wipe(findSeed_); wipe(request_);
       std::lock_guard lock(snapshot_);
       poolFind_=std::move(admitted);

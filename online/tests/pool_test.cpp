@@ -448,16 +448,19 @@ std::string seatEntry(const std::string& id,bool withdraw=false) {
   return Object().str("ID",id).str("Owner","race:seat-"+id).str("Declaration",seatDeclared).str("Region","na")
     .num("Rating",100).num("Seq",2).num("Until",1900000030000).flag("Withdraw",withdraw).str("BuildID",declaredBuild).text();
 }
-std::shared_ptr<Pool> scripted(Script& r,const std::string& first) {
+std::shared_ptr<Pool> scripted(Script& r,const std::string& first,
+                               std::optional<std::string> release={},bool guest=false) {
   PoolFind find{std::make_shared<OmcSession>(std::string(32,'Z')),first,"race","shared","race","kart",fp,"",
-    declaredBuild,false,-1000000000LL,true};
+    declaredBuild,release,guest,-1000000000LL,!guest};
   yg_pool_config c{};
-  c.game="race"; c.seat=seat.c_str(); c.mode="race"; c.pool="shared"; c.profile="kart"; c.fingerprint=fp.c_str(); c.channel="";
+  c.guest=guest; c.game="race"; c.seat=seat.c_str(); c.mode="race"; c.pool="shared"; c.profile="kart"; c.fingerprint=fp.c_str(); c.channel="";
   c.key=[](void*,const char*,unsigned char*) { return 0; };
   char error[256];
-  auto p=Pool::open(c,[&r](V m,std::shared_ptr<const OmcSession>,Answered done) {
+  auto p=Pool::open(c,[&r,release,guest](V m,std::shared_ptr<const OmcSession>,Answered done) {
     const auto type=m.str("type").value_or("");
-    if (type=="mpTicket") {
+    if (type=="mpTicket" || type=="omcQueue") {
+      assert(type==(guest?"omcQueue":"mpTicket"));
+      assert(release ? m.str("omc_engine_release")==release : !m.get("omc_engine_release"));
       ++r.tickets;
       const auto t=r.renewals.front();
       if (r.renewals.size()>1) r.renewals.pop_front();
@@ -497,10 +500,12 @@ void renewals() {
     auto& w=submitted(p,YG_POOL_ENTRY,seatEntry(seat,true));
     assert(!*w.error && r.used==std::vector<std::string>{verified});
   }
-  { // A consistent renewal replaces the ticket.
+  // Both brokers must renew with the exact Find release, or omit the field when unknown.
+  for (bool guest : {false,true}) for (bool known : {false,true}) {
     const auto again=seatTicket("",now+900);
     Script r; r.renewals={again};
-    auto& e=submitted(scripted(r,seatTicket("",now+600)),YG_POOL_ENTRY,seatEntry(seat));
+    const auto release=known?std::optional<std::string>("Net-1.RC"):std::nullopt;
+    auto& e=submitted(scripted(r,seatTicket("",now+600),release,guest),YG_POOL_ENTRY,seatEntry(seat));
     assert(!*e.error && r.tickets==1 && r.used==std::vector<std::string>{again});
   }
   { // After a crash a fresh Find learns the claim that still holds it, and exits its old alias.

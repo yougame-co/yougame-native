@@ -145,6 +145,7 @@ std::shared_ptr<Pool> Pool::open(const yg_pool_config& c, PoolSend send, char* e
   if (find) {
     p->seatMode_=true; p->session_=find->session;
     p->ticket_=find->ticket; p->issued_=find->issued; p->build_=find->build;
+    p->engineRelease_=find->engineRelease;
   } else {
     std::string seed(reinterpret_cast<const char*>(c.session_seed),32);
     p->session_=std::make_shared<OmcSession>(seed);
@@ -310,6 +311,8 @@ void Pool::admit(Work job) {
   const auto pub=matchHex(session_->publicKey());
   Object ticket;
   ticket.str("type",guest_?"omcQueue":"mpTicket").str("mode",mode_).str("omc_fingerprint",fingerprint_);
+  // Renew on the same line as Find, including withdrawals signed for the original declaration.
+  if (engineRelease_) ticket.str("omc_engine_release",*engineRelease_);
   if (guest_) ticket.str("profile",profile_).str("name",pool_).str("channel",channel_);
   else ticket.num("players",2).flag("ranked",false).str("omc_session",pub)
     .raw("lobby",Object().num("version",1).num("minPlayers",2).num("maxLocalPlayers",1).str("compatibility",pool_).text());
