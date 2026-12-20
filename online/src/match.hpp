@@ -60,6 +60,7 @@ class OmcSession;
 struct PoolFind {
   std::shared_ptr<const OmcSession> session;
   std::string ticket, game, pool, mode, profile, fingerprint, channel, build;
+  std::optional<std::string> engineRelease;
   bool guest;
   int64_t issued;
   bool app = false; // admitted by the YouGame app (stdio relay or its local channel), not this process

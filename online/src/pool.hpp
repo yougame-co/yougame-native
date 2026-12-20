@@ -4,6 +4,7 @@
 #include "rooms.hpp"
 #include <deque>
 #include <mutex>
+#include <optional>
 
 namespace ygonline {
 struct PoolFind;
@@ -40,6 +41,7 @@ private:
   bool guest_ = false;
   bool seatMode_ = false;
   std::string ticket_, build_;
+  std::optional<std::string> engineRelease_;
   int64_t issued_ = 0;
   void* ctx_ = nullptr;
   decltype(yg_pool_config::sign) sign_ = nullptr;
