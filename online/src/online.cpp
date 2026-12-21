@@ -61,6 +61,14 @@ void privateClose(void*) {}
 void privateHeard(void*,const char*,size_t);
 int privateConnects(void*,const char*,size_t);
 
+bool roomReport(const json::Value& request) {
+  if (request.str("type")!="netSend") return false;
+  const auto data=request.str("data");
+  if (!data) return false;
+  const auto frame=json::parse(*data);
+  return frame && (frame->str("type")=="matchVoid" || frame->str("type")=="matchReceipt");
+}
+
 bool appSaysStaging() {
   const char* value=match_getenv("YOUGAME_STAGING");
   return value && !std::strcmp(value,"1");
@@ -230,6 +238,32 @@ struct Session {
     c.log=[](void*,int,const char* text){ if (text && std::strncmp(text,"YouGame online: ",16)) logOut(text); };
     client=yg_init(&c)==0;
   }
+  // The caller holds relayLock. Keep private replies separate from the game's own requests.
+  bool relayRequest(json::Value& request) {
+    for (auto& [k,item]:request.object) if (k=="id" && item.type==json::Value::Type::Number) item.number+=double(PRIVATE_ID);
+    const auto text="yg "+dump(request);
+    return relayOut && relayOut(relayTo,text.data(),text.size())==0;
+  }
+  bool drainReports() {
+    bool sent=false;
+    // No more pump turns. Journal raw results locally and give only the room's
+    // terminal frames to the same broker that owns the connection.
+    for (const auto& line:outgoing) {
+      const auto at=line.find('{');
+      if (at==std::string::npos) continue;
+      auto v=json::parseLoose(line.substr(at));
+      if (!v) continue;
+      if (v->str("type")=="matchReceipt") localLine(line);
+      else if (roomReport(*v)) {
+        if (relayed) {
+          std::lock_guard lock(relayLock);
+          if (relayRequest(*v)) sent=true;
+        } else if (client && connected && yg_write_line(line.data(),line.size())==0) sent=true;
+      }
+    }
+    outgoing.clear();
+    return sent;
+  }
   void pump() {
     if (closing) return;
     if (client) {
@@ -259,9 +293,7 @@ struct Session {
           if (id && !relayHello.empty()) match->line("yg {\"re\":"+std::to_string(*id)+",\"ok\":true,\"result\":"+relayHello+"}\n");
           continue;
         }
-        for (auto& [k,item]:v->object) if (k=="id" && item.type==json::Value::Type::Number) item.number+=double(PRIVATE_ID);
-        const auto text="yg "+dump(*v);
-        if (relayOut(relayTo,text.data(),text.size())!=0) { outgoing.clear(); match->disconnected(); break; }
+        if (!relayRequest(*v)) { outgoing.clear(); match->disconnected(); break; }
       }
     }
     if (match) match->tick();
@@ -369,10 +401,11 @@ int privateOpen(void* ctx,int,Say say,void* to) {
 }
 int privateWrite(void* ctx,const char* line,size_t len) {
   auto* s=static_cast<Session*>(ctx);
-  if (s->closing) return 0;
   const std::string text(line,len); const auto at=text.find('{');
   auto v=at==std::string::npos?std::optional<json::Value>{}:json::parseLoose(text.substr(at));
   if (!v) return 0;
+  // Returning failure stops the SDK writer, possibly ahead of the final report.
+  if (s->closing && !roomReport(*v)) return 1;
   for (auto& [k,item]:v->object) if (k=="id" && item.type==json::Value::Type::Number) item.number+=double(PRIVATE_ID);
   s->loop.post([s,run=s->hostRun.load(),text="yg "+dump(*v)+"\n"]{if (run==s->hostRun) s->host->line(text);}); return 1;
 }
@@ -429,19 +462,14 @@ void close(void*) {
     s->loop.post([p=s.get()] {
       try {
         p->loop.after(3000,[p]{p->loop.stop();});
-        // The SDK discards its stdio outbox on exit. Give any result still
-        // waiting for a pump to our journal while the original site is active.
-        if (p->relayed) {
-          p->relayed=false;
-          for (const auto& line:p->outgoing) {
-            const auto at=line.find('{');
-            if (at==std::string::npos) continue;
-            const auto v=json::parseLoose(line.substr(at));
-            if (v && v->str("type")=="matchReceipt") p->localLine(line);
-          }
-        }
+        // Cancellation itself can queue the room's only void. Drain after it.
+        const bool reporting=p->match->reportingRoom(); // the last pump may already have queued it
         if (!p->match->finishLink(true)) p->match->cancel();
-        p->host->end([p]{p->loop.stop();});
+        const auto finish=[p]{p->host->end([p]{p->loop.stop();});};
+        // Both SDK transports enqueue asynchronously. Allow a writer turn
+        // (including the private host callback) inside the overall close bound.
+        if (p->drainReports() || reporting) p->loop.after(300,finish);
+        else finish();
       } catch (...) { p->loop.stop(); }
     });
     std::unique_lock lock(s->sinks, std::defer_lock);

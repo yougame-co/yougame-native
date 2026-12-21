@@ -23,7 +23,7 @@ cc "${flags[@]}" -std=c99 -fPIC -fvisibility=hidden -I $N/third_party/monocypher
 cc "${flags[@]}" -std=c99 -fPIC -fvisibility=hidden -I $N/third_party/monocypher -I $N/third_party/omc/include -c $N/third_party/monocypher/monocypher-ed25519.c -o "$O/ed.o"
 cc "${flags[@]}" -std=c99 -fPIC -fvisibility=hidden -I $N/third_party/omc/include -c $N/third_party/omc/room_relay.c -o "$O/room_relay.o"
 objects=("$O/mono.o" "$O/ed.o" "$O/room_relay.o")
-for src in "$N"/src/{host,site_calls,pool,shared,receipts,rooms,together,links,player_key,match,mesh,match_link,replays}.cpp "$L/json.cpp"; do
+for src in "$N"/src/{host,site_calls,pool,shared,receipts,rooms,together,links,player_key,match,mesh,hosted,match_link,replays}.cpp "$L/json.cpp"; do
   obj="$O/$(basename "${src%.cpp}").o"
   c++ "${flags[@]}" -std=c++17 -Wall -Wextra -fPIC -fvisibility=hidden -I $N/src -I $N/.. -I $N/third_party/monocypher -I $N/third_party/omc/include -I $L -c "$src" -o "$obj"
   objects+=("$obj")
@@ -37,6 +37,7 @@ done
 # Page helpers are present in the monorepo only. No npm packages needed.
 if [ -f ../../../web/test/ts-resolver.mjs ] && command -v node >/dev/null && node -p "process.features.typescript || ''" | grep -q .; then
   node --import ../../../web/test/ts-resolver.mjs tests/site_parity.mjs "$O/site_calls"
+  node --import ../../../web/test/ts-resolver.mjs tests/hosted_parity.mjs "$O/mesh"
 fi
 # The actual POSIX replay file operations, with no networking or credential-store implementation.
 c++ "${flags[@]}" -std=c++17 -Wall -Wextra -DYGONLINE_REPLAY_FILES_ONLY -I $N/src -I $L -c "$N/src/posix.cpp" -o "$O/replay_files.o"

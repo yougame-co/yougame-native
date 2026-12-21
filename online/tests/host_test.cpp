@@ -149,6 +149,15 @@ int main() {
     CHECK(site.asked.back().body.find(R"("omc_session":")" + session + "\"") != std::string::npos);
     host.line("yg {\"id\":14,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"omc_session\":\"" + std::string(63, 'b') + "\"}\n");
     CHECK(site.asked.back().body.find("omc_session") == std::string::npos);
+    const auto privateTicket = Object().num("id", 32).str("type", "mpTicket").num("players", 4)
+        .str("mode", "2v2").str("room", "abcdef").str("queue", "private").num("local_players", 1)
+        .num("omc_major", 1).str("omc_fingerprint", tag).str("omc_session", session)
+        .str("omc_player", std::string(64,'c')).text();
+    host.line("yg " + privateTicket + "\n");
+    const auto posted=json::parse(site.asked.back().body);
+    CHECK(posted && posted->str("queue")=="private" && posted->str("room")=="abcdef" &&
+          posted->str("omc_session")==session && posted->str("omc_fingerprint")==tag &&
+          posted->str("omc_player")==std::string(64,'c'));
     // For the pool's build-pair record: this program's hash always, the game's omc HELLO name when the find gave one.
     CHECK(site.asked.back().body.find(R"("copy_sha256":")" + std::string(64, 'a') + "\"") != std::string::npos);
     CHECK(site.asked.back().body.find("copy_build") == std::string::npos);

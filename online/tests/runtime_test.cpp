@@ -279,6 +279,60 @@ void relayReceiptShutdown() {
     s->loop.clear(); shuttingDown=false; // normally reset by ensure's worker
   }
 }
+void roomReportShutdown() {
+  for (bool app:{false,true}) for (bool receipt:{false,true}) {
+    MatchConfig cfg;cfg.staging=true;
+    auto s=fixture(cfg);
+    auto& site=static_cast<Site&>(*s->platform);
+    std::vector<std::string> lines;
+    std::function<void()> forward;
+    if (app) {
+      assert(relay(nullptr,1,[](void* ctx,const char* p,size_t n){
+        static_cast<std::vector<std::string>*>(ctx)->emplace_back(p,n);return 0;
+      },&lines)==1);
+      s->relayed=true;
+    } else {
+      // Standalone SDK outbox to the real in-process Host and a fake room socket.
+      yg_config local{};local.game_slug="";local.log=[](void*,int,const char*){};
+      assert(yg_init(&local)==0 && !yg__g.thread_up);
+      yg__g.transport=YG_TRANSPORT_LOCAL;yg__g.local_state=YG__CONNECTED;
+      s->client=s->connected=true;
+      const auto t=b64(R"({"p":"alice","g":"game","m":"2v2","q":"casual","c":"abcdef","k":4,"exp":1300})")+".fixture";
+      s->host->heard("yg "+Object().raw("result",Object().str("url","wss://rooms-staging.yougame.co").str("ticket",t).text()).text());
+      s->host->line("yg "+Object().num("id",1).str("type","netOpen").str("ticket",t).text());
+      s->loop.turn();
+      assert(site.wires.size()==1);
+      forward=[&]{
+        if (auto* out=yg__take_out()) {
+          lines.emplace_back(out->line,out->len);
+          assert(privateWrite(s.get(),out->line,out->len)==1);
+          free(out->line);free(out);
+        }
+        s->loop.after(5,forward);
+      };
+      s->loop.after(5,forward);
+    }
+    MatchTest::committedRoom(*s->match,receipt);
+    // No session pump. Close must pick up either the queued proof or its own cancellation void.
+    std::thread worker([s]{ s->loop.run(); s->stopped.set_value(); });
+    if (app) relay(nullptr,1,nullptr,nullptr);
+    else close(nullptr);
+    worker.join();
+    assert(lines.size()==1 && s->outgoing.empty());
+    const auto request=value(lines.front().substr(3));
+    assert(request.str("type")=="netSend" && num(request,"conn")==1 && (num(request,"id")>=PRIVATE_ID)==app);
+    const auto report=value(str(request,"data"));
+    assert(report.str("room")=="abcdef" && report.str("matchId")=="game-7" && num(report,"rev")==7);
+    if (receipt) assert(report.str("type")=="matchReceipt" && report.str("receipt")==omcBase64("proof"));
+    else assert(report.str("type")=="matchVoid" && report.str("reason")=="drop");
+    if (!app) {
+      const auto& wire=*site.wires[0];
+      assert(!wire.open && wire.sent.size()==2 && wire.sent[0]==str(request,"data") && wire.sent[1]==R"({"t":"leave"})");
+      yg_shutdown();
+    }
+    s->loop.clear();shuttingDown=false;
+  }
+}
 void shutdown() {
   yougame_online_replay_root("first");
   auto s=ensure();assert(s);std::weak_ptr<Session> weak=s;
@@ -389,4 +443,4 @@ void untouchedWithoutApi() { // a game that never called yougame_online_match() 
   char text[1024];assert(s.match->status(text,sizeof text)>0 && str(value(text),"phase")!="room");
   assert(s.outgoing.empty() && heard.size()==1);
 }
-int main() {untouchedWithoutApi();poolClientRoute();runtime(false);runtime(true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();shutdown();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}
+int main() {untouchedWithoutApi();poolClientRoute();runtime(false);runtime(true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();roomReportShutdown();shutdown();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}

@@ -777,7 +777,12 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
       // The page's own request for a native game (web/src/components/Player.tsx, "mpTicket").
       Object o;
       o.str("slug", slug_).str("native_build", buildId_).str("player_id", anonymousId_).str("name", playerName_.empty() ? "Player" : playerName_);
-      o.flag("anonymous", false).str("queue", m.flag("ranked").value_or(false) ? "ranked" : "casual");
+      const auto seatKey = text(m, "omc_player");
+      const bool hosted = m.str("queue") == "private" && !text(m, "room").empty() &&
+                          m.integer("omc_major", 1, 1) && m.integer("local_players", 1, 1) &&
+                          seatKey.size() == 64 && seatKey.find_first_not_of("0123456789abcdef") == std::string::npos;
+      if (hosted) o.str("omc_player", seatKey);
+      o.flag("anonymous", false).str("queue", hosted ? "private" : m.flag("ranked").value_or(false) ? "ranked" : "casual");
       for (const char* key : {"links_flag", "players", "mode", "lobby", "public", "direct", "room", "local_players", "omc_seats", "omc_major", "omc_minor"})
         if (const V* value = m.get(key)) o.raw(key, dump(*value));
       if (text(m, "afterMatch") == "stay") o.str("after_match", "stay");

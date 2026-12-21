@@ -23,6 +23,13 @@ struct MatchTest {
   static bool hasFindSeed(const Match& m) { return !m.findSeed_.empty(); }
   static const std::string& placement(const Match& m) { return m.signedTicket_; }
   static void ready(Match& m) { m.output_=std::string(96,'x'); m.handed_=true; m.failed_=false; m.phase_="matched"; }
+  static void committedRoom(Match& m,bool receipt) {
+    m.conn_=1; m.friendRoom_="abcdef";
+    auto& h=m.hosted_.emplace();
+    h.revision=7; h.matchId="game-7"; h.committed=true;
+    m.send(m.conn_,R"({"t":"ping"})"); // unrelated traffic must not be drained on close
+    if (receipt) m.hostedReport("proof",nullptr);
+  }
   static void wipes(Match& m,bool cancel) {
     m.sessionSeed_=std::string(32,'s'); m.identity_=std::string(272,'i'); m.secret_=std::string(64,'k'); ready(m);
     const std::vector<std::pair<const std::string*,size_t>> keys={{&m.sessionSeed_,32},{&m.identity_,272},{&m.secret_,64},{&m.output_,96}};

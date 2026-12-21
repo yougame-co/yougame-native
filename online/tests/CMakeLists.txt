@@ -1,6 +1,6 @@
 # Mirror run.sh with a fake platform and the real Win32 replay file operations.
 add_library(online_test_core STATIC ../src/host.cpp ../src/site_calls.cpp ../src/pool.cpp ../src/shared.cpp ../src/receipts.cpp ../src/rooms.cpp
-  ../src/together.cpp ../src/links.cpp ../src/player_key.cpp ../src/match.cpp ../src/mesh.cpp
+  ../src/together.cpp ../src/links.cpp ../src/player_key.cpp ../src/match.cpp ../src/mesh.cpp ../src/hosted.cpp
   ../src/match_link.cpp ../src/replays.cpp "${online_link}/json.cpp")
 target_compile_features(online_test_core PUBLIC cxx_std_17)
 target_include_directories(online_test_core PUBLIC .. ../.. ../src "${online_link}")

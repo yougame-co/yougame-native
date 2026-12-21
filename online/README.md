@@ -365,8 +365,11 @@ pinned 32-byte public key and the kit's highest supported minor (0 for D0).
 A null key disables it. Use the issuer for the chosen pool or private room.
 Also add the token `omc1:<max minor>` (e.g. `"omc1:0"`) to the caps your game sends
 YouGame (`yg {"caps":[...]}`); without it YouGame offers OMC0 only (omc #115).
-Only declared modes selected for more than two players opt in. Ordinary
-singles still use the legacy ticket and link. No fallback after an OMC1 offer.
+Declare a mode with a pool named `omc-1:<name>` for explicit OMC1, including
+two-player interoperability checks. Find sends the exact pool name and requires
+an issuer pin and a declared mode. Keep ordinary singles in their existing
+`omc-0:` pool. The joint-pool v1 member API remains pair-only. No fallback
+after an OMC1 offer.
 
 Poll `next` for status. When the phase is `matched`, call
 `take_omc1(&config, &callbacks, &minor)` with zeroed `omc_config_v4` and
@@ -384,7 +387,7 @@ packet MACs, retries, timeouts and authenticated LEAVEs, and signs results.
 The following JSON fields define this library's proposed broker contract.
 D0 freezes the binary values, leaving their launch transport open.
 
-* Find uses lobby compatibility `OMC1:<pool>`, `omc_major`, `omc_minor`,
+* Find uses the literal `omc-1:<name>` or, for unversioned group pools, `OMC1:<pool>`, `omc_major`, `omc_minor`,
   `local_players`, `omc_session` and `omc_seats` in local order. Each
   `playerSeat` request includes the zero-based `seat`. Its response fields
   `player`, `notAfter`, `delegation` go on the request. Vouchers stay local.
@@ -407,6 +410,31 @@ D0 freezes the binary values, leaving their launch transport open.
   major, maximum minor and ticket digest. Lower ID offers first. Only two
   yeses use direct. The room forwards an `omc` frame to its `to` connection
   and supplies the actual sender as `from`. A departure voids the group.
+
+#### Hosted private Doubles
+
+For a four-player `omc-1:` room with one player per machine, Find sends
+`queue: "private"` and the delegated public `omc_player` alongside
+`omc_session` and `omc_fingerprint`. The broker must preserve these values
+and the selected lobby when requesting admission. The site must admit
+the build to that room. A mode declaration alone cannot grant access.
+
+The host requests `omc1-offer` when all four players are connected. An
+away player keeps their seat while the others wait for their return. Each copy
+votes `ready` with the original base64 offer, claim, lobby revision and
+signed identity. The host sends `begin` after four votes. A new revision
+requires a fresh offer and votes. Machine, slot and port indices must
+agree, with the host at zero. The signed roster assigns two players to
+each team in any port order. Both the individual `start.omc1` grant
+and the `omc1-commit` replay use the same pinned ticket verification
+and three addressed links before the handoff.
+
+Send the raw receipt before `done`. The adapter submits it to the room
+under the offer's match ID and revision. Releasing without a receipt
+reports a void. Keep the broker running until the room replies. Leaving
+before all four reports arrive can void a completed match. On shutdown
+the adapter gives the broker up to 300 ms to send a queued receipt or
+void. Delivery during shutdown is best effort.
 
 ### OMC0 launch
 

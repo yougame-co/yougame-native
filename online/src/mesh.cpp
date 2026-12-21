@@ -43,7 +43,7 @@ bool roster(const std::string& r,const std::string& p,const MatchConfig& config,
   if (r.size()<2 || p.size()!=4) return false;
   const auto* b=u8(r);
   const int n=b[0], m=b[1];
-  if (n<2 || n>OMC_MAX_PEERS || m<n || m<=2 || m>OMC_MAX_PORTS ||
+  if (n<2 || n>OMC_MAX_PEERS || m<n || (m==2 && !config.namedMesh()) || m>OMC_MAX_PORTS ||
       m<config.selected.minPlayers || m>config.selected.players || r.size()!=size_t(2+n+4*m)) return false;
   out.struct_size=sizeof out;
   out.n_peers=uint8_t(n); out.n_ports=uint8_t(m);
@@ -156,13 +156,13 @@ bool Match::meshOffer(const V& f) {
 }
 
 bool Match::meshCommit(const V& f) {
-  const auto* o=f.get("omc1");
-  if (!o || !o->integer("major",1,1) || offerDigest_.empty() || mesh_) return false;
+  const auto* o=hosted_?&f:f.get("omc1");
+  if (!o || (!hosted_ && !o->integer("major",1,1)) || offerDigest_.empty() || mesh_) return false;
   auto m=std::make_shared<Mesh>();
   auto& c=m->config;
   auto& r=c.roster;
   if (!roster(offerRoster_,offerPolicy_,active_,r)) return false;
-  const auto slot=f.integer("slot",0,r.n_peers-1);
+  const auto slot=f.integer(hosted_?"machine":"slot",0,r.n_peers-1);
   if (!slot || (!me_.empty() && me_!=offerPeers_[*slot])) return false;
   c.struct_size=sizeof c; c.local_peer=uint8_t(*slot);
   m->ticket=raw(*o,"ticket");
@@ -171,11 +171,12 @@ bool Match::meshCommit(const V& f) {
   if (t.field(1)!=active_.issuerName) return false;
   const auto keyId=t.field(2);
   // D0 fixtures use the public prefix, YouGame's results keys use H(pub)[:8].
-  if (keyId!=active_.issuerKey.substr(0,8) && keyId!=omcSha256(active_.issuerKey).substr(0,8)) return false;
+  if (keyId!=omcSha256(active_.issuerKey).substr(0,8) &&
+      (hosted_ || keyId!=active_.issuerKey.substr(0,8))) return false;
   const auto id=t.field(3), game=t.field(4);
   m->profile=active_.profile.empty()?active_.slug+"@0":active_.profile;
   m->mode=active_.selected.id;
-  m->equiv=matchEquiv(&f);
+  if (!hosted_) m->equiv=matchEquiv(&f); // Hosted rooms require identical fingerprints.
   const auto fp=decode(active_.fingerprint);
   if (id.size()!=16 || fp.size()!=32 || game.size()<34 ||
       game.substr(32)!=m->profile+'\0'+m->mode || m->profile.empty() || m->profile.size()>63 ||
@@ -192,6 +193,7 @@ bool Match::meshCommit(const V& f) {
     const auto seat=t.field(5);
     if (seat.size()!=35 || uint8_t(seat[0])!=row.peer_id || uint8_t(seat[1])!=row.local_seat ||
         uint8_t(seat[2])!=row.team_id || !players.insert(seat.substr(3)).second) return false;
+    if (hosted_ && matchHex(seat.substr(3))!=hosted_->playerKeys[row.peer_id]) return false;
     if (row.peer_id==*slot) {
       if (local>=localSeats_.size() || localSeats_[local].player!=seat.substr(3) || localSeats_[local].expiry<now) return false;
       ++local;
@@ -199,6 +201,7 @@ bool Match::meshCommit(const V& f) {
   }
   const auto until=t.field(6);
   if (local!=localSeats_.size() || until.size()!=8 || number(until)<now ||
+      (hosted_ && (number(until)!=hosted_->deadline || now>=hosted_->deadline)) ||
       t.field(7)!=offerRoster_ || t.field(8)!=offerPolicy_ || t.field(9)!=offerDigest_) return false;
   const auto signedBytes="omc1 ticket"+m->ticket.substr(0,t.at);
   const auto sig=t.field(15);
@@ -208,9 +211,10 @@ bool Match::meshCommit(const V& f) {
   if (!pairs || pairs->array.size()!=size_t(r.n_peers-1)) return false;
   std::set<int> ids{int(*slot)};
   for (const auto& pair:pairs->array) {
-    const auto peer=pair.integer("peer",0,r.n_peers-1);
+    const auto peer=pair.integer(hosted_?"machine":"peer",0,r.n_peers-1);
     auto secret=raw(pair,"secret");
-    bool valid=peer && ids.insert(int(*peer)).second && secret.size()==32;
+    bool valid=peer && ids.insert(int(*peer)).second && secret.size()==32 &&
+               (!hosted_ || secret.find_first_not_of('\0')!=std::string::npos);
     for (size_t j=0;valid && j<c.n_pairs;j++)
       if (!std::memcmp(m->pairs[j].pair_secret,secret.data(),32)) valid=false;
     if (valid) {
@@ -260,6 +264,7 @@ void Match::meshFrame(const V& f,const std::string& kind) {
     me_=str(f,"me");
     roomRelay_=Object().str("t","welcome").raw("room",f.get("room")?dump(*f.get("room")):"{}").text();
   }
+  if (hostedFrame(f,kind)) return;
   if (kind=="proposal" && phase_=="room" && !mesh_ && accepted_.empty()) {
     auto id=str(f,"id");
     if (decode(id).size()!=16 || !meshOffer(f)) return meshAbort(true);
@@ -283,7 +288,8 @@ void Match::meshFrame(const V& f,const std::string& kind) {
   auto& m=*mesh_;
   const int n=m.config.roster.n_peers;
   if (kind=="welcome" && me_!=m.routes[player_].connection) return meshAbort(true);
-  if (const auto* players=kind=="go" && roomPlayers_.type==V::Type::Array?&roomPlayers_:f.get("players")) {
+  const bool grant=kind=="go" || kind=="start" || kind=="omc1-commit";
+  if (const auto* players=grant && roomPlayers_.type==V::Type::Array?&roomPlayers_:f.get("players")) {
     std::set<std::string> live;
     for (const auto& p:players->array) {
       const auto id=str(p,"id");
@@ -384,7 +390,8 @@ void Match::meshTick() {
   if (m.settled) {
     for (int i=0;i<n;i++) if (i!=player_) {
       auto& r=m.routes[i];
-      if (r.id && (r.closed || m.direct->state(r.id)==MatchChannel::Closed)) return meshAbort(false);
+      if (r.id && (r.closed || m.direct->state(r.id)==MatchChannel::Closed) &&
+          !(hosted_ && hosted_->reportUntil)) return meshAbort(false);
       if (r.pipe.ctx) omc_rr_pump(r.relay);
     }
     return;
@@ -441,7 +448,8 @@ bool Match::meshClosed(int64_t id) {
 }
 void Match::meshAbort(bool admission) {
   const std::string why=admission?"update_required":"void_all";
-  if (conn_ && phase_!="queue" && !offerDigest_.empty()) {
+  if (hosted_) hostedReport({},admission?"admission":"drop");
+  else if (conn_ && phase_!="queue" && !offerDigest_.empty()) {
     auto failure=Object().str("k","failed").str("v",why).str("commit_digest",matchHex(offerDigest_));
     send(conn_,Object().str("t","msg").raw("d",failure.text()).text());
   }
@@ -451,6 +459,10 @@ void Match::meshAbort(bool admission) {
   fail(why,why.c_str());
 }
 void Match::meshEnd() {
+  if (hosted_) {
+    hostedReport({},"drop"); // Explicit cancel or shutdown after commitment.
+    hosted_.reset();
+  }
   if (mesh_) {
     mesh_->stopped=true;
     for (auto& route:mesh_->routes) {
@@ -463,6 +475,7 @@ void Match::meshEnd() {
 }
 bool Match::meshDone(bool closing) {
   if (!mesh_ || !mesh_->finished) return false;
+  if (!closing && hosted_ && hosted_->reportUntil) return false;
   // done() can race a timer after Loop::turn took its batch. Put a marker
   // behind receipts already posted by the driver. Close is itself posted.
   // A driver may outlive the session, so only the loop posts this marker.
@@ -472,6 +485,19 @@ bool Match::meshDone(bool closing) {
     mesh_->completionQueued=true;
   }
   return false;
+}
+
+bool Match::hostedReceipt(const std::string& bytes) {
+  if (!mesh_ || !hosted_->committed || hosted_->reportUntil) return false;
+  // A late driver callback or a file from another match cannot end this room.
+  // Rooms verifies the signatures and result. Here only correlate the embedded T.
+  Ticket proof{bytes};
+  if (proof.field(1).empty() || proof.field(2).empty()) return false;
+  for (int i=0;i<mesh_->config.roster.n_ports;i++)
+    if (proof.field(3).size()!=73) return false;
+  if (proof.field(4)!=mesh_->ticket) return false;
+  hostedReport(bytes,nullptr);
+  return true;
 }
 
 int Match::takeMesh(void* config,void* callbacks,unsigned char* minor) {

@@ -223,6 +223,12 @@ MatchConfig MatchConfig::read(const std::string& bytes, MatchConfig c) {
 const char* MatchConfig::validationError() const {
   if (engineRelease && !validEngineRelease(*engineRelease)) return BAD_ENGINE_RELEASE;
   const auto& m=selected;
+  // These pool names already encode the wire major. A missing v4 handoff
+  // must never put an omc-1 listing on the legacy ticket path.
+  if (namedMesh() && (!omc1() || m.pool.size()==6))
+    return "This pool needs a game with group play enabled.";
+  if (m.pool.rfind("omc-0:",0)==0 && m.players>2)
+    return "Choose a group pool for more than two players.";
   if (m.players<2 || m.players>8 || m.minPlayers<1 || m.minPlayers>m.players ||
       seats<1 || seats>m.seatsPerComputer || m.seatsPerComputer>m.players)
     return "Couldn't read the match options.";
@@ -348,13 +354,13 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
   if (mode=="room" && str(t,"room").empty()) return fail("Choose the room to join.");
   searchText_= mode=="friend"? "Waiting for "+name+"..." : mode=="invite"? "Pick a friend in YouGame..." : mode=="room"? "Waiting for your friend..." : "Looking for an opponent...";
   const auto& selected=active_.selected;
-  if (t.flag("joint_pool")==true && (!active_.staging || mode!="queue" || selected.players!=2 ||
+  if (t.flag("joint_pool")==true && (active_.omc1() || !active_.staging || mode!="queue" || selected.players!=2 ||
       selected.seatsPerComputer!=1 || selected.pool.empty() || unhex(active_.fingerprint).size()!=32 ||
       t.flag("ranked")==true || (!guest() && !str(t,"channel").empty())))
     return fail("Choose a shared two-player queue on staging for this pool.");
   Object lobby; lobby.num("version",1).num("minPlayers",selected.minPlayers).num("maxLocalPlayers",selected.seatsPerComputer);
   // A manifest that declares its pools per mode (modes[].pool) queues in that mode's pool with no extra line.
-  if (active_.omc1()) lobby.str("compatibility","OMC1:"+selected.pool);
+  if (active_.omc1() && !active_.namedMesh()) lobby.str("compatibility","OMC1:"+selected.pool);
   else if (!selected.pool.empty()) lobby.str("compatibility",selected.pool);
   Object req; req.num("players",selected.players).str("mode",selected.id).flag("ranked",t.flag("ranked").value_or(false)).raw("lobby",lobby.text());
   // The site looks this copy's replay-equivalence group up by its omc name tag when the build posted no playback
@@ -601,14 +607,16 @@ void Match::updateSeatRequest() {
   };
   put("omc_major","1"); put("omc_minor",std::to_string(active_.maxMinor));
   put("local_players",std::to_string(active_.seats)); put("omc_seats",rows+"]");
+  if (active_.namedMesh() && !friendRoom_.empty() && active_.selected.players==4 && localSeats_.size()==1) {
+    put("queue",json::quote("private"));
+    put("omc_player",json::quote(matchHex(localSeats_[0].player)));
+  }
   wipe(request_); request_=dump(req);
   for (auto& [k,v]:req.object) if (k=="omc_seed") wipe(v.string);
 }
 // Existing rooms checkIdentity format. This binds the acceptance to the
 // proposal without ever giving another peer the session seed or vouchers.
-std::string Match::acceptFrame(const std::string& id,const std::string& mode) const {
-  auto frame=Object().str("type","accept").str("proposal",id);
-  if (localSeats_.empty()) return frame.text();
+std::string Match::acceptIdentity(const std::string& id,const std::string& mode,bool roomVote) const {
   OmcSession session(findSeed_);
   std::string rows="[";
   for (const auto& seat:localSeats_) {
@@ -620,8 +628,14 @@ std::string Match::acceptFrame(const std::string& id,const std::string& mode) co
       .str("profile",active_.profile.empty()?active_.slug+"@0":active_.profile)
       .str("fingerprint",omcBase64(unhex(active_.fingerprint))).str("mode",mode)
       .raw("seats",rows+"]").str("sig",omcBase64(session.sign("yougame accept1"+unhex(id))));
-  if (active_.omc1() && active_.engineRelease) identity.str("engine_release",*active_.engineRelease);
-  frame.raw("identity",identity.text());
+  // Rooms accepts exactly six fields. Engine release is a queue extension.
+  if (!roomVote && active_.omc1() && active_.engineRelease) identity.str("engine_release",*active_.engineRelease);
+  return identity.text();
+}
+std::string Match::acceptFrame(const std::string& id,const std::string& mode) const {
+  auto frame=Object().str("type","accept").str("proposal",id);
+  if (localSeats_.empty()) return frame.text();
+  frame.raw("identity",acceptIdentity(id,mode,false));
   if (active_.omc1()) frame.str("commit_digest",matchHex(offerDigest_));
   return frame.text();
 }
@@ -982,9 +996,14 @@ void Match::hold(bool paused) {
   if (phase_=="queue" && conn_) send(conn_,Object().str("type",paused? "pause":"resume").text());
 }
 void Match::over(bool closing) {
+  if (!closing && hosted_ && hosted_->reportUntil) return;
   // File-based drivers already left durable receipts. Never enumerate a
   // potentially unbounded directory on close. The next idle sweep logs them.
   if (!closing && phase_=="matched") sweepReceipts(true);
+  if (!closing && hosted_ && hosted_->committed) {
+    if (!hosted_->reportUntil) hostedReport({},"drop");
+    return; // Leaving before the other reports arrive would void a completed game.
+  }
   if (onOver) onOver();
   // libomc has no session-connected callback in this table. A receipt proves this was a match;
   // a driver releasing its link without one may have failed before its first checkpoint.
@@ -1044,7 +1063,7 @@ void Match::sweepReceipts(bool ending) {
     }
     auto bytes=platform_.readFile(path,32768);
     if (bytes.empty()) continue;
-    const bool ended=ending && !before_.count(path);
+    const bool ended=ending && !before_.count(path) && (!hosted_ || hostedReceipt(bytes));
     if (ended) {
       receiptSeen_=true; closeHeld(); // this match left a receipt: it started
       if (withoutApp_ && onResult) onResult(bytes);
@@ -1066,6 +1085,7 @@ void Match::sweepReceipts(bool ending) {
 void Match::receipt(const std::string& bytes) {
   if (active_.omc1() && (!mesh_ || phase_!="matched")) return; // stale callback after void_all
   if (bytes.empty() || bytes.size()>32768) return;
+  if (hosted_ && !hostedReceipt(bytes)) return;
   if (withoutApp_ && onResult) onResult(bytes);
   receiptSeen_=true; closeHeld();
   ask("matchReceipt",Object().str("receipt",matchHex(bytes)).flag("ended",true).text(),[this](const V& a){
@@ -1197,6 +1217,11 @@ void Match::tick() {
   if (held_ && now-heldPingAt_>=15000) { heldPingAt_=now; send(held_,Object().str("t","ping").num("at",now-goAt_).text()); }
   if (held_ && now-goAt_>100000) closeHeld();
   if (requeue_ && now-requeueAt_>=5000) { requeue_=false; closeHeld(); searchAgain(); }
+  if (hosted_ && hosted_->reportUntil && now>=hosted_->reportUntil) {
+    // Rooms allows 15 s from the first report. Bound our wait even if its verdict is lost.
+    over(true);
+    return;
+  }
   if (mesh_) meshTick();
   if (phase_=="room" && !peer_.empty()) {
     if (myLink_.empty()) {

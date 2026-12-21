@@ -50,7 +50,11 @@ struct MatchConfig {
   // Set only by the engine's opt-in call, never by a room or Find JSON.
   std::string issuerName, issuerKey;
   uint8_t maxMinor = 0;
-  bool omc1() const { return selected.players > 2 && !modes.empty() && issuerKey.size() == 32; }
+  bool namedMesh() const { return selected.pool.rfind("omc-1:",0)==0; }
+  bool omc1() const {
+    return !modes.empty() && issuerKey.size()==32 && (namedMesh() ||
+           (selected.players>2 && selected.pool.rfind("omc-0:",0)!=0));
+  }
   static MatchConfig read(const std::string& json, MatchConfig defaults);
   const char* validationError() const;
   std::string roomTarget(const json::Value& invite) const;
@@ -93,6 +97,7 @@ public:
   void hold(bool paused);
   void over(bool closing = false);
   bool finishLink(bool closing = false); // also checked at close, before discarding a driver's done()
+  bool reportingRoom() const { return hosted_ && hosted_->reportUntil; } // loop thread
   std::function<void(const std::string&)> onResult;
   std::function<void()> onOver;
   void receipt(const std::string& bytes);
@@ -138,8 +143,24 @@ private:
   std::vector<std::string> offerPeers_;
   V roomPlayers_;
   bool meshOffer(const V&);
+  std::string acceptIdentity(const std::string& id, const std::string& mode, bool roomVote) const;
   std::string acceptFrame(const std::string& id, const std::string& mode) const;
   bool meshCommit(const V&);
+  // Only the hosted Rooms protocol has a lobby revision and an in-room verdict.
+  struct Hosted {
+    std::string compatibility, claim, encoded, matchId, teams;
+    std::string pending, superseded; // Rooms serializes admission commands and replies by action.
+    std::vector<std::string> seats, playerKeys;
+    int64_t revision=-1, reportUntil=0;
+    uint64_t deadline=0;
+    bool committed=false, retired=false;
+  };
+  std::optional<Hosted> hosted_;
+  bool hostedFrame(const V&, const std::string& kind);
+  bool hostedLobby(const V&);
+  bool hostedOffer(const V&);
+  bool hostedReceipt(const std::string&);
+  void hostedReport(const std::string& receipt, const char* reason);
   void meshFrame(const V&, const std::string&);
   void meshOpen();
   void meshTick();
