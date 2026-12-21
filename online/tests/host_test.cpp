@@ -149,15 +149,59 @@ int main() {
     CHECK(site.asked.back().body.find(R"("omc_session":")" + session + "\"") != std::string::npos);
     host.line("yg {\"id\":14,\"type\":\"mpTicket\",\"players\":2,\"mode\":\"unranked\",\"omc_session\":\"" + std::string(63, 'b') + "\"}\n");
     CHECK(site.asked.back().body.find("omc_session") == std::string::npos);
-    const auto privateTicket = Object().num("id", 32).str("type", "mpTicket").num("players", 4)
+    // Preserve the exact pre-invite v1 and ranked OMC0 POST bytes, including the broker's metadata.
+    const std::string prefix = R"({"slug":"smash","native_build":"b1","player_id":"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a","name":"Ada","anonymous":false,)";
+    const std::string copy = R"(,"copy_version":"1.0.5-omc.2","copy_sha256":")" + tag + "\"";
+    host.line(TICKET);
+    CHECK(site.asked.back().body == prefix + R"("queue":"casual","players":2,"mode":"unranked","lobby":{"version":1})" + copy + "}");
+    const std::string singles = R"("players":2,"mode":"singles","lobby":{"version":1,"minPlayers":2,"maxLocalPlayers":1,"compatibility":"omc-0:pplus"},"omc_fingerprint":")"
+        + tag + R"(","omc_session":")" + session + "\"";
+    host.line(R"(yg {"id":31,"type":"mpTicket","ranked":true,)" + singles + "}");
+    CHECK(site.asked.back().body == prefix + R"("queue":"ranked",)" + singles + copy + "}");
+
+    const std::string player(64, 'c'), signature(128, 'd');
+    const auto row = Object().str("player", player).num("notAfter", 1800003600).str("delegation", signature);
+    const auto lobby = Object().num("version", 1).num("minPlayers", 4).num("maxLocalPlayers", 1).str("compatibility", "omc-1:pplus-2v2");
+    const auto invite = Object().num("id", 32).str("type", "mpTicket").num("players", 4).flag("ranked", false)
         .str("mode", "2v2").str("room", "abcdef").str("queue", "private").num("local_players", 1)
-        .num("omc_major", 1).str("omc_fingerprint", tag).str("omc_session", session)
-        .str("omc_player", std::string(64,'c')).text();
-    host.line("yg " + privateTicket + "\n");
-    const auto posted=json::parse(site.asked.back().body);
-    CHECK(posted && posted->str("queue")=="private" && posted->str("room")=="abcdef" &&
-          posted->str("omc_session")==session && posted->str("omc_fingerprint")==tag &&
-          posted->str("omc_player")==std::string(64,'c'));
+        .num("omc_major", 1).num("omc_minor", 3).str("omc_fingerprint", tag).str("omc_session", session)
+        .str("omc_player", player).str("omc_engine_release", "engine-1").str("copy_build", "Kit 1")
+        .raw("lobby", Object(lobby).flag("public", true).text())
+        .raw("omc_seats", "[" + Object(row).str("voucher", "local").text() + "]")
+        .str("native_build", "other").str("copy_version", "other").str("omc_seed", "local")
+        .str("direct", "other").str("own_mm", "other").flag("public", true).flag("extra", true).text();
+    host.line("yg " + invite);
+    CHECK(site.asked.back().body == prefix + R"("queue":"private","room":"abcdef","players":4,"mode":"2v2","lobby":)" +
+          lobby.text() + R"(,"local_players":1,"omc_major":1,"omc_minor":3,"omc_player":")" + player +
+          R"(","omc_seats":[)" + row.text() + R"(],"omc_fingerprint":")" + tag +
+          R"(","omc_engine_release":"engine-1","omc_session":")" + session + "\"" +
+          copy + R"(,"copy_build":"Kit 1"})");
+    const auto posted = site.asked.back().body;
+    auto friendInvite = invite;
+    friendInvite.replace(friendInvite.find("mpTicket"), 8, "mpFriendRoom");
+    said.clear();
+    host.line("yg " + friendInvite);
+    CHECK(has("\"re\":32,\"ok\":true") && site.asked.back().body == posted);
+    // Invalid invites never fall back to ranked/casual, even with a missing player or queue.
+    const auto asks = site.asked.size();
+    for (const auto* key : {"queue", "room", "players", "mode", "omc_player", "omc_session", "omc_fingerprint",
+                            "omc_major", "omc_minor", "omc_seats", "local_players", "lobby", "copy_build", "omc_engine_release"}) {
+      auto bad = invite;
+      bad.replace(bad.find(json::quote(key)), json::quote(key).size(), "\"missing\"");
+      if (std::string(key) == "copy_build" || std::string(key) == "omc_engine_release")
+        bad.insert(1, json::quote(key) + ":" + json::quote(std::string(257, 'x')) + ",");
+      said.clear();
+      host.line("yg " + bad);
+      CHECK(has("\"code\":\"badRequest\"") && site.asked.size() == asks);
+    }
+    // Only the site knows the listing's open engines. Preserve its refusal, with no second search.
+    const auto accepted = site.replies["/api/multiplayer/ticket"];
+    site.replies["/api/multiplayer/ticket"] = reply(400, R"({"code":"bad_omc1","error":"No single game version matches this invite."})");
+    said.clear();
+    host.line("yg " + invite);
+    CHECK(has("No single game version matches this invite.") && site.asked.size() == asks + 1);
+    site.replies["/api/multiplayer/ticket"] = accepted;
+    host.line(TICKET);
     // For the pool's build-pair record: this program's hash always, the game's omc HELLO name when the find gave one.
     CHECK(site.asked.back().body.find(R"("copy_sha256":")" + std::string(64, 'a') + "\"") != std::string::npos);
     CHECK(site.asked.back().body.find("copy_build") == std::string::npos);

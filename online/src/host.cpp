@@ -52,6 +52,54 @@ std::string unhex(const std::string& s) {
 }
 std::string text(const V& v, const char* key) { return v.str(key).value_or(""); }
 
+// A named OMC1 invite must never turn into a public search when a field is missing.
+// Leave ordinary pair tickets and unnamed group searches on their existing wire format.
+bool privateInvite(const V& m) {
+  const auto* lobby = m.get("lobby");
+  return m.get("omc_player") || ((m.get("room") || m.str("queue") == "private") &&
+      (m.get("omc_major") || m.get("omc_seats") || (lobby && text(*lobby, "compatibility").rfind("omc-1:", 0) == 0)));
+}
+
+// Match the desktop relay's private OMC1 allow-list. Rebuild both nested objects:
+// even a well-formed seat can contain a local voucher that must not go to the site.
+bool writePrivateInvite(const V& m, Object& out) {
+  const auto room = text(m, "room"), mode = text(m, "mode"), player = text(m, "omc_player");
+  const auto* lobby = m.get("lobby");
+  const auto* seats = m.get("omc_seats");
+  const auto minor = m.integer("omc_minor", 0, 255);
+  constexpr auto alphanumeric = "abcdefghijklmnopqrstuvwxyz0123456789";
+  if (m.str("queue") != "private" || (m.get("ranked") && m.flag("ranked") != false) ||
+      room.size() < 6 || room.size() > 12 || room.find_first_not_of(alphanumeric) != std::string::npos ||
+      mode.empty() || mode.size() > 32 || mode.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos ||
+      !m.integer("players", 4, 4) || !m.integer("local_players", 1, 1) || !m.integer("omc_major", 1, 1) || !minor ||
+      !lobby || !lobby->integer("version", 1, 1) || !lobby->integer("minPlayers", 4, 4) ||
+      !lobby->integer("maxLocalPlayers", 1, 1) || !seats || seats->array.size() != 1) return false;
+  const auto pool = text(*lobby, "compatibility");
+  if (pool.rfind("omc-1:", 0) != 0 || pool.size() < 7 || pool.size() > 32 ||
+      pool.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._:-") != std::string::npos) return false;
+  const auto& seat = seats->array.front();
+  const auto expiry = seat.integer("notAfter", 1, 9007199254740991LL);
+  const auto delegation = text(seat, "delegation");
+  const auto hex = [](const std::string& s, size_t n) {
+    return s.size() == n && s.find_first_not_of("0123456789abcdef") == std::string::npos;
+  };
+  if (!hex(player, 64) || !hex(text(m, "omc_session"), 64) || !hex(text(m, "omc_fingerprint"), 64) ||
+      seat.str("player") != player || !expiry || !hex(delegation, 128)) return false;
+  if (m.get("omc_engine_release") && !validEngineRelease(text(m, "omc_engine_release"))) return false;
+  if (m.get("copy_build")) {
+    const auto name = text(m, "copy_build");
+    if (name.empty() || name.size() > 256 ||
+        std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < ' ' || c > '~'; })) return false;
+  }
+  const auto settings = Object().num("version", 1).num("minPlayers", 4).num("maxLocalPlayers", 1).str("compatibility", pool);
+  const auto row = Object().str("player", player).num("notAfter", *expiry).str("delegation", delegation);
+  out.str("queue", "private").str("room", room).num("players", 4).str("mode", mode).raw("lobby", settings.text())
+     .num("local_players", 1).num("omc_major", 1).num("omc_minor", *minor).str("omc_player", player)
+     .raw("omc_seats", "[" + row.text() + "]");
+  // The common writer adds the checked session, fingerprint, release and copy name.
+  return true;
+}
+
 // The game displays this line directly. Preserve the route's code, but never
 // forward an internal error or leave the player without a next step.
 std::string siteReason(const Answer& failure, int status) {
@@ -225,12 +273,15 @@ void Host::line(const std::string& line) {
     return together_.request(slug_, m, done);
   }
   if (type == "gameState") return done(Answer::good("{}"));
-  if ((type == "omcQueue" || type == "mpTicket") && m.get("omc_engine_release") &&
+  // A named kit invite can use either SDK envelope. Room creation and the
+  // ordinary friend picker remain app-only.
+  const bool ticketAsk = type == "mpTicket" || (type == "mpFriendRoom" && privateInvite(m));
+  if ((type == "omcQueue" || ticketAsk) && m.get("omc_engine_release") &&
       !validEngineRelease(text(m, "omc_engine_release")))
     return done(Answer::bad("badRequest", BAD_ENGINE_RELEASE));
   // A guest search of a shared pool, no YouGame account (POST /api/omc/queue): Match::find in guest mode.
   if (type == "omcQueue") { replays_.guest(true); return omcQueue(m, done); }
-  if (type == "mpTicket") {
+  if (ticketAsk) {
     if (!m.get("omc_seats")) replays_.guest(false);
     if (refresh_.empty()) return done(SIGNED_OUT);
     return ticket(m, 0, false, [this, id = *id](const Answer& a, int retryAfter) { answer(id, a, retryAfter); });
@@ -777,15 +828,17 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
       // The page's own request for a native game (web/src/components/Player.tsx, "mpTicket").
       Object o;
       o.str("slug", slug_).str("native_build", buildId_).str("player_id", anonymousId_).str("name", playerName_.empty() ? "Player" : playerName_);
-      const auto seatKey = text(m, "omc_player");
-      const bool hosted = m.str("queue") == "private" && !text(m, "room").empty() &&
-                          m.integer("omc_major", 1, 1) && m.integer("local_players", 1, 1) &&
-                          seatKey.size() == 64 && seatKey.find_first_not_of("0123456789abcdef") == std::string::npos;
-      if (hosted) o.str("omc_player", seatKey);
-      o.flag("anonymous", false).str("queue", hosted ? "private" : m.flag("ranked").value_or(false) ? "ranked" : "casual");
-      for (const char* key : {"links_flag", "players", "mode", "lobby", "public", "direct", "room", "local_players", "omc_seats", "omc_major", "omc_minor"})
-        if (const V* value = m.get(key)) o.raw(key, dump(*value));
-      if (text(m, "afterMatch") == "stay") o.str("after_match", "stay");
+      const bool hosted = privateInvite(m);
+      o.flag("anonymous", false);
+      if (hosted) {
+        if (!writePrivateInvite(m, o))
+          return done(Answer::bad("badRequest", "Invalid private match details. Reopen the invite."), 0);
+      } else {
+        o.str("queue", m.flag("ranked").value_or(false) ? "ranked" : "casual");
+        for (const char* key : {"links_flag", "players", "mode", "lobby", "public", "direct", "room", "local_players", "omc_seats", "omc_major", "omc_minor"})
+          if (const V* value = m.get(key)) o.raw(key, dump(*value));
+        if (text(m, "afterMatch") == "stay") o.str("after_match", "stay");
+      }
       // This copy's omc name tag (Match::find puts it on the request): the site finds the copy's replay-equivalence
       // group by it when the build posted no playback result of its own. Only a 64 lower-case hex tag goes on.
       if (const std::string tag = text(m, "omc_fingerprint");
@@ -800,7 +853,7 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
       // The game's own matchmaker (Match::find puts it on the request; crossplay MATCHMAKER-PROTOCOL.md own_mm): the site
       // signs it, and rooms never pairs two seats with the same one. Only 1-32 of a-z 0-9 - goes on.
       if (const std::string om = text(m, "own_mm");
-          !om.empty() && om.size() <= 32 && om.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
+          !hosted && !om.empty() && om.size() <= 32 && om.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
         o.str("own_mm", om);
       // The game's own version, as the app's ticket sends it (desktop local-channel.ts copy_version): a copy the site
       // stood a listed build in for plays in its own version's pool (web lib/native-online-current.ts), never the
