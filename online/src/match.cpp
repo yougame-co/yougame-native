@@ -404,7 +404,7 @@ void Match::hello() {
       if (finding_ && active_.slug.empty() && str(a,"code")=="badRequest") fail(NO_SLUG);
       return;
     }
-    hello_=*r; withoutApp_=r->flag("app")==false;
+    withoutApp_=r->flag("app")==false;
     if (const auto* g=r->get("game"); g && active_.slug.empty()) {
       active_.slug=g->str("slug").value_or("");
       if (active_.version.empty()) active_.version=g->str("version").value_or("");
@@ -419,7 +419,16 @@ void Match::hello() {
     const auto brokerMode=b? str(*b,"mode"):"";
     broker_=brokerMode=="internet" || brokerMode=="yougame";
     links_=b && b->get("direct") && b->get("direct")->type==V::Type::Object;
-    if (auto* p=r->get("player")) playerName_=str(*p,"name");
+    readPlayer(*r);
+    if (const char* label=std::getenv("YOUGAME_TEST_LABEL"); label && *label) {
+      const auto* p=r->get("player");
+      const auto name=p?str(*p,"name"):"";
+      const char* state=!p?"missing":p->type==V::Type::Null?"null":name.empty()?"empty":name=="Player"?"neutral":"named";
+      platform_.log(std::string("YouGame online: test hello player=")+state+
+          " pending="+(r->flag("playerPending")==true?"yes":"no")+
+          " shared="+(r->flag("nameShared")==true?"yes":r->flag("nameShared")==false?"no":"unknown")+
+          " launch="+(playerName_.empty() || playerName_=="Player"?"neutral":"named"));
+    }
     if (finding_ && !withoutApp_ && !broker_) {
       platform_.log("YouGame online: the YouGame app gave this build no network access for online play "
                     "(its yougame-native.json needs \"net\": \"yougame\"; a test build also needs online turned on)");
@@ -431,6 +440,30 @@ void Match::hello() {
       return find("room",config_.roomTarget(*r));
     if (finding_ && broker_) begin();
   },5000);
+}
+void Match::forgetPlayer() {
+  playerName_.clear(); playerId_.clear(); playerScope_.clear();
+}
+void Match::readPlayer(const V& hello) {
+  const auto* player=hello.get("player");
+  const auto id=player?str(*player,"id"):"";
+  const auto account=str(hello,"account");
+  if (hello.flag("signedIn")==false || hello.flag("nameShared")==false ||
+      (hello.get("account") && account.empty())) return forgetPlayer();
+
+  // The local channel binds a connection to one account. A fresh answer page may still be
+  // loading when Find asks again, but its ticket must pass that binding before play can start.
+  // Other transports need an explicit account or player id to reuse a name.
+  std::string scope;
+  if (!account.empty()) scope="account:"+account;
+  else if (hello.flag("signedIn")==true && hello.str("started")=="outside" && hello.str("host")=="app")
+    scope="channel:"+active_.slug;
+  else if (!id.empty()) scope=(withoutApp_?"host:":"app:")+id;
+  if (scope.empty() || scope!=playerScope_ || (!id.empty() && id!=playerId_)) forgetPlayer();
+  if (hello.flag("playerPending")==true || !player) return;
+  const auto name=str(*player,"name");
+  if (name.find_first_not_of(" \t\r\n")==std::string::npos) return;
+  playerScope_=scope; playerId_=id; playerName_=name;
 }
 void Match::begin() {
   finding_=false;
@@ -1049,7 +1082,7 @@ void Match::rejoin() {
   rejoinAt_=now+rejoinDelay_;
   rejoinDelay_=rejoinDelay_?std::min(2000,rejoinDelay_*2):250;
 }
-void Match::disconnected() { broker_=links_=false; channel_.reset(); if (phase_!="idle") fail("YouGame closed."); }
+void Match::disconnected() { forgetPlayer(); broker_=links_=false; channel_.reset(); if (phase_!="idle") fail("YouGame closed."); }
 // A driver that writes its receipts to files (libomc's driver without host.receipt) needs no game
 // code: upload each one while no match is starting, and delete it once YouGame has it.
 void Match::sweepReceipts(bool ending) {
@@ -1119,6 +1152,7 @@ bool Match::line(const std::string& line,Broker source) {
     find("room",config_.roomTarget(*push)); return false;
   }
   if (type=="roomPreparing") { preparing(*push); return false; }
+  if (type=="signedOut" || type=="signedIn") forgetPlayer();
   if (type=="signedIn" && signing_) { signing_=false; show("queue",searchText_); hello(); ticket(); }
   if ((type=="signInFailed" || type=="signInExpired") && signing_) fail("Couldn't sign in. Try again.");
   // A close from the other broker may reuse the current connection number.

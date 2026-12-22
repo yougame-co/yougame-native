@@ -15,7 +15,7 @@ app, the feedback call can open the game's YouGame page in the player's browser.
 Pin a release tag (each tag is also a zip on the repo's Releases page):
 
 ```sh
-git clone --depth 1 --branch v0.1.19 https://github.com/yougame-co/yougame-native
+git clone --depth 1 --branch v0.1.20 https://github.com/yougame-co/yougame-native
 ```
 
 | Path | What it is |
@@ -757,8 +757,9 @@ send, room for a full 64 KB save), `busy` (64 MB of lines already wait to go out
 says too many asks at once: try again later). A call that runs out of time before its line went out
 is never sent afterwards. Any other code is the app's own and comes through as it sent it, for
 example `accountChanged` (another account signed in: the app ends the connection, and the next call
-connects again and hears the new player). When the app says how long to wait, `r->retry_after_seconds`
-holds it.
+connects again and hears the new player). When the app sets `r->retry_after_seconds`, wait at least
+that many seconds before asking again. For `notHere` while the app checks your copy, the delay can
+grow to 30 seconds, even if you reconnect.
 
 ### Play with a friend (a game started on its own, staging app only)
 

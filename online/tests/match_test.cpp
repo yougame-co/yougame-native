@@ -320,6 +320,51 @@ void opponentName() {
   assert(a.match->status(out,sizeof out)>0 && !value(out).get("opponent"));
 }
 std::string field(const std::string& bytes,const std::string& key) {const auto at=bytes.find(key+"=");assert(at!=std::string::npos);const auto start=at+key.size()+1;return bytes.substr(start,bytes.find('\n',start)-start);}
+// A fresh Find on the same attached game asks hello again. Check what the driver actually gets.
+void repeatedFindName() {
+  Clock clock; Copy a(clock,"left",true);
+  a.host->line(R"(yg {"id":900,"type":"hello","game":"game","version":"v1"})"); clock.pump();
+  a.delayHello=true;
+  const auto play=[&](const std::string& fields) {
+    Copy b(clock,"right",true);
+    a.asked.clear(); a.site.wires.clear();
+    a.find();
+    a.answer(a.once("hello"),Answer::good(
+      R"({"started":"outside","host":"app","channel":1,"netBroker":{"mode":"internet","direct":{}},)"+fields+"}"));
+    clock.pump();
+    b.find(); go(a,0); go(b,1); pair(a,b);
+    const auto name=field(a.take(),"OMC_PLAYER_NAME");
+    a.calls.done(a.calls.ctx); a.calls.ctx=nullptr; a.pass(3000); // replenish the broker's open budget
+    assert(a.phase()=="idle");
+    return name;
+  };
+  const std::string first=R"("signedIn":true,"player":{"id":"p1","name":"Blue"},"nameShared":true)";
+  const std::string waiting=R"("signedIn":true,"player":null)";
+  assert(play(first)=="Blue");
+  // A slow replacement page answers null even without playerPending once it already told a player.
+  assert(play(waiting)=="Blue");
+  assert(play(waiting+R"(,"playerPending":true)")=="Blue");
+  assert(play(R"("signedIn":true)")=="Blue");
+  assert(play(R"("signedIn":true,"player":{"id":"p1","name":"Player"},"playerPending":true)")=="Blue");
+  assert(play(R"("signedIn":true,"player":{"id":"p1","name":""},"nameShared":true)")=="Blue");
+  assert(play(R"("signedIn":true,"player":{"id":"p2","name":""},"nameShared":true)")=="Player");
+  assert(play(R"("signedIn":true,"player":{"id":"p2","name":"Gold"},"nameShared":true)")=="Gold");
+  assert(play(R"("signedIn":true,"player":{"id":"p2","name":"Gold"},"nameShared":false)")=="Player");
+  assert(play(waiting)=="Player");
+  assert(play(first)=="Blue");
+  assert(play(R"("signedIn":false,"player":null)")=="Player");
+  assert(play(waiting)=="Player");
+  assert(play(first)=="Blue");
+  a.match->disconnected();
+  assert(play(waiting)=="Player");
+  // A browser's player id can stay the same when its account changes.
+  assert(play(first+R"(,"account":"one")")=="Blue");
+  assert(play(waiting+R"(,"account":"one")")=="Blue");
+  assert(play(waiting+R"(,"account":"two")")=="Player");
+  assert(play(first+R"(,"account":"two")")=="Blue");
+  a.match->line(R"(yg {"push":{"type":"signedOut"}})");
+  assert(play(waiting+R"(,"account":"two")")=="Player");
+}
 // The site's signed equivalence group rides the ticket as OMC_EQUIV, only when it is exactly valid.
 void equivalence() {
   const std::string lo(64,'1'),mine(64,'f'),other(64,'e'); // each copy's own fingerprint is 64 'f'
@@ -871,6 +916,7 @@ void ring() {
 
 }
 int main() {
+  repeatedFindName();
   placementTickets();
   placementRetries();
   engineRelease();

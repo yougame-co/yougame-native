@@ -213,6 +213,7 @@ struct AgentContext {
   Helper* helper;
   uint16_t link;
   uint64_t generation;
+  int64_t wireAt = 0;  // poll thread only, from onWire to onRecv for the same datagram
 };
 
 struct Link {
@@ -294,6 +295,39 @@ bool setup_expired(const Link& l, int64_t now) {
   return l.firstHandshake && now - l.firstHandshake >= PROBE_LIMIT;
 }
 
+// Test copies only. One allocation at attach. Both packet paths append under Helper::m.
+// The pump alone finishes tx timing and formats completed rows outside the lock.
+struct PacketTrace {
+  static constexpr size_t LIMIT = 65536, BATCH = 32;
+  struct Row { int64_t us, durationUs; uint16_t link, bytes, depth; bool tx; };
+  Row rows[LIMIT];
+  size_t count = 0, sent = 0;
+  const int64_t start = now_ns();
+  const int64_t anchorUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  int64_t lastFlush = start;
+
+  Row* record(bool tx, uint16_t link, uint16_t bytes, uint32_t depth, int64_t wireAt = 0) {
+    if (count == LIMIT) return nullptr;
+    const int64_t now = now_ns();
+    Row& row = rows[count++];
+    row = {(now - start) / 1000, wireAt ? (now - wireAt) / 1000 : 0, link, bytes, uint16_t(depth), tx};
+    return &row;
+  }
+  // Pump only. Each line carries its own Unix epoch anchor for alignment with Orca's frame log.
+  std::string line(size_t end) {
+    std::string s = "{\"event\":\"packetTrace\",\"anchorUs\":" + std::to_string(anchorUs) + ",\"rows\":[";
+    const size_t stop = std::min(end, sent + BATCH);
+    while (sent < stop) {
+      const Row& r = rows[sent++];
+      s += "[" + std::to_string(r.us) + (r.tx ? ",\"tx\"," : ",\"rx\",") + std::to_string(r.link) +
+           "," + std::to_string(r.bytes) + "," + std::to_string(r.depth) + "," + std::to_string(r.durationUs) + "]";
+      if (sent < stop) s += ',';
+    }
+    return s + "]}";
+  }
+};
+
 struct Helper {
 #ifdef YG_LINK_EMBED
   std::recursive_mutex outputMutex;
@@ -328,6 +362,7 @@ struct Helper {
   bool attached = false, channelClosed = false;
   sec::Reader out;
   sec::Writer in;
+  std::unique_ptr<PacketTrace> trace;
   Budget outBudget, inBudget, wireIn, wireOut;
   uint32_t published[sec::DROP_REASONS] = {};
   int64_t stallSince = 0;
@@ -585,6 +620,8 @@ struct Helper {
   {
     auto* c = static_cast<AgentContext*>(user);
     Helper& h = *c->helper;
+    // Trace is fixed at attach, before creating any agent. Include contention on m in rx timing.
+    if (incoming && h.trace) c->wireAt = now_ns();
     std::lock_guard lock(h.m);
     Link* l = h.current(c);
     if (incoming && (!l || h.channelClosed)) return false;
@@ -671,6 +708,7 @@ struct Helper {
           if (!attached) break;
           switch (channel.push(in, l->id, plain, uint16_t(n))) {
             case sec::Push::Ok:
+              if (trace) trace->record(false, l->id, uint16_t(n), in.pushDepth, c->wireAt);
               ++l->inDatagrams;
               l->inBytes += uint64_t(n);
               perf.pushedAt[(in.head - 1) % sec::SLOTS] = now;
@@ -938,6 +976,9 @@ struct Helper {
       std::lock_guard lock(m);
       if (!attached) {
         attached = true;
+#ifndef YG_LINK_EMBED
+        if (v.flag("packetTrace") == true) trace = std::make_unique<PacketTrace>();
+#endif
 #ifdef _WIN32
         out.ring = channel.mem() + sec::OUT_RING;
         in.ring = channel.mem() + sec::IN_RING;
@@ -1409,6 +1450,10 @@ struct Helper {
     applyRemote(uint16_t(*link));
   }
 
+  void flushTrace(size_t end) {
+    while (trace && trace->sent < end) emit(trace->line(end));
+  }
+
   // Timers, controls and events for every link.
   void tick(int64_t now = 0) {
     struct Send { juice_agent_t* agent; uint64_t pair; std::vector<uint8_t> packet; };
@@ -1417,9 +1462,14 @@ struct Helper {
     std::vector<std::pair<uint16_t, const char*>> closes;
     std::vector<std::pair<uint16_t, juice_agent_t*>> pathChecks;
     bool corrupt = false, notReading = false;
+    size_t traceEnd = 0;
     {
       std::lock_guard lock(m);
       if (!now) now = now_ns();
+      if (trace && now - trace->lastFlush >= 100 * MS) {
+        traceEnd = trace->count;
+        trace->lastFlush = now;
+      }
       if (attached && !channelClosed) {
         const sec::Push s = channel.state(in);
         perfConsumed(now);
@@ -1478,6 +1528,7 @@ struct Helper {
     }
     for (const auto& [id, agent] : pathChecks) checkPath(id, agent);
     for (const std::string& e : events) emit(e);
+    if (traceEnd) flushTrace(traceEnd);
     for (const auto& [id, code] : closes) closeLink(id, code);
     if (corrupt) closeChannel("corrupt");
     else if (notReading) closeAll("game_not_reading");
@@ -1534,6 +1585,7 @@ struct Helper {
       size_t length = 0;
       uint64_t provenPair = 0;
       juice_agent_t* agent = nullptr;
+      PacketTrace::Row* tx = nullptr;
       bool corrupt = false;
       {
         std::lock_guard lock(m);
@@ -1560,6 +1612,7 @@ struct Helper {
           ++l->outDatagrams;
           l->outBytes += size;
           ++perf.out;
+          if (trace) tx = trace->record(true, l->id, size, out.popDepth);
         }
       }
       if (corrupt) {
@@ -1570,7 +1623,9 @@ struct Helper {
       if (agent) {
         const int64_t sendAt = now_ns();
         juice_send_pair(agent, reinterpret_cast<const char*>(sealed), length, provenPair);
-        perf.sendWaitMax = std::max(perf.sendWaitMax, now_ns() - sendAt);
+        const int64_t elapsed = now_ns() - sendAt;
+        perf.sendWaitMax = std::max(perf.sendWaitMax, elapsed);
+        if (tx) tx->durationUs = elapsed / 1000;
       }
     }
     return any;
@@ -1653,6 +1708,7 @@ struct Helper {
     }
     closeAll(nullptr);
     if (attached) channel.ringGame();
+    if (trace) flushTrace(trace->count);
 #ifndef YG_LINK_EMBED
     std::fflush(stdout);
 #endif

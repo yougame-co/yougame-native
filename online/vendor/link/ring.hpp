@@ -70,6 +70,7 @@ enum class Pop { Empty, Ok, TooLarge, Corrupt };
 struct Reader {
   uint8_t* ring = nullptr;
   uint32_t tail = 0;  // private: never read back from shared memory
+  uint32_t popDepth = 0;  // timing only, including the packet just taken
   // Copies the next slot into private memory and releases it. Corrupt: the game's head is more than
   // SLOTS ahead (or behind) of what this side consumed; the slot is not touched.
   Pop pop(uint16_t* link, uint8_t* data, uint16_t* size) {
@@ -77,6 +78,7 @@ struct Reader {
     const uint32_t fill = head - tail;
     if (fill == 0) return Pop::Empty;
     if (fill > SLOTS) return Pop::Corrupt;
+    popDepth = fill;
     const volatile uint8_t* slot = ring + RING_HEADER + (tail % SLOTS) * STRIDE;
     uint8_t header[8];
     for (int i = 0; i < 8; ++i) header[i] = slot[i];  // once: a later rewrite is never seen
@@ -97,16 +99,18 @@ enum class Push { Ok, Full, Corrupt };
 struct Writer {
   uint8_t* ring = nullptr;
   uint32_t head = 0;  // private
+  uint32_t pushDepth = 0;  // timing only, including the packet just published
   // Corrupt: the game's tail is not within SLOTS behind this side's head.
-  Push state() const {
+  Push state(uint32_t* depth = nullptr) const {
     const uint32_t fill = head - load_acquire(ring + 64);
+    if (depth && fill < SLOTS) *depth = fill + 1;
     return fill > SLOTS ? Push::Corrupt : fill == SLOTS ? Push::Full : Push::Ok;
   }
   // How many datagrams the game has read so far (its tail), for timing only; never trusted for writes.
   uint32_t consumed() const { return load_acquire(ring + 64); }
   // Drops the newest (this one) when full; never waits for the game.
   Push push(uint16_t link, const uint8_t* data, uint16_t size) {
-    const Push s = state();
+    const Push s = state(&pushDepth);
     if (s != Push::Ok) return s;
     uint8_t* slot = ring + RING_HEADER + (head % SLOTS) * STRIDE;
     put16le(slot, size);

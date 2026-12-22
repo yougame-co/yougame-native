@@ -119,6 +119,8 @@ private:
   struct Link;
   int64_t ask(const std::string&, const std::string&, std::function<void(const V&)> = {}, int64_t timeout = 30000, bool local = false);
   void hello();
+  void readPlayer(const V& hello);
+  void forgetPlayer();
   void begin();
   void ticket(bool renew = false);
   bool canProveSeat() const;
@@ -200,7 +202,7 @@ private:
   int64_t next_ = 0x100000000LL;
   uint64_t generation_ = 0, linkRun_ = 0;
   std::string phase_ = "idle", mode_, target_, request_, requestType_ = "mpTicket", searchText_;
-  V ticket_, hello_;
+  V ticket_;
   bool finding_ = false, signing_ = false, broker_ = false, links_ = false, withoutApp_ = true;
   bool paused_ = false, joinedHello_ = false;
   int64_t resumeUntil_ = 0;
@@ -219,7 +221,8 @@ private:
   std::string signedTicket_; // raw placement bytes, independent of room access and its renewals
   std::string equiv_; // OMC_EQUIV: the site's signed equivalence group for this match, "" = none
   bool framed_=false;  // a queue matched/go frame named this room: its equiv (or none) is the only one
-  std::string sessionSeed_, identity_, voucher_, playerName_;
+  std::string sessionSeed_, identity_, voucher_;
+  std::string playerName_, playerId_, playerScope_;
   std::string peerName_; // the room's name for the opponent: the matched status's "opponent"
   std::string opponent_;  // peerName_ as the match started, under snapshot_: take() runs on the game's thread
   std::string findSeed_; // a queue Find's session key seed: its public key went on the ticket (omc_session), so the seat signs with it
