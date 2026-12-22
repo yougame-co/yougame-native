@@ -241,7 +241,8 @@ immediately. Only an accepted ticket and an open queue socket set `queued` to tr
 through a proposal and goes false on socket loss, replacement, cancellation or leaving for a room.
 An accepted replacement socket sets it true again. On failure, `code` beside `error` carries the site's code (such as `busy`, `no_pool`
 or `signedOut`) or a library reason (`unreachable`, `app_closed`, `bad_options`, `other`). Codes contain
-1–40 ASCII letters, digits, underscores or hyphens. Show the words in `error` to the player.
+1–40 ASCII letters, digits, underscores or hyphens. When the site named a wait, `retry_after` is there too, in whole
+seconds (1–86400): search again no sooner. Show the words in `error` to the player.
 `status()` stays current even when `next()` has nothing new. After `YG_MATCH_FAILED` the code
 remains available until the next `find()`.
 
@@ -540,8 +541,10 @@ If casual play needs no account, set `"guest": true` whenever the YouGame app is
 A game can also choose guest play while the app is signed in. Without this option Find uses the signed-in path.
 
 A guest Find target can include `"player_name": "Blue"` for the game's own account name. This sets
-`OMC_PLAYER_NAME`, shown to players in the match through HELLO. The name is never sent to the
-site and is never proof of who someone is.
+`OMC_PLAYER_NAME`, shown to players in the match through HELLO. The search also sends it to the site, as `name`, at
+most 32 characters. The site screens it like an account name, cuts it to fit and adds where it comes from
+(“Blue · Cross-play”), and may show “Cross-play opponent” instead. It is never used to match, rate or find an account,
+and is never proof of who someone is.
 Control characters and surrounding spaces are removed and the name is capped at 256 UTF-8 bytes.
 An absent or empty name uses this queue answer's `player.name` (for example, “Guest 0427”), then
 “Player”. Signed-in searches ignore `player_name` and use the account's shared name.

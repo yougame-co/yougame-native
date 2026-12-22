@@ -59,6 +59,10 @@
 #define YG_MATCH_MODE_FRIEND "friend"
 #define YG_MATCH_MODE_ROOM "room"
 #define YG_MATCH_MODE_INVITE "invite"
+/* What a guest queue search of this version adds, for glue that also builds with older ones: the target's
+ * "player_name" goes to the site as the request's `name`, and status() has "retry_after" when the site named a wait. */
+#define YG_MATCH_GUEST_NAME 1
+#define YG_MATCH_RETRY_AFTER 1
 enum { YG_MATCH_NOTHING = 0, YG_MATCH_STATUS = 1, YG_MATCH_READY = 2, YG_MATCH_FAILED = 3 };
 typedef struct yg_match_event {
   int kind;

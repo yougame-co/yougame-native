@@ -191,6 +191,7 @@ private:
   void searchAgain();
   void rejoin();
   void fail(const std::string&, const char* reason = nullptr, std::string code = "other");
+  void failAnswer(const std::string& type,const V& answer); // a refused request: its words, code and wait
   std::string refusal(const std::string& type,const V& answer); // words(answer); logs a request the app doesn't know
   void sweepReceipts(bool ending);
   void show(const std::string& phase, const std::string& text, const std::string& error = "", const std::string& code = "other", bool opened = false);
@@ -233,6 +234,8 @@ private:
   mutable std::mutex snapshot_;
   std::shared_ptr<const PoolFind> poolFind_;
   std::string status_ = "{\"phase\":\"idle\",\"text\":\"\",\"queued\":false}", output_;
+  int retryAfter_ = 0; // seconds the site asked for, only while its refusal is being shown
+  bool roomCarries_ = false; // this room's welcome offered its own relay
   bool queued_ = false; // protected by snapshot_, true only after the queue socket opens
   bool failed_ = false, handed_ = false, receiptSeen_ = false, taken_ = false;
   std::string shownPhase_ = "idle", text_; // snapshot includes proposed while the socket remains in queue

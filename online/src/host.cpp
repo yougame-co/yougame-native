@@ -200,7 +200,7 @@ void Host::answer(int64_t id, const Answer& a, int retryAfter) {
     o.str("error", a.error);
     if (!a.code.empty()) o.str("code", a.code);
     if (!a.field.empty()) o.str("field", a.field);
-    if (retryAfter > 0) o.num("retryAfter", retryAfter);
+    if (const int wait = std::max(retryAfter, a.retryAfter); wait > 0) o.num("retryAfter", wait);
   }
   say_("yg " + o.text() + "\n");
 }
@@ -909,7 +909,7 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
 // queue Find's session key (omc_seed, Match::findKey) signs the request, the guest player key delegates the seat, and
 // the answer's socket opens exactly as written with its upgrade signed by the same key (Rooms::guest). No account.
 struct Host::OmcAsk {
-  std::string mode, channel, name, build, om, fingerprint, engineRelease, profile, pub;
+  std::string mode, channel, name, build, om, fingerprint, engineRelease, profile, pub, player;
   V seat;  // {profile, session}: what PlayerKeys delegates
   std::vector<V> seats;
   int minor = 0;
@@ -933,6 +933,7 @@ void Host::omcQueue(const V& m, Answered done, std::shared_ptr<const OmcSession>
   ask->channel = text(m, "channel"), ask->name = text(m, "name"), ask->build = text(m, "copy_build"), ask->om = text(m, "own_mm");
   ask->fingerprint = fingerprint, ask->profile = profile, ask->pub = pub, ask->seat = seatAsk;
   ask->engineRelease = text(m, "omc_engine_release");
+  ask->player = text(m, "player_name");
   if (const auto* seats = m.get("omc_seats")) {
     if (seats->array.empty() || seats->array.size() > 8 || !m.integer("omc_major", 1, 1) || !m.integer("omc_minor", 0, 255))
       return done(Answer::bad("badRequest", "Invalid guest seats."));
@@ -990,6 +991,8 @@ void Host::omcSeat(std::shared_ptr<const OmcSession> session, std::shared_ptr<Om
   // An agent's test copy (web lib/agent-test-mark.ts): production answers it and seats nothing. Its run's pool tag goes
   // in the user agent (agent_test.hpp onlineUserAgent), which the route reads on staging.
   if (agentTest) body.flag("omc_agent_test", true);
+  // What the game calls its player, for others to read. The site screens it and may change it; it names nobody.
+  if (!ask->player.empty()) body.str("name", ask->player);
   omcPost(session, ask, body.text(), again, done);
 }
 void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<OmcAsk> ask, std::string body, bool again, Answered done) {
@@ -1042,6 +1045,9 @@ void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<Om
       }
     Answer why = refusal(reply, v);
     if (why.code.empty()) why.code = reply.status == 429 ? "rate" : "refused";
+    why.retryAfter = int(std::clamp(reply.retryAfter, 0, 86400));
+    for (const char* key : {"retryAfter", "retry_after"})
+      if (const auto n = v.integer(key, 1, 86400)) why.retryAfter = static_cast<int>(*n);
     platform_.log("guest queue refused: " + std::to_string(reply.status) + " " + why.code);
     done(why);
   });

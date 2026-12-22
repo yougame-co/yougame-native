@@ -300,7 +300,7 @@ void flow() {
   const auto session=checkSigned(r.headers,r.url,r.body);
   CHECK(header(r.headers,"omc-time")=="1800000000");
   const auto b=value(r.body);
-  CHECK(str(b,"game")=="game" && str(b,"own_mm")=="bo-mm" && !b.get("omc_agent_test"));
+  CHECK(str(b,"game")=="game" && str(b,"own_mm")=="bo-mm" && !b.get("omc_agent_test") && !b.get("name"));
   const auto* pool=b.get("pool");CHECK(pool);
   CHECK(str(*pool,"engine_release")=="0.9.47-RC" && !b.get("omc_engine_release"));
   CHECK(str(*pool,"profile")=="toy@0" && unb64(str(*pool,"fingerprint"))==std::string(32,'\xff') && str(*pool,"mode")=="unranked" && str(*pool,"name")=="test");
@@ -426,7 +426,8 @@ void guestLaunch() {
       CHECK(c.site.uploads==before+1 && c.askedType("matchReceipt"));
       CHECK(c.appAsked.empty() && !c.askedType("signIn") && !c.askedType("mpTicket"));
       for (const auto& r:c.site.requests)
-        CHECK(r.body.find("player_name")==std::string::npos && r.body.find("LocalLabel")==std::string::npos);
+        CHECK(r.body.find("player_name")==std::string::npos &&
+              (r.url.find("/api/omc/queue")!=std::string::npos || r.body.find("LocalLabel")==std::string::npos));
       link.done(link.ctx); c.pass(3000);
     };
     launch(" \tLocalLabel\n\x7f\xc2\x85 ","Guest 0427","LocalLabel");
@@ -491,6 +492,29 @@ void queueStatus() {
 }
 
 // Every refusal fails the Find with no second POST and no socket.
+// The game's name for its player goes on the signed request, cut to what the site takes, and a refusal's wait to status.
+void nameAndWait() {
+  const auto sent=[](const std::string& name){
+    Copy c;c.find(Object().flag("guest",true).str("player_name",name).text().c_str());
+    checkSigned(c.site.post(0).headers,c.site.post(0).url,c.site.post(0).body);
+    const auto b=value(c.site.post(0).body);CHECK(!b.get("player_name") && str(*b.get("pool"),"name")=="test");
+    c.quiet();return b.get("name")?str(b,"name"):std::string("-");
+  };
+  CHECK(sent("  Kestrel\n ")=="Kestrel" && sent("")=="-" && sent(" \t")=="-");
+  CHECK(sent(std::string(40,'a'))==std::string(32,'a'));
+  std::string wide,emoji;for(int i=0;i<40;++i){wide+="\xc3\xa9";emoji+="\xf0\x9f\x8e\xae";}
+  CHECK(sent(wide)==wide.substr(0,64) && sent(emoji)==emoji.substr(0,64));
+  for (const auto& [reply,wait]:std::vector<std::pair<HttpReply,int>>{
+      {{429,R"({"code":"rate"})",60},60},{{503,R"({"code":"busy","retryAfter":7})",0},7},{{503,R"({"code":"busy"})",0},0}}) {
+    Copy c;c.site.queueReplies.push_back(reply);c.find();
+    CHECK(c.failed());
+    if (wait) CHECK(num(c.status(),"retry_after")==wait); else CHECK(!c.status().get("retry_after"));
+    c.match->cancel();c.loop.pump();
+    CHECK(wait==0 || num(c.status(),"retry_after")==wait);  // readable with the code until the next Find
+    c.find();CHECK(c.phase()=="queue" && !c.status().get("retry_after"));
+  }
+  std::puts("guest: name on the request and the site's wait ok");
+}
 void refusals() {
   const std::vector<HttpReply> replies={
     {503,R"({"code":"matchmaking_paused","error":"Matchmaking is paused."})",0},{503,R"({"code":"multiplayer_off"})",0},{503,R"({"code":"busy"})",30},
@@ -591,6 +615,11 @@ void rejoin() {
   for (int i=0;i<3;++i) {clock.pump();a.match->tick();b.match->tick();}
   clock.pump();
   CHECK(a.phase()=="matched" && b.phase()=="matched");
+  // This room offers no relay of its own (no room.omc): it still hears, once, that the link is direct.
+  for (const auto& w:{aw,bw}) {
+    int reports=0;for(const auto& t:w->sent){const auto v=value(t);if(str(v,"t")=="carrier"){++reports;CHECK(str(v,"c")=="direct" && v.object.size()==2);}}
+    CHECK(reports==1);
+  }
   aw->open=false;aw->on.close(1006,"lost",true);clock.pump();
   const std::string queue="wss://rooms-staging.yougame.co/match?ticket=";
   const std::string room="wss://rooms-staging.yougame.co/room/abcdef?ticket=";
@@ -640,6 +669,6 @@ void hostOnly() {
 }
 }  // namespace
 int main() {
-  guestLaunch();queueStatus();vectors();couchGuest();couchClock();flow();queueClock();refusals();badSockets();socketClock();optIn();rejoin();hostOnly();
+  guestLaunch();queueStatus();vectors();couchGuest();couchClock();flow();queueClock();nameAndWait();refusals();badSockets();socketClock();optIn();rejoin();hostOnly();
   std::puts("guest: all ok");
 }

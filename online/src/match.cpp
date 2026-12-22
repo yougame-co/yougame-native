@@ -120,6 +120,21 @@ std::string guestName(const std::string& raw) {
   while (!name.empty() && name.back()==' ') name.pop_back();
   return name;
 }
+// The name on a guest's queue request: at most 32 characters as the site counts them (UTF-16), whole ones only.
+std::string queueName(const std::string& raw) {
+  const auto name=guestName(raw);
+  size_t units=0,end=0;
+  while (end<name.size()) {
+    const auto c=static_cast<unsigned char>(name[end]);
+    const size_t bytes=c<0x80?1:c<0xe0?2:c<0xf0?3:4;
+    units+=bytes==4?2:1;
+    if (units>32 || end+bytes>name.size()) break;
+    end+=bytes;
+  }
+  auto out=name.substr(0,end);
+  while (!out.empty() && out.back()==' ') out.pop_back();
+  return out;
+}
 }
 std::string matchHex(const std::string& bytes) {
   const char* h="0123456789abcdef";
@@ -331,6 +346,7 @@ void Match::show(const std::string& phase,const std::string& text,const std::str
   queued_=phase=="queue" && mode_=="queue" && conn_ && (opened || queued_);
   o.flag("queued",queued_);
   if (!error.empty()) o.str("error",error).str("code",statusCode(code));
+  if (!error.empty() && retryAfter_>0) o.num("retry_after",retryAfter_);
   if (preparingAt_) o.flag("preparing",true);  // a friend in the room is still getting the build
   // Same status as what next() last had to report: not a new event.
   if (o.text()==status_ && phase==phase_ && text==text_ && failed_==!error.empty()) return;
@@ -411,6 +427,7 @@ void Match::find(const std::string& mode,const std::string& target,MatchConfig a
     req.str("profile",active_.profile.empty()? active_.slug+"@0":active_.profile);
     if (!selected.pool.empty()) req.str("name",selected.pool);
     if (const auto ch=str(t,"channel"); !ch.empty()) req.str("channel",ch);
+    if (const auto player=queueName(str(t,"player_name")); !player.empty()) req.str("player_name",player);
   }
   wipe(request_); request_=req.text(); requestType_=guest()? "omcQueue":"mpTicket";
   // An agent's test copy names the pool its search is tagged with (the user agent carries it, agent_test.hpp), so a
@@ -500,7 +517,7 @@ void Match::begin() {
   finding_=false;
   if (mode_=="invite") {
     ask("mpFriend",Object().num("players",active_.selected.players).str("mode",active_.selected.id).text(),[this](const V& a){
-      if (a.flag("ok")!=true) { if (str(a,"code")=="cancelled") return cancel(); return fail(refusal("mpFriend",a),nullptr,str(a,"code")); }
+      if (a.flag("ok")!=true) { if (str(a,"code")=="cancelled") return cancel(); return failAnswer("mpFriend",a); }
       const auto* r=a.get("result"); const auto room=r? r->str("code").value_or(str(*r,"room")):"";
       if (room.empty()) return fail("YouGame didn't name a friend's room.");
       friendRoom_=room;
@@ -528,14 +545,14 @@ void Match::ticket(bool renew) {
       if (!guest() && str(a,"code")=="signedOut" && withoutApp_ && !signing_ && parse(target_).flag("ask_sign_in")!=false) {
         localSeats_.clear(); signing_=true; show("signing_in","Sign in to YouGame in your browser...");
         ask("signIn","{}",[this](const V& result){
-          if (result.flag("ok")!=true) return fail(refusal("signIn",result),nullptr,str(result,"code"));
+          if (result.flag("ok")!=true) return failAnswer("signIn",result);
           const auto* r=result.get("result"); const auto* c=r?r->get("code"):nullptr;
           const bool opened=r && r->flag("opened")==true;
           if (c) show("signing_in",std::string(opened?"Sign in to YouGame in your browser. No browser? ":"")+"Open "+str(*c,"verify_url")+" and enter the code "+str(*c,"user_code"));
         });
         return;
       }
-      return fail(refusal(requestType_,a),nullptr,str(a,"code"));
+      return failAnswer(requestType_,a);
     }
     const auto* result=a.get("result");
     if (a.flag("ok")!=true || !result || str(*result,"ticket").empty() ||
@@ -764,7 +781,7 @@ void Match::connect(const std::string& room) {
     const auto* r=a.get("result");
     if (a.flag("ok")!=true || !r) {
       if (phase_=="matched") { platform_.log("YouGame: room socket rejoin refused ("+str(a,"code")+"); trying again"); return rejoin(); }
-      return fail(refusal("netOpen",a),nullptr,str(a,"code"));
+      return failAnswer("netOpen",a);
     }
     conn_=r->integer("conn",1,9007199254740991LL).value_or(0); pingAt_=loop_.now();
     if (!conn_ && phase_=="matched") return rejoin();
@@ -849,6 +866,10 @@ void Match::frame(const V& f,bool held) {
   if (kind=="search-error") { V a=f; a.object.emplace_back("error",parse(json::quote(str(f,"message")))); return fail(words(a),nullptr,str(a,"code")); }
   if (active_.omc1()) return meshFrame(f,kind);
   if (kind=="msg") { if (str(f,"from")==peer_) if (const auto* d=f.get("d")) peer(*d); return; }
+  if (kind=="welcome") {
+    const auto* room=f.get("room"); const auto* relay=room && room->type==V::Type::Object?room->get("omc"):nullptr;
+    roomCarries_=relay && relay->type==V::Type::Object;
+  }
   if (f.get("players")) { if (kind=="welcome") me_=str(f,"me"); players(f); }
 }
 void Match::players(const V& f) {
@@ -886,6 +907,10 @@ void Match::preparing(const V& p) {
   if (name.empty()) name="Your friend";
   const auto percent=p.integer("percent",0,100);
   show("room",name+" is getting the game"+(percent?", "+std::to_string(*percent)+"%":"..."));
+}
+void Match::failAnswer(const std::string& type,const V& a) {
+  retryAfter_=int(a.integer("retryAfter",1,86400).value_or(0));
+  fail(refusal(type,a),nullptr,str(a,"code"));
 }
 std::string Match::refusal(const std::string& type,const V& a) {
   if (str(a,"error").rfind("Unknown request",0)==0) platform_.log("YouGame: this app doesn't know the request \""+type.substr(0,32)+"\"; update YouGame.");
@@ -966,7 +991,11 @@ void Match::start() {
     closeLink(); // a half-working direct link of ours is done with
     auto link=std::make_shared<Link>(); link->channel=std::make_shared<RelayChannel>(relay); link->relay=true; link->self=link;
     std::lock_guard lock(snapshot_); current_=std::move(link);
-  } else if (rr_) omc_rr_start(rr_,OMC_RR_YES,OMC_RR_YES,nullptr,nullptr); // the room's carrier report: direct
+  } else {
+    if (rr_) omc_rr_start(rr_,OMC_RR_YES,OMC_RR_YES,nullptr,nullptr); // the room's carrier report: direct
+    // libomc reports only to a room that relays. The room wants to hear of a direct link either way.
+    if (!roomCarries_ && conn_) send(conn_,Object().str("t","carrier").str("c","direct").text());
+  }
   auto bytes=ticketBytes();
   wipe(sessionSeed_); wipe(identity_); wipe(secret_);
   // Keep findSeed_ until cancel() ends this Find. An unclaimed launch can still requeue.
@@ -1058,7 +1087,7 @@ void Match::cancel() {
   endRoom(); closeHeld(); finding_=signing_=requeue_=paused_=false; resumeUntil_=0; accepted_.clear();
   localSeats_.clear(); guestSkew_=0; receiptSeen_=false; voucher_.clear(); ticket_=V{}; wipe(request_); wipe(findSeed_);
   // A consumer can cancel after FAILED before reading status(). Keep the reason until Find.
-  { std::lock_guard lock(snapshot_); if (failed_) return; }
+  { std::lock_guard lock(snapshot_); if (failed_) { phase_="idle"; return; } }
   show("idle","");
 }
 void Match::hold(bool paused) {
@@ -1100,7 +1129,7 @@ void Match::tellMatchFailed(const std::string& text,const char* reason) {
 }
 void Match::fail(const std::string& text,const char* reason,std::string code) {
   if (phase_=="room" || signing_) tellMatchFailed(text,signing_?"signin":reason);
-  cancel(); show("idle",text,text,code);
+  cancel(); show("idle",text,text,code); retryAfter_=0;
 }
 void Match::searchAgain() { show("queue","Couldn't reach the other player. Searching again..."); ticket(); }
 void Match::failMatch(const std::string& message,bool ours,const char* reason) {

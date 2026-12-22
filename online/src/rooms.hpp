@@ -21,8 +21,9 @@ int64_t poolTicketExpiry(const std::string& ticket);
 struct Answer {
   bool ok = false;
   std::string result = "{}", code, error, field;
-  static Answer good(std::string value) { return {true, std::move(value), {}, {}, {}}; }
-  static Answer bad(std::string why, std::string sentence) { return {false, "{}", std::move(why), std::move(sentence), {}}; }
+  int retryAfter = 0;  // seconds, when the site named a wait with a refusal
+  static Answer good(std::string value) { return {true, std::move(value), {}, {}, {}, 0}; }
+  static Answer bad(std::string why, std::string sentence) { return {false, "{}", std::move(why), std::move(sentence), {}, 0}; }
 };
 using Answered = std::function<void(Answer)>;
 
