@@ -883,7 +883,8 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
           if (m.integer("omc_major", 1, 1))
             if (const auto* eq = v.get("equiv")) out.raw("equiv", dump(*eq));
           const V* player = v.get("player");
-          out.raw("player", Object().str("id", player ? text(*player, "id") : "").text());
+          out.raw("player", Object().str("id", player ? text(*player, "id") : "")
+                                .str("name", player ? text(*player, "name") : "").text());
           rooms_.remember(v);
           return done(Answer::good(out.text()), 0);
         }

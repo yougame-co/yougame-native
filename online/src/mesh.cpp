@@ -240,7 +240,7 @@ bool Match::meshCommit(const V& f) {
       s.voucher[0]=seat.voucher.data(); s.voucher_len[0]=seat.voucher.size(); s.n_vouchers=1;
     }
   }
-  m->name=playerName_.empty()?"Player":playerName_; m->build=active_.copyBuild;
+  m->name=accountName(); if (m->name.empty()) m->name="Player"; m->build=active_.copyBuild;
   c.me=&me; c.pairs=m->pairs; c.unix_time=now;
   c.ticket=me.ticket=m->ticket.data(); c.ticket_len=me.ticket_len=m->ticket.size();
   c.profile=m->profile.c_str(); c.mode=m->mode.c_str(); c.name=m->name.c_str(); c.build=m->build.c_str();

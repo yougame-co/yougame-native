@@ -492,7 +492,15 @@ void Match::hello() {
 void Match::forgetPlayer() {
   playerName_.clear(); playerId_.clear(); playerScope_.clear();
 }
+// A search can get its ticket before hello knows the player. The ticket names this seat as the room does.
+std::string Match::accountName() const {
+  if (!playerName_.empty() || nameHidden_) return playerName_;
+  const auto* player=ticket_.get("player");
+  const auto name=player?str(*player,"name"):"";
+  return name.find_first_not_of(" \t\r\n")==std::string::npos?"":name;
+}
 void Match::readPlayer(const V& hello) {
+  nameHidden_=hello.flag("nameShared")==false;
   const auto* player=hello.get("player");
   const auto id=player?str(*player,"id"):"";
   const auto account=str(hello,"account");
@@ -1039,7 +1047,7 @@ std::string Match::ticketBytes() const {
     if (!voucher_.empty() && voucher_.size()<=2048 && !unhex(voucher_).empty()) put("OMC_VOUCHER",voucher_);
   }
   // Read only this Find's target and seat. A guest never inherits a cached account name.
-  auto name=guest()?guestName(str(parse(target_),"player_name")):capped(playerName_,256);
+  auto name=guest()?guestName(str(parse(target_),"player_name")):capped(accountName(),256);
   if (guest() && name.empty()) {
     if (const auto* player=ticket_.get("player")) name=guestName(str(*player,"name"));
   }
@@ -1227,6 +1235,8 @@ bool Match::line(const std::string& line,Broker source) {
   }
   if (type=="roomPreparing") { preparing(*push); return false; }
   if (type=="signedOut" || type=="signedIn") forgetPlayer();
+  // The app answered hello before its page knew the player, and says who it is now.
+  if (type=="playerArrived" && !guest()) if (const auto* r=push->get("result")) readPlayer(*r);
   if (type=="signedIn" && signing_) { signing_=false; show("queue",searchText_); hello(); ticket(); }
   if ((type=="signInFailed" || type=="signInExpired") && signing_) fail("Couldn't sign in. Try again.");
   // A close from the other broker may reuse the current connection number.

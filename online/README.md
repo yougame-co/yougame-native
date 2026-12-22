@@ -470,6 +470,10 @@ identity.
 With this link it omits `OMC_PEERS`, `OMC_RELAY`, `OMC_RELAY_KEY` and `OMC_UDP_PORT`. It never
 changes the process environment. No identity line means the driver uses its guest identity.
 
+`OMC_PLAYER_NAME` for an account is the name from hello, or from the app's `playerArrived` push. If the
+search began before the app knew the player, it is the name on the match ticket, which the site has
+already made "Player" when the game may not have it.
+
 `OMC_MODE` is YouGame's queue name, not your game's rules. libomc's driver uses it as the match
 mode when the game sets none (`omc_drv_config.mode`), and both copies must agree on it. A game whose
 setup only accepts its own mode names (for example `"1v1"`) sets `mode` itself.

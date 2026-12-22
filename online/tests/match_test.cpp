@@ -76,6 +76,7 @@ struct Socket:Ws {
   void close(int code,const std::string& reason) override {w->open=false;w->on.close(code,reason,false);}
 };
 struct Site:Platform {
+  std::string ticketName; // the ticket's player.name
   std::string player; int randomCount=0, tickets=0, uploads=0; bool signedIn=false, pendingSignIn=false, failUploads=false, failTickets=false;
   int uploadAttempts=0, retryAfter=0;
   std::map<std::string,std::string> journal;
@@ -111,7 +112,7 @@ struct Site:Platform {
       const auto req=value(r.body); const bool room=!str(req,"direct").empty() || !str(req,"room").empty();
       auto claims=Object().str("p",player).str("g","game").str("m",str(req,"mode")).str("q","casual").num("k",num(req,"players")).num("exp",100000+tickets);
       if (room) claims.str("c","abcdef");
-      a.body=Object().str("url","wss://rooms-staging.yougame.co/branch").str("ticket",b64(claims.text())+".fixture").str("queue","casual").raw("player",Object().str("id",player).text()).raw("room",room?"\"abcdef\"":"null").text();
+      a.body=Object().str("url","wss://rooms-staging.yougame.co/branch").str("ticket",b64(claims.text())+".fixture").str("queue","casual").raw("player",(ticketName.empty()?Object().str("id",player):Object().str("id",player).str("name",ticketName)).text()).raw("room",room?"\"abcdef\"":"null").text();
     } else if (r.url.find("/api/results/receipts")!=std::string::npos) { ++uploadAttempts;if(failUploads){a.status=retryAfter?429:503;a.retryAfter=retryAfter;a.body="{}";} else {++uploads; a.status=201;a.body="{}";} }
     else { a.status=404;a.body="{}"; }
     done(a);
@@ -364,6 +365,32 @@ void repeatedFindName() {
   assert(play(first+R"(,"account":"two")")=="Blue");
   a.match->line(R"(yg {"push":{"type":"signedOut"}})");
   assert(play(waiting+R"(,"account":"two")")=="Player");
+}
+// The first match after a start: Find's hello came before the app's page knew the player.
+void firstMatchName() {
+  const auto play=[](const std::string& fields,const std::string& ticket,const std::string& arrived="") {
+    Clock clock; Copy a(clock,"left",true), b(clock,"right",true);
+    a.host->line(R"(yg {"id":900,"type":"hello","game":"game","version":"v1"})"); clock.pump();
+    a.delayHello=true; a.site.ticketName=ticket;
+    a.find();
+    a.answer(a.once("hello"),Answer::good(
+      R"({"started":"outside","host":"app","channel":1,"netBroker":{"mode":"internet","direct":{}},)"+fields+"}"));
+    clock.pump();
+    b.find(); go(a,0); go(b,1);
+    if (!arrived.empty()) a.match->line(R"(yg {"push":{"type":"playerArrived","result":{"started":"outside","host":"app",)"+arrived+"}}}");
+    pair(a,b);
+    return field(a.take(),"OMC_PLAYER_NAME");
+  };
+  const std::string pending=R"("signedIn":true,"player":null,"playerPending":true)";
+  assert(play(pending,"Blue")=="Blue");                 // the ticket names this seat, as the room does
+  assert(play(pending,"Player")=="Player");             // the site made it neutral: the game may not have it
+  assert(play(pending,"")=="Player");
+  assert(play(pending,"  ")=="Player");
+  assert(play(R"("signedIn":true,"player":{"id":"p1","name":"Gold"},"nameShared":true)","Blue")=="Gold");
+  assert(play(R"("signedIn":true,"player":{"id":"p1","name":"Player"},"nameShared":false)","Blue")=="Player");
+  const std::string gold=R"("signedIn":true,"player":{"id":"p1","name":"Gold"},"nameShared":true)";
+  assert(play(pending,"",gold)=="Gold");                // the app says who it is during the search
+  assert(play(pending,"Blue",R"("signedIn":true,"player":{"id":"p1","name":"Player"},"nameShared":false)")=="Player");
 }
 // The site's signed equivalence group rides the ticket as OMC_EQUIV, only when it is exactly valid.
 void equivalence() {
@@ -920,6 +947,7 @@ void ring() {
 }
 int main() {
   repeatedFindName();
+  firstMatchName();
   placementTickets();
   placementRetries();
   engineRelease();

@@ -121,6 +121,8 @@ private:
   void hello();
   void readPlayer(const V& hello);
   void forgetPlayer();
+  std::string accountName() const;
+  bool nameHidden_ = false; // the last hello said this game may not have the player's name
   void begin();
   void ticket(bool renew = false);
   bool canProveSeat() const;

@@ -127,7 +127,7 @@ int main() {
         R"({"url":"wss://rooms-staging.yougame.co/branch","ticket":"t.t.t","room":null,"queue":"casual","player":{"id":"u-42","name":"Ada"},"secretish":1})");
     said.clear();
     host.line(TICKET);
-    CHECK(has("\"ticket\":\"t.t.t\"") && has("/branch") && has("\"player\":{\"id\":\"u-42\"}") && !has("secretish"));
+    CHECK(has("\"ticket\":\"t.t.t\"") && has("/branch") && has("\"player\":{\"id\":\"u-42\",\"name\":\"Ada\"}") && !has("secretish"));
     const HttpRequest& r = site.asked.back();
     CHECK(r.bearer == "a1" && r.body.find(R"("native_build":"b1")") != std::string::npos && r.body.find(R"("lobby":{"version":1})") != std::string::npos);
     CHECK(r.body.find(R"("copy_version":"1.0.5-omc.2")") != std::string::npos);
