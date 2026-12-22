@@ -47,6 +47,8 @@ extern "C" {
 #endif
 
 #define YG_VERSION "0.1.0"
+/* The local client refreshes hello before delivering the signedIn push. */
+#define YG_SIGNED_IN_AUTO_HELLO 1
 
 /* How the game was started. */
 typedef enum yg_started {
@@ -229,10 +231,9 @@ typedef struct yg_config {
   /* Every line from the app that is not the answer to one of this header's calls (pushes and
    * "embed" lines too), for another client such as yougame_net.h (ygnet_dispatch). */
   void (*on_line)(void *user, const char *line, size_t len);
-  /* The player arrived after hello: hello answered while YouGame was still finding out who is
-   * signed in (yg_player_status() was YG_PLAYER_PENDING), and now yg_player_name(), yg_player_id()
-   * and yg_hello_json() say who. At most once per connection to YouGame; never for a player hello
-   * already named (on_ready covers that). */
+  /* The player arrived after hello (pending or signed out). The getters and yg_hello_json()
+   * already say who. Once per sign-in, before on_push for signedIn if the new hello names
+   * the player. Never for a player the initial hello already named (on_ready covers that). */
   void (*on_player)(void *user);
   /* Which YouGame this build talks to. 0 (the default, also when the field is left out): production,
    * yougame.co and the YouGame app. 1: staging, staging.yougame.co and the YouGame Staging app, for a
@@ -1649,7 +1650,8 @@ typedef struct yg__call {
   double deadline;
   char *held; /* the line, while it waits for hello */
   size_t held_len;
-  int is_hello; /* 1: the connection's hello; 2, 3: the first and second re-ask while pending */
+  int is_hello; /* 1: initial; 2, 3: pending retries; 4: netReady; 5: signedIn */
+  char *signin_push; /* owned until the fresh hello answers or the connection ends */
   long long hello_gen;
   int feedback_kind;
   int browser_wait;  /* the feedback page is opening: the answer waits for the opener */
@@ -3045,6 +3047,7 @@ static void yg__unlink(yg__call *call) {
 
 static void yg__free_call(yg__call *c) {
   free(c->held);
+  free(c->signin_push);
   free(c);
 }
 
@@ -3304,6 +3307,16 @@ static void yg__fail_with(const char *code, const char *error, int all) {
   yg__fail(&r, all);
 }
 
+/* No getter, including the whole hello, may retain the previous account. */
+static void yg__forget_player(void) {
+  free(yg__g.player_id);
+  free(yg__g.player_name);
+  free(yg__g.hello_json);
+  yg__g.player_id = yg__g.player_name = yg__g.hello_json = NULL;
+  yg__g.name_shared = yg__g.player_told = yg__g.player_retries = 0;
+  yg__g.player_state = YG_PLAYER_UNKNOWN;
+}
+
 /* A hello result (hello's answer, a re-ask's, or the playerArrived push's): the state takes it whole.
  * Returns 1 when it names a player. */
 static int yg__take_hello(yg__span a) {
@@ -3340,7 +3353,7 @@ static int yg__take_hello(yg__span a) {
   return player;
 }
 
-/* The player is here after a pending hello: once per connection, the game hears it (on_player). */
+/* The player is here after hello. A push crossing a retry still tells the game only once. */
 static void yg__player_arrived(yg__span result, const char *how) {
   if (yg__g.player_told) {
     yg__take_hello(result); /* a re-ask that crossed the push: the same player, told once */
@@ -3354,15 +3367,40 @@ static void yg__player_arrived(yg__span result, const char *how) {
   if (yg__g.cfg.on_player) yg__g.cfg.on_player(yg__g.cfg.user);
 }
 
-/* A re-ask of hello answered: while the player was pending (is_hello 2 or 3), or for netReady (4). */
-static void yg__handle_retry(const yg__reply *r, long long gen, int last) {
+/* A re-ask on this connection only. Push callbacks see the new hello, including the broker. */
+static void yg__handle_retry(const yg__reply *r, const yg__call *c) {
   yg__span a = r->result, v;
-  if (gen != yg__g.local_gen || yg__g.local_state != YG__CONNECTED) return; /* an older connection's */
-  if (last == 2) { /* asked for a netReady push: yg_hello_json is new before the game hears it */
-    static const char push[] = "{\"type\":\"netReady\"}";
-    if (!r->ok || !yg__is_obj(a)) return;
-    yg__take_hello(a);
-    if (yg__g.cfg.on_push) yg__g.cfg.on_push(yg__g.cfg.user, "netReady", push);
+  if (c->hello_gen != yg__g.local_gen || yg__g.local_state != YG__CONNECTED) return;
+  if (c->is_hello >= 4) {
+    int signin = c->is_hello == 5;
+    const char *push = signin ? c->signin_push : "{\"type\":\"netReady\"}";
+    if (!r->ok || !yg__is_obj(a)) {
+      if (!signin) return;
+      /* Refused or unanswered: the pending re-asks (yg__player_tick) try twice more. The game
+       * still hears the sign-in, as it always has. */
+      yg__g.player_state = YG_PLAYER_PENDING;
+      yg__g.pending_at = yg__now();
+      if (yg__g.cfg.on_push && !yg__g.shutdown_wanted)
+        yg__g.cfg.on_push(yg__g.cfg.user, "signedIn", "{\"type\":\"signedIn\"}");
+      return;
+    }
+    if (!yg__f_bool(a, "signedIn", 1)) yg__forget_player();
+    yg__player_arrived(a, signin ? "signed in" : "online ready");
+    if (!yg__g.player_told) {
+      if (yg__f_bool(a, "playerPending", 0) && yg__f_bool(a, "signedIn", 1)) {
+        yg__g.player_state = YG_PLAYER_PENDING;
+        yg__g.pending_at = yg__now();
+      } else yg__g.player_state = YG_PLAYER_NONE;
+    }
+    if (yg__g.cfg.on_push && !yg__g.shutdown_wanted) {
+      /* A code sign-in may have named a player. Never repeat a stale name. */
+      if (signin && push) {
+        yg__span obj = {push, strlen(push)};
+        if (yg__get(obj, "name", &v) && (!yg__is_str(v) || !yg__str_equals(v, yg_player_name(), strlen(yg_player_name()))))
+          push = NULL;
+      }
+      yg__g.cfg.on_push(yg__g.cfg.user, signin ? "signedIn" : "netReady", push ? push : "{\"type\":\"signedIn\"}");
+    }
     return;
   }
   if (r->ok && yg__is_obj(a)) {
@@ -3370,16 +3408,17 @@ static void yg__handle_retry(const yg__reply *r, long long gen, int last) {
       yg__player_arrived(a, "hello asked again");
       if (yg__g.player_told) return;
     }
+    if (!yg__g.hello_json) yg__take_hello(a); /* after a refused signedIn re-ask: never left empty */
   }
   /* No player yet: as the app's comment on playerPending says, whatever the first re-ask answers,
    * the second follows; only a player, the push, or the second re-ask ends the wait. */
-  if (!last || yg__g.player_told || yg__g.player_state != YG_PLAYER_PENDING) return;
+  if (c->is_hello != 3 || yg__g.player_told || yg__g.player_state != YG_PLAYER_PENDING) return;
   yg__g.player_retries = 2;
   yg__g.player_state = YG_PLAYER_NONE;
   yg__log(YG_LOG_INFO, "YouGame: no player came after hello; playing without one%s", NULL);
 }
 
-static void yg__send_hello_line(int is_hello);
+static long long yg__send_hello_line(int is_hello);
 
 /* Once a frame: a pending player's re-asks of hello, when due (contract section 4). */
 static void yg__player_tick(void) {
@@ -3429,10 +3468,7 @@ static void yg__handle_hello(const yg__reply *r, long long gen) {
   if (r->ok && yg__is_obj(a)) {
     /* A new connection's hello names the player afresh: one from an earlier connection (another
      * account may have signed in since: accountChanged) is never kept. */
-    free(yg__g.player_id);
-    free(yg__g.player_name);
-    yg__g.player_id = yg__g.player_name = NULL;
-    yg__g.player_told = yg__g.player_retries = 0;
+    yg__forget_player();
     if (yg__take_hello(a)) {
       yg__g.player_told = 1;
       yg__g.player_state = YG_PLAYER_KNOWN;
@@ -3486,7 +3522,7 @@ static void yg__complete(yg__call *c, const yg__reply *r, int browser) {
       yg__log(YG_LOG_INFO, r->ok ? "YouGame %s: ok" : "YouGame %s: failed", c->type);
       yg__handle_hello(r, c->hello_gen);
     } else {
-      yg__handle_retry(r, c->hello_gen, c->is_hello - 2);
+      yg__handle_retry(r, c);
     }
     yg__free_call(c);
     return;
@@ -3519,10 +3555,9 @@ static void yg__send_hello(void) {
   yg__send_hello_line(1);
 }
 
-/* hello's line: the connection's own (is_hello 1), or a re-ask while the player is pending (2, 3) or
- * because YouGame's online play is ready now (4), which says the same. The app answers a repeated hello on the connection from what its page knows
- * then, and keeps the first hello's claim. */
-static void yg__send_hello_line(int is_hello) {
+/* Every re-ask repeats the original claim. The app answers from its current page. */
+static long long yg__send_hello_line(int is_hello) {
+  long long id;
   yg__buf extra = {NULL, 0, 0, 0};
   char version[65];
   yg__span none = {NULL, 0};
@@ -3552,11 +3587,12 @@ static void yg__send_hello_line(int is_hello) {
     /* Presentation only: the standalone overlay keeps the purple YouGame button present. */
     yg__buf_puts(&extra, ",\"testBuild\":true");
 #endif
-    yg__call_start("hello", none, &extra, timeout, NULL, NULL, is_hello);
+    id = yg__call_start("hello", none, &extra, timeout, NULL, NULL, is_hello);
   } else {
-    yg__call_start("hello", none, &extra, YG__TIMEOUT, NULL, NULL, is_hello);
+    id = yg__call_start("hello", none, &extra, YG__TIMEOUT, NULL, NULL, is_hello);
   }
   yg__buf_free(&extra);
+  return id;
 }
 
 /* Copies UTF-8 text into a fixed field, cut on a character boundary. */
@@ -3699,6 +3735,21 @@ static void yg__handle_line(char *line, size_t len) {
     } else if (!strcmp(type, "log")) {
       /* The online library's own log line (links, sign-in), from a game started on its own. */
       yg__log(YG_LOG_INFO, "YouGame online: %s", yg__f_str(&pool, h.push, "text"));
+    } else if (!strcmp(type, "signedIn") && yg__g.transport == YG_TRANSPORT_LOCAL) {
+      if (yg__g.local_state == YG__CONNECTED) {
+        /* Coalesce repeated notifications. Ignore older pending or netReady answers that
+         * could otherwise restore the previous account after the fresh hello. */
+        for (c = yg__g.calls; c; c = c->next) {
+          if (c->hello_gen != yg__g.local_gen) continue;
+          if (c->is_hello == 5) break;
+          if (c->is_hello > 1) c->hello_gen = -1;
+        }
+        if (!c) {
+          yg__forget_player();
+          c = yg__find(yg__send_hello_line(5));
+          if (c) c->signin_push = yg__strndup(h.push.p, h.push.n);
+        }
+      }
     } else if (!strcmp(type, "netReady") && yg__g.transport == YG_TRANSPORT_LOCAL) {
       /* Online play came after hello: its answer now says so, and then on_push hears netReady. */
       if (yg__g.local_state == YG__CONNECTED) yg__send_hello_line(4);
@@ -3812,11 +3863,7 @@ static void yg__handle_event(yg__event *e) {
         yg__g.safe_count = 0; /* the overlay was this connection's */
         /* The player belonged to the connection that ended (a pending one never comes): unknown,
          * with no name or id, until the next connection's hello names them. */
-        free(yg__g.player_id);
-        free(yg__g.player_name);
-        yg__g.player_id = yg__g.player_name = NULL;
-        yg__g.player_state = YG_PLAYER_UNKNOWN;
-        yg__g.player_told = yg__g.player_retries = 0;
+        yg__forget_player();
         if (was_connected) {
           /* As stdio's end closing: what was asked fails; the next call looks again, and so does
            * yg_update on its own for a while (yg__relook_tick). */

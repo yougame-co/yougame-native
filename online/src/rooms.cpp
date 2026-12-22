@@ -387,6 +387,18 @@ int64_t poolTicketExpiry(const std::string& ticket) {
   return info ? info->integer("exp",0,9007199254740991LL).value_or(0) : 0;
 }
 
+// The relay a guest may fall back to, as the link helper reads `ice`: from the go's connect entry (OMC WIRE.md `turn`)
+// or the queue ticket that carries the same login. A login, so it is never logged. "" for anything malformed.
+std::string guestIce(const V *turn) {
+  const auto *urls = turn && turn->type == T::Object ? turn->get("urls") : nullptr;
+  if (!urls || urls->type != T::Array || urls->array.empty() || urls->array.size() > 8) return "";
+  const auto username = str(*turn, "username"), credential = str(*turn, "credential");
+  if (username.empty() || credential.empty() || username.size() > 512 || credential.size() > 512) return "";
+  for (const auto &url : urls->array)
+    if (url.type != T::String || url.string.rfind("turn:", 0) != 0 || url.string.size() > 256) return "";
+  return "[" + Object().raw("urls", dump(*urls)).str("username", username).str("credential", credential).text() + "]";
+}
+
 struct Rooms::Impl {
   struct State : std::enable_shared_from_this<State> {
     struct Entry {
@@ -542,6 +554,8 @@ struct Rooms::Impl {
       auto e = add(token, *info, host, V{});
       e->socket = socket;
       e->sign = std::move(sign);
+      if (const auto *ok = info->get("ok"); ok && ok->type == T::Object)
+        if (auto ice = guestIce(ok->get("turn")); !ice.empty()) e->ice = std::move(ice);
       return token;
     }
     std::shared_ptr<Entry> add(const std::string &token, const V &info, const std::string &host, const V &v) {
@@ -574,6 +588,14 @@ struct Rooms::Impl {
       const auto code = str(v, "room");
       const auto kind = str(v, "t").empty() ? str(v, "type") : str(v, "t");
       if ((kind != "matched" && kind != "go") || !roomCode(code)) return;
+      if (c.entry->sign)
+        if (const auto *connect = v.get("connect"); connect && connect->type == T::Array)
+          for (const auto &way : connect->array)
+            if (way.type == T::Object && str(way, "kind") == "turn")
+              if (auto ice = guestIce(&way); !ice.empty()) {
+                c.entry->ice = std::move(ice);
+                break;
+              }
       Matched m{searchKey(c.entry->info), "", loop.now() + 10800000, 0, c.entry};
       const auto token = str(v, "ticket");
       const auto info = ticketInfo(token);

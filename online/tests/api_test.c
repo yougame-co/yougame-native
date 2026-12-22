@@ -76,6 +76,7 @@ int main(int argc,char** argv) {
   {
     char text[1024];
     assert(m->status(text,sizeof text)>0 && strstr(text,"\"phase\":\"idle\""));
+    assert(strstr(text,"\"queued\":false"));
     assert(m->status(text,1)<0 && !m->take_match(text,sizeof text) && !m->link(text));
     m->hold(1);m->hold(0);m->cancel();m->match_over();m->receipt(NULL,0);
   }

@@ -434,7 +434,7 @@ void Match::meshTick() {
   std::lock_guard lock(snapshot_);
   readyMesh_=mesh_; handed_=false; taken_=failed_=false;
   phase_=shownPhase_="matched"; text_="Match ready."; ++shown_;
-  status_=Object().str("phase",phase_).str("text",text_).num("major",1).num("minor",m.minor).text();
+  status_=Object().str("phase",phase_).str("text",text_).flag("queued",false).num("major",1).num("minor",m.minor).text();
 }
 
 bool Match::meshClosed(int64_t id) {

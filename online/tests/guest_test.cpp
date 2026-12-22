@@ -97,11 +97,17 @@ struct Site:Platform {
   std::string socket="wss://rooms-staging.yougame.co/match?ticket="+guestTicket()+"&accept=1";
   std::vector<std::string> logs;
   explicit Site(Clock& l):loop(l){}
+  int uploads=0; bool holdOpen=false;
   int posts() const {int n=0;for(const auto& r:requests)if(r.url.find("/api/omc/queue")!=std::string::npos)++n;return n;}
   const HttpRequest& post(int i) const {int n=0;for(const auto& r:requests)if(r.url.find("/api/omc/queue")!=std::string::npos&&n++==i)return r;CHECK(false);return requests[0];}
   void http(HttpRequest r,std::function<void(HttpReply)> done) override {
     requests.push_back(r); HttpReply a; a.status=200;
-    if (r.url=="https://staging.yougame.co/api/omc/queue") {
+    if (r.url=="https://staging.yougame.co/.well-known/omc/issuer.json") {
+      a.body=R"({"results":"https://staging.yougame.co/api/results"})";
+    } else if (r.url=="https://staging.yougame.co/api/results/receipts") {
+      CHECK(r.method=="POST" && r.body=="guest-result" && r.bearer.empty());
+      ++uploads; a.status=201; a.body="{}";
+    } else if (r.url=="https://staging.yougame.co/api/omc/queue") {
       if (!queueReplies.empty()) {a=queueReplies.front();queueReplies.pop_front();}
       else a.body=Object().str("socket",socket).str("queue","casual").str("mode","unranked").raw("player",Object().str("id","g-guest").str("name","Guest").text()).text();
     } else if (r.url.find("/api/multiplayer/ticket")!=std::string::npos) {
@@ -124,10 +130,10 @@ struct Site:Platform {
     if (!upgradeRefusals.empty()) {
       const auto [status,body]=upgradeRefusals.front();upgradeRefusals.pop_front();w->open=false;
       loop.post([w,status=status,body=body]{ if(w->on.refused) w->on.refused(status,body); w->on.close(1006,"",true); });
-    } else w->on.open();
+    } else if (!holdOpen) w->on.open();
     return std::make_unique<Socket>(w);
   }
-  bool openBrowser(const std::string&) override {return true;}
+  bool openBrowser(const std::string&) override {CHECK(false);return false;}
   std::string random(size_t n) override {std::string s;for(size_t i=0;i<n;++i)s+=char(1+(++randomCount)%200);return s;}
   std::string loadSecret(const std::string& name) override {return secrets[name];}
   void saveSecret(const std::string& name,const std::string& v) override {secrets[name]=v;}
@@ -145,7 +151,8 @@ struct Channel:MatchChannel {
 struct Copy {
   Clock own; Clock& loop; Site site{loop}; std::shared_ptr<Channel> channel=std::make_shared<Channel>();
   std::unique_ptr<Host> host; std::unique_ptr<Match> match; int64_t wall=1800000000;
-  std::vector<V> asked;
+  std::vector<V> asked, appAsked;
+  bool attached=false;
   explicit Copy(bool signedIn=false,const char* fingerprint=nullptr,Clock* shared=nullptr):loop(shared?*shared:own) {
     if (signedIn) site.secrets["https://staging.yougame.co/game"]=Object().str("refresh","fixture").str("client","fixture").str("id","u-alice").str("name","alice").text();
     MatchConfig cfg;cfg.slug="game";cfg.version="v1";cfg.pool="test";cfg.staging=true;cfg.profile="toy@0";cfg.fingerprint=fingerprint?fingerprint:std::string(64,'F');
@@ -155,7 +162,7 @@ struct Copy {
       if (match) match->line("yg "+dump(v)+"\n");
     });
     host->wallClock=[this]{return wall;};
-    match=std::make_unique<Match>(loop,site,cfg,[this](const std::string& text){
+    auto local=[this](const std::string& text){
       const auto v=value(text.substr(text.find('{')));asked.push_back(v);
       loop.post([this,text,v]{
         const auto t=str(v,"type");
@@ -164,7 +171,14 @@ struct Copy {
         if(t=="directClose") return answer(v,Answer::good("{}"));
         host->line(text);
       });return true;
+    };
+    match=std::make_unique<Match>(loop,site,cfg,[this,local](const std::string& text){
+      CHECK(!match->guest()); // a guest cannot even probe the app transport
+      if (!attached) return local(text);
+      appAsked.push_back(value(text.substr(text.find('{'))));
+      return true;
     },[this](const V&){return channel;});
+    match->localSend=local;
   }
   ~Copy() {match->cancel();loop.pump();host->end();loop.pump();host.reset();}
   void answer(const V& v,Answer a) {Object out;out.num("re",num(v,"id")).flag("ok",a.ok);if(a.ok)out.raw("result",a.result);else out.str("code",a.code).str("error",a.error);match->line("yg "+out.text());}
@@ -351,6 +365,131 @@ void queueClock() {
   }
   std::puts("guest: queue clock re-signs once ok");
 }
+// Exercise both broker paths. With an app, its actual hello shape is learned on a
+// preceding Find. The guest Find must never ask it, even when it offers a broker.
+void guestLaunch() {
+  for (int scenario=0;scenario<4;++scenario) {
+    Copy c(scenario==2);
+    if (scenario) {
+      c.attached=true;
+      c.find("{}");
+      CHECK(c.appAsked.size()==1 && str(c.appAsked.front(),"type")=="hello");
+      const auto first=c.appAsked.front();
+      c.answer(first,Answer::good(scenario==2?
+        R"({"signedIn":true,"netBroker":{"mode":"yougame"},"player":{"id":"p","name":"Prior"}})":
+        R"({"signedIn":false,"player":null})"));
+      c.match->cancel(); c.appAsked.clear();
+    }
+    const auto launch=[&](const std::string& supplied,const std::string& seatName,const std::string& expected) {
+      c.site.wires.clear();
+      c.site.queueReplies.push_back({200,Object().str("socket",c.site.socket).str("queue","casual").str("mode","unranked")
+        .raw("player",Object().str("id","g-guest").str("name",seatName).text()).text()});
+      c.find(Object().flag("guest",true).str("player_name",supplied).text().c_str());
+      CHECK(c.phase()=="queue" && c.site.wires.size()==1);
+      if (scenario==3 && c.attached) {
+        c.match->line(R"(yg {"push":{"type":"netEnd"}})",Match::Broker::App);
+        c.match->disconnected(); c.attached=false;
+      }
+      auto q=c.site.wires.front();
+      const std::string proposal(32,'a');
+      q->message(Object().str("type","proposal").str("id",proposal).str("mode","singles").text()); c.loop.pump();
+      CHECK(c.status().flag("queued")==true);
+      const auto accept=value(q->sent.back());
+      CHECK(c.phase()=="proposed" && str(accept,"type")=="accept");
+      // The valid 32-byte fingerprint enables a proved accept even with a signed-out app.
+      const auto* proof=accept.get("identity");
+      CHECK(proof && unb64(str(*proof,"fingerprint"))==std::string(32,'\xff'));
+      const auto& post=c.site.post(c.site.posts()-1);
+      const auto session=checkSigned(post.headers,post.url,post.body);
+      CHECK(unb64(str(*proof,"session"))==session);
+      const auto* seats=proof->get("seats");
+      CHECK(seats && seats->array.size()==1);
+      const auto& seat=seats->array.front();
+      CHECK(verifies(unb64(str(seat,"delegation")),unb64(str(seat,"player")),
+                     omcDelegationBytes("toy@0",session,0,uint64_t(num(seat,"notAfter")))));
+      const auto posted=value(post.body);
+      CHECK(dump(*seats)==dump(*posted.get("identities")->array.at(0).get("seats")));
+      q->message(Object().str("type","go").str("proposal",proposal).str("room","abcdef").num("slot",0).text()); c.loop.pump();
+      CHECK(c.phase()=="room" && c.site.wires.size()==2 && c.status().flag("queued")==false);
+      auto room=c.site.wires.back();
+      room->message(R"({"t":"welcome","me":"a","players":[{"id":"a"},{"id":"b"}]})");
+      c.pass(10);
+      room->message(R"({"t":"msg","from":"b","d":{"k":"got"}})");
+      room->message(R"({"t":"msg","from":"b","d":{"k":"link","v":"yes"}})");
+      c.pass(10);
+      MatchLinkCalls link; std::string phase,text,bytes;
+      CHECK(c.match->next(phase,text,&link,bytes,8192)==2 && phase=="matched");
+      CHECK(c.status().flag("queued")==false);
+      CHECK(bytes.find("\nOMC_PLAYER_NAME="+expected+"\n")!=std::string::npos);
+      const int before=c.site.uploads;
+      c.match->receipt("guest-result"); c.loop.pump();
+      CHECK(c.site.uploads==before+1 && c.askedType("matchReceipt"));
+      CHECK(c.appAsked.empty() && !c.askedType("signIn") && !c.askedType("mpTicket"));
+      for (const auto& r:c.site.requests)
+        CHECK(r.body.find("player_name")==std::string::npos && r.body.find("LocalLabel")==std::string::npos);
+      link.done(link.ctx); c.pass(3000);
+    };
+    launch(" \tLocalLabel\n\x7f\xc2\x85 ","Guest 0427","LocalLabel");
+    if (!scenario) std::puts("guest: no app, proposal, accept, go, link and receipt upload ok");
+    launch(" ","Guest 0427","Guest 0427");
+    launch("","","Player");
+    launch(std::string(255,'a')+"界","Guest 0427",std::string(255,'a'));
+  }
+  std::puts("guest: names and launch with absent, signed-out, signed-in and closing app ok");
+}
+
+void queueStatus() {
+  for (const bool guest:{true,false}) {
+    Copy c(!guest);
+    const char* target=guest?R"({"guest":true})":"{}";
+    CHECK(c.phase()=="idle" && c.status().flag("queued")==false);
+    c.site.holdOpen=true;
+    std::string phase,text,ticket;
+    const auto next=[&]{return c.match->next(phase,text,nullptr,ticket,8192);};
+    c.find(target);
+    CHECK(c.site.wires.size()==1 && c.status().flag("queued")==false);
+    CHECK(next()==1 && phase=="queue" && next()==0);
+    const auto before=text;
+    auto w=c.site.wires.back(); w->on.open(); c.loop.pump();
+    CHECK(c.status().flag("queued")==true);
+    CHECK(next()==1 && phase=="queue" && text==before && next()==0);
+    c.pass(11000);
+    w->on.close(1006,"",true); c.loop.pump();
+    CHECK(c.site.wires.size()==2 && c.status().flag("queued")==false && next()==1);
+    w=c.site.wires.back(); w->on.open(); c.loop.pump();
+    CHECK(next()==1 && next()==0 && c.status().flag("queued")==true);
+    c.match->resetSnapshot(true);
+    CHECK(c.status().flag("queued")==false && next()==1);
+    c.find(target);
+    CHECK(c.status().flag("queued")==false && next()==1 && c.site.wires.size()==3);
+    w=c.site.wires.back(); w->on.open(); c.loop.pump();
+    CHECK(c.status().flag("queued")==true && next()==1);
+    w->message(R"({"type":"search-error","code":"no_game","message":"Game unavailable."})"); c.loop.pump();
+    CHECK(c.status().flag("queued")==false && str(c.status(),"code")=="no_game");
+    CHECK(next()==3 && text=="Game unavailable." && next()==0);
+    c.match->cancel();
+    CHECK(next()==0 && str(c.status(),"code")=="no_game");
+    c.match->resetSnapshot(true);
+    CHECK(!c.status().get("code"));
+    c.pass(3000); c.site.holdOpen=false; c.find(target);
+    CHECK(c.status().flag("queued")==true && !c.status().get("code"));
+    c.site.wires.back()->on.close(1006,"",true); c.loop.pump();
+    CHECK(c.status().flag("queued")==false && str(c.status(),"code")=="unreachable" && next()==3);
+    c.pass(3000); c.find(target);
+    CHECK(c.status().flag("queued")==true);
+    if (guest) c.match->cancel(); else c.match->disconnected();
+    CHECK(c.status().flag("queued")==false && c.phase()=="idle");
+    if (!guest) CHECK(str(c.status(),"code")=="app_closed" && next()==3);
+  }
+  for (const auto& code:{std::string("Bad.code"),std::string(41,'x'),std::string(40,'-')}) {
+    Copy c(true); c.find("{}");
+    c.site.wires.back()->message(Object().str("type","search-error").str("code",code).str("message","Stopped.").text());
+    c.loop.pump();
+    CHECK(str(c.status(),"code")==(code.size()==40?code:"other") && str(c.status(),"error")=="Stopped.");
+  }
+  std::puts("guest: guest and signed-in status events ok");
+}
+
 // Every refusal fails the Find with no second POST and no socket.
 void refusals() {
   const std::vector<HttpReply> replies={
@@ -363,6 +502,17 @@ void refusals() {
     CHECK(c.site.posts()==1 && c.failed() && c.site.wires.empty());
     c.pass(15000);CHECK(c.site.posts()==1);
     c.quiet();
+  }
+  for (const std::string code:{"multiplayer_off","matchmaking_paused","busy","no_pool","offline","signedOut"}) {
+    Copy c;
+    const auto words="Site says "+code;
+    c.site.queueReplies.push_back({503,Object().str("code",code).str("error",words).text()});
+    c.find();
+    std::string phase,text,ticket;
+    CHECK(str(c.status(),"code")==code && c.status().flag("queued")==false);
+    CHECK(c.failed() && str(c.status(),"text")==words && str(c.status(),"error")==words);
+    CHECK(c.match->next(phase,text,nullptr,ticket,8192)==3 && text==words);
+    CHECK(c.site.posts()==1 && !c.askedType("signIn"));
   }
   std::puts("guest: refusals fail once, no retry ok");
 }
@@ -413,6 +563,7 @@ void optIn() {
   }
   {
     Copy c(false,"abcd");c.find();
+    CHECK(str(c.status(),"code")=="bad_options");
     CHECK(c.failed() && c.site.posts()==0 && str(c.status(),"error").find("omc_fingerprint")!=std::string::npos);
   }
   {
@@ -489,6 +640,6 @@ void hostOnly() {
 }
 }  // namespace
 int main() {
-  vectors();couchGuest();couchClock();flow();queueClock();refusals();badSockets();socketClock();optIn();rejoin();hostOnly();
+  guestLaunch();queueStatus();vectors();couchGuest();couchClock();flow();queueClock();refusals();badSockets();socketClock();optIn();rejoin();hostOnly();
   std::puts("guest: all ok");
 }

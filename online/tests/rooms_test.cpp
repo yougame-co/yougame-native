@@ -190,6 +190,9 @@ struct FakePlatform : Platform {
     if (inlineOpen) wire->opened();
     return std::make_unique<Socket>(wire);
   }
+  std::unique_ptr<Ws> connectWith(const std::string &url, size_t max, WsHandlers on, const Headers &) override {
+    return connect(url, max, std::move(on));
+  }
   bool startLinks(Handles *game, Handles *engine, std::function<void(std::string)> on) override {
     ++starts;
     *game = Handles{uint64_t(100 + starts), uint64_t(200 + starts), uint64_t(300 + starts)};
@@ -1144,6 +1147,38 @@ void replayRooms() {
   f.rooms.end();
   assert(f.rooms.recordRoom().code == "mnopqr" && f.rooms.recordRoom().over);
 }
+// A guest has no `ice` beside its ticket: the relay login comes in the go, or in the queue ticket itself.
+void guestRelay() {
+  const std::string login = "\"urls\":[\"turn:relay.invalid:3478?transport=udp\"],\"username\":\"guest-user\",\"credential\":\"guest-pass\"";
+  const auto play = [&](const std::string &patch, const std::string &connect) {
+    Fixture f;
+    const auto token = ticket("alice", true, patch);
+    const auto socket = "wss://rooms.yougame.co/match?ticket=" + token + "&accept=1";
+    assert(f.rooms.guest(socket, [](const std::string &, std::optional<int64_t>) { return Headers{{"omc-sig", "fixture"}}; }) == token);
+    assert(f.ask("netOpen", value(Object().str("ticket", token).num("accept", 1).text())).ok);
+    f.wire()->message(value("{\"type\":\"go\",\"room\":\"abcdef\"" + connect + "}"));
+    f.loop.pump();
+    const auto a = f.ask("netOpen", value(Object().str("ticket", token).str("room", "abcdef").text()));
+    assert(a.ok);
+    f.welcomeRoom();
+    assert(f.ask("directAttach").ok);
+    assert(f.ask("directOpen", value(Object().num("conn", num(value(a.result), "conn")).str("peer", "bob").text())).ok);
+    f.remote();
+    const auto offers = f.platform.withOp("offer");
+    assert(!offers.empty());
+    for (const auto &l : f.platform.logs) assert(l.find("guest-") == std::string::npos && l.find("relay.invalid") == std::string::npos);
+    return dump(*offers.back().get("ice"));
+  };
+  const auto want = dump(value("[{" + login + "}]"));
+  const auto inTicket = "{\"ok\":{\"q\":\"pool\",\"turn\":{" + login + "}}}";
+  assert(play("{}", ",\"connect\":[{\"kind\":\"later\"},{\"kind\":\"turn\"," + login + "}]") == want);
+  assert(play(inTicket, "") == want);
+  // Malformed or missing: no relay, never a refusal.
+  assert(play("{}", "") == "null");
+  assert(play("{}", ",\"connect\":[{\"kind\":\"turn\",\"urls\":[\"http://relay.invalid\"],\"username\":\"u\",\"credential\":\"c\"}]") == "null");
+  assert(play("{}", ",\"connect\":[{\"kind\":\"turn\",\"urls\":[\"turn:relay.invalid\"]}]") == "null");
+  assert(play(inTicket, ",\"connect\":{}") == want);
+}
 int main(int argc, char **argv) {
   if (argc == 2 && std::string(argv[1]) == "--compat") {
     compatibility();
@@ -1162,5 +1197,6 @@ int main(int argc, char **argv) {
   rosterTransitions();
   pairTest();
   replayRooms();
-  std::cout << "rooms: 13 test groups passed\n";
+  guestRelay();
+  std::cout << "rooms: 14 test groups passed\n";
 }

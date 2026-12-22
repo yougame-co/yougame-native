@@ -9,6 +9,9 @@
 #define YOUGAME_IMPLEMENTATION
 #define YOUGAME_TESTING
 #include "../yougame.h"
+#if YG_SIGNED_IN_AUTO_HELLO != 1
+#error The local client must advertise automatic signedIn refresh
+#endif
 #include <signal.h>
 #include <sys/ioctl.h>
 
@@ -2539,6 +2542,90 @@ static void test_local_player(void) {
   CHECK(yg_player_status() == YG_PLAYER_UNKNOWN);
   CHECK_STR(yg_player_name(), "");
   CHECK_STR(yg_player_id(), "");
+  yg_shutdown();
+
+  /* 8. The running game signs in. Two notices while hello is outstanding are one
+   * refresh, and the original push is delivered only after the player callback. */
+  ready_fired = player_fired = push_fired = 0;
+  yg_init(&c);
+  cfd = local_connect(lfd, &hid);
+  CHECK(cfd >= 0);
+  reply(&app, hid, "\"ok\":true,\"result\":{\"signedIn\":false,\"player\":null}");
+  pump_until_ready(3000);
+  peer_send(&app, "yg {\"push\":{\"type\":\"signedIn\",\"name\":\"Blue\"}}\n"
+                  "yg {\"push\":{\"type\":\"signedIn\"}}\n");
+  CHECK(game_line(&app, line, sizeof line, 2000));
+  CHECK_HAS(line, "\"type\":\"hello\"");
+  rid = line_id(line);
+  CHECK(!game_line(&app, line, sizeof line, 100));
+  CHECK(player_fired == 0 && push_fired == 0);
+  reply(&app, rid, "\"ok\":true,\"result\":{\"signedIn\":true,\"player\":{\"id\":\"p1\",\"name\":\"Blue\"},"
+                   "\"nameShared\":true,\"netBroker\":{\"mode\":\"yougame\"}}");
+  pump_ms(100);
+  CHECK(ready_fired == 1 && player_fired == 1 && push_fired == 1);
+  CHECK_STR(last_push_type, "signedIn");
+  CHECK_HAS(last_push_json, "\"name\":\"Blue\"");
+  CHECK_HAS(yg_hello_json(), "netBroker");
+  CHECK(yg_player_status() == YG_PLAYER_KNOWN);
+  CHECK_STR(yg_player_id(), "p1");
+
+  /* A notice can cross sign-out. No name, id or broker outlives that account. */
+  peer_send(&app, "yg {\"push\":{\"type\":\"signedIn\",\"name\":\"Blue\"}}\n");
+  CHECK(game_line(&app, line, sizeof line, 2000));
+  CHECK_STR(yg_player_name(), "");
+  CHECK_STR(yg_player_id(), "");
+  reply(&app, line_id(line), "\"ok\":true,\"result\":{\"signedIn\":false,\"player\":null}");
+  pump_ms(100);
+  CHECK(yg_player_status() == YG_PLAYER_NONE);
+  CHECK(player_fired == 1 && push_fired == 2);
+  CHECK(!strstr(last_push_json, "Blue") && !strstr(yg_hello_json(), "netBroker"));
+
+  /* The new account's player is pending. Its retry can cross playerArrived. */
+  peer_send(&app, "yg {\"push\":{\"type\":\"signedIn\"}}\n");
+  CHECK(game_line(&app, line, sizeof line, 2000));
+  reply(&app, line_id(line), PENDING_HELLO);
+  pump_ms(100);
+  CHECK(yg_player_status() == YG_PLAYER_PENDING);
+  CHECK_STR(yg_player_id(), "");
+  CHECK(player_fired == 1 && push_fired == 3);
+  CHECK(game_line(&app, line, sizeof line, 2000));
+  peer_send(&app, ARRIVED("Green"));
+  reply(&app, line_id(line), "\"ok\":true,\"result\":{\"player\":{\"id\":\"p-Green\",\"name\":\"Green\"}}");
+  pump_ms(100);
+  CHECK_STR(yg_player_name(), "Green");
+  CHECK_STR(yg_player_id(), "p-Green");
+  CHECK(player_fired == 2 && push_fired == 3);
+
+  /* The re-ask is refused (the account changed under it): the game still hears the sign-in, and the next re-ask brings
+   * the whole hello, so nothing is left empty for the rest of the run. */
+  peer_send(&app, "yg {\"push\":{\"type\":\"signedIn\"}}\n");
+  CHECK(game_line(&app, line, sizeof line, 2000));
+  reply(&app, line_id(line), "\"ok\":false,\"error\":\"The account changed.\",\"code\":\"accountChanged\"");
+  pump_ms(50);
+  CHECK(player_fired == 2 && push_fired == 4);
+  CHECK_STR(last_push_type, "signedIn");
+  CHECK(yg_player_status() == YG_PLAYER_PENDING);
+  CHECK(game_line(&app, line, sizeof line, 2000));
+  reply(&app, line_id(line), "\"ok\":true,\"result\":{\"signedIn\":true,\"player\":null,\"netBroker\":{\"mode\":\"yougame\"}}");
+  pump_ms(50);
+  CHECK_HAS(yg_hello_json(), "netBroker");
+  CHECK(game_line(&app, line, sizeof line, 2000));
+  reply(&app, line_id(line), "\"ok\":true,\"result\":{\"signedIn\":true,\"player\":{\"id\":\"p-Red\",\"name\":\"Red\"},"
+                             "\"netBroker\":{\"mode\":\"yougame\"}}");
+  pump_ms(50);
+  CHECK_STR(yg_player_name(), "Red");
+  CHECK(player_fired == 3 && push_fired == 4);
+
+  /* Disconnect between the notice and its answer: no stale callbacks or whole hello. */
+  peer_send(&app, "yg {\"push\":{\"type\":\"signedIn\"}}\n");
+  CHECK(game_line(&app, line, sizeof line, 2000));
+  close(cfd);
+  pump_ms(300);
+  CHECK(!yg_connected() && yg_player_status() == YG_PLAYER_UNKNOWN);
+  CHECK_STR(yg_player_name(), "");
+  CHECK_STR(yg_player_id(), "");
+  CHECK_STR(yg_hello_json(), "");
+  CHECK(player_fired == 3 && push_fired == 4);
   yg_shutdown();
 
   close(lfd);

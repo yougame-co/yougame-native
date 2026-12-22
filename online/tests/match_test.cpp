@@ -328,7 +328,7 @@ void repeatedFindName() {
   const auto play=[&](const std::string& fields) {
     Copy b(clock,"right",true);
     a.asked.clear(); a.site.wires.clear();
-    a.find();
+    a.find("queue",R"({"player_name":"Ignored"})");
     a.answer(a.once("hello"),Answer::good(
       R"({"started":"outside","host":"app","channel":1,"netBroker":{"mode":"internet","direct":{}},)"+fields+"}"));
     clock.pump();
@@ -702,7 +702,10 @@ void quiet() {
     Clock clock;Copy a(clock,"alice");
     a.match->find("queue","{}");
     assert(a.match->next(ph,tx,&a.calls,tk,8192)==1 && ph=="queue");
-    clock.pump();a.match->tick();clock.pump(); // the ticket answer shows the same "Looking..." again
+    const auto words=tx;
+    clock.pump();a.match->tick();clock.pump(); // same words, but the queue socket just opened
+    assert(a.match->next(ph,tx,&a.calls,tk,8192)==1 && ph=="queue" && tx==words);
+    char out[2048]; assert(a.match->status(out,sizeof out)>0 && value(out).flag("queued")==true);
     assert(a.match->next(ph,tx,&a.calls,tk,8192)==0 && ph=="queue");
   }
   {

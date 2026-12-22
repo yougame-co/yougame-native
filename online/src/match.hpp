@@ -79,7 +79,7 @@ public:
   Match(Loop&, Platform&, MatchConfig, Send, Channel = MatchChannel::open);
   ~Match();
   void configure(MatchConfig defaults) { config_ = std::move(defaults); } // loop thread, before find
-  void resetSnapshot(); // calling thread, before posting find/cancel
+  void resetSnapshot(bool newFind = false); // calling thread, before posting find/cancel
   std::shared_ptr<const PoolFind> poolFind() const {
     std::lock_guard lock(snapshot_);
     return poolFind_;
@@ -102,9 +102,9 @@ public:
   std::function<void()> onOver;
   void receipt(const std::string& bytes);
   void tick();
-  void disconnected();
   // True: a private answer or connection event. Other pushes may still matter to this flow.
   enum class Broker { Current, App, Local };
+  void disconnected(Broker source = Broker::App);
   bool line(const std::string&, Broker source = Broker::Current);
   int take(void* out, size_t cap);
   int status(char* out, size_t cap) const;
@@ -190,10 +190,10 @@ private:
   void failMatch(const std::string&, bool ours = false, const char* reason = nullptr);
   void searchAgain();
   void rejoin();
-  void fail(const std::string&, const char* reason = nullptr);
+  void fail(const std::string&, const char* reason = nullptr, std::string code = "other");
   std::string refusal(const std::string& type,const V& answer); // words(answer); logs a request the app doesn't know
   void sweepReceipts(bool ending);
-  void show(const std::string& phase, const std::string& text, const std::string& error = "");
+  void show(const std::string& phase, const std::string& text, const std::string& error = "", const std::string& code = "other", bool opened = false);
   std::string matchEquiv(const V* go = nullptr) const;
   std::string ticketBytes() const;
   Loop& loop_; Platform& platform_; MatchConfig config_, active_; Send write_; Channel channelOpen_;
@@ -217,7 +217,7 @@ private:
   int64_t preparingAt_ = 0, preparingSince_ = 0;
   int64_t pingAt_ = 0, heldPingAt_ = 0, requeueAt_ = 0, linkAt_ = 0, droppedAt_ = 0, rejoinAt_ = 0;
   int rejoinDelay_ = 0;
-  std::string room_, friendRoom_, me_, peer_, secret_, proposal_, myLink_, peerLink_, connError_;
+  std::string room_, friendRoom_, me_, peer_, secret_, proposal_, myLink_, peerLink_, connError_, connErrorCode_;
   std::string signedTicket_; // raw placement bytes, independent of room access and its renewals
   std::string equiv_; // OMC_EQUIV: the site's signed equivalence group for this match, "" = none
   bool framed_=false;  // a queue matched/go frame named this room: its equiv (or none) is the only one
@@ -232,7 +232,8 @@ private:
   std::weak_ptr<void> given_;
   mutable std::mutex snapshot_;
   std::shared_ptr<const PoolFind> poolFind_;
-  std::string status_ = "{\"phase\":\"idle\",\"text\":\"\"}", output_;
+  std::string status_ = "{\"phase\":\"idle\",\"text\":\"\",\"queued\":false}", output_;
+  bool queued_ = false; // protected by snapshot_, true only after the queue socket opens
   bool failed_ = false, handed_ = false, receiptSeen_ = false, taken_ = false;
   std::string shownPhase_ = "idle", text_; // snapshot includes proposed while the socket remains in queue
   uint64_t shown_ = 0, seen_ = 0;  // snapshot: show() count, and the count next() last reported

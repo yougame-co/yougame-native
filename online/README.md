@@ -235,6 +235,16 @@ writes a complete NUL-terminated JSON object: `{"phase":"idle|signing_in|queue|p
 `"opponent"`, the room's name for the other player (`""` when the room gave none: show the game's own). It returns the byte length
 excluding NUL, or a negative required capacity including NUL. A game can use its existing notice
 widget for the text. The library adds no Qt dialog or game-specific menu.
+For both guest and signed-in searches, wait for `"queued":true` before dropping a separate queue.
+Every status includes a boolean `queued`, initially false even in `idle`. The `queue` phase starts
+immediately. Only an accepted ticket and an open queue socket set `queued` to true. It stays true
+through a proposal and goes false on socket loss, replacement, cancellation or leaving for a room.
+An accepted replacement socket sets it true again. On failure, `code` beside `error` carries the site's code (such as `busy`, `no_pool`
+or `signedOut`) or a library reason (`unreachable`, `app_closed`, `bad_options`, `other`). Codes contain
+1–40 ASCII letters, digits, underscores or hyphens. Show the words in `error` to the player.
+`status()` stays current even when `next()` has nothing new. After `YG_MATCH_FAILED` the code
+remains available until the next `find()`.
+
 Call `link` before `take_match`; the ticket stays pending until the link has been handed over.
 
 `link` returns 1 and fills the **four members of `omc_link`**, once per match, or returns 0:
@@ -263,7 +273,8 @@ that grace, or `match_over` before a receipt, reports `didnt-start`; explicit Ca
 the same `yg_match_event`; it returns `ev->kind`:
 
 - `YG_MATCH_NOTHING`: nothing new.
-- `YG_MATCH_STATUS`: the phase or text changed. `ev->text` is plain UTF-8 for the game's notice
+- `YG_MATCH_STATUS`: the status changed, including a change to `queued` alone. Read `status()` for
+  `queued` and the failure `code`. `ev->text` is plain UTF-8 for the game's notice
   widget, as is ("" means nothing to show). No JSON to parse.
 - `YG_MATCH_READY`: a match. The link (`*link_out`, an `omc_link`) and the ticket (`ev->ticket`,
   `ev->ticket_len` bytes) are handed over together, once. The next call wipes the ticket.
@@ -525,7 +536,17 @@ ctest --test-dir build -C Release -j 1 --output-on-failure
 
 A queue Find with `"guest": true`, in its target (`find("queue", "{\"guest\":true}")`) or in
 `yougame-native.json`, searches the shared pool as a guest: no sign-in, no YouGame account, casual play only.
-It is off unless the game asks for it; a Find without it is the signed-in search, unchanged. The library:
+If casual play needs no account, set `"guest": true` whenever the YouGame app is absent or signed out.
+A game can also choose guest play while the app is signed in. Without this option Find uses the signed-in path.
+
+A guest Find target can include `"player_name": "Blue"` for the game's own account name. This sets
+`OMC_PLAYER_NAME`, shown to players in the match through HELLO. The name is never sent to the
+site and is never proof of who someone is.
+Control characters and surrounding spaces are removed and the name is capped at 256 UTF-8 bytes.
+An absent or empty name uses this queue answer's `player.name` (for example, “Guest 0427”), then
+“Player”. Signed-in searches ignore `player_name` and use the account's shared name.
+
+For a guest search the library
 
 1. makes the search's session key, and has the guest player key (kept per profile, as for any seat) delegate it
    ("omc deleg1" ‖ profile ‖ session key ‖ seat 0 ‖ notAfter, 12 hours ahead);

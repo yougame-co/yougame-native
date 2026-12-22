@@ -558,7 +558,7 @@ bool knownMode(const std::string& m) {
 }
 void find(const char* mode,const char* target) {
   try { const std::string options=target?target:"{}"; auto s=ensure(-1,options); if (!s || s->closing) return;
-    s->match->resetSnapshot();
+    s->match->resetSnapshot(true);
     // An unknown mode is the game's own mistake: refuse it here, before any sign-in or connection
     // starts. Match::find then reports FAILED and logs the mode's name.
     const std::string m=mode?mode:"";
@@ -577,7 +577,7 @@ int take(void* buf,size_t cap) { try { auto s=get(); return s?s->match->take(buf
 int link(void* out) { try { auto s=get(); return s?s->match->link(out):0; } catch (...) { return 0; } }
 int status(char* buf,size_t cap) {
   try { auto s=get(); if (s) return s->match->status(buf,cap);
-    constexpr char idle[]="{\"phase\":\"idle\",\"text\":\"\"}";
+    constexpr char idle[]="{\"phase\":\"idle\",\"text\":\"\",\"queued\":false}";
     if (!buf || cap<sizeof idle) return -int(sizeof idle);
     std::memcpy(buf,idle,sizeof idle); return int(sizeof idle-1);
   } catch (...) { return -1; }
