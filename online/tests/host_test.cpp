@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <fstream>
 
 #include "agent_test.hpp"
 #include "host.hpp"
@@ -16,6 +17,69 @@ using namespace ygonline;
 static HttpReply reply(int status, const char* body) { HttpReply r; r.status = status; r.body = body; return r; }
 
 int main() {
+  {
+    std::ifstream stream("tests/session-store.json");
+    std::string bytes; std::getline(stream, bytes);
+    const auto vector = yglink::json::parse(bytes);
+    CHECK(vector);
+    const auto key = vector->str("key").value();
+    CHECK(vector->str("file") == sha256Hex(key).substr(0, 32));
+    CHECK(vector->str("target") == "YouGame:" + key);
+    CHECK(vector->str("mutex") == "Local\\YouGame:" + key);
+    Clock clock;
+    Site store;
+    std::string lines;
+    Host running(clock, store, true, [&](const std::string& line) { lines += line; });
+    const auto hello = R"(yg {"id":1,"type":"hello","game":"sky-game"})";
+    // Opening a pool before the first hello must also start the watcher.
+    running.poolCall("sky-game", {}, nullptr, [](Answer) {});
+    running.line(hello);
+    auto writer = store.lock(key);
+    store.secrets[key] = dump(*vector->get("session"));
+    store.secrets[key+"/launcher"] = Object().str("owner","launcher").str("hash",sha256Hex("fixture")).text();
+    lines.clear();
+    clock.pass(2500);
+    CHECK(lines.empty());
+    writer.reset();
+    clock.pass(2500);
+    CHECK(lines.find(R"({"type":"signedIn"})") != std::string::npos);
+    running.line(hello);
+    CHECK(lines.find(R"("name":"Sky")") != std::string::npos && store.opened.empty());
+    store.replies["/oauth/token#refresh"] = reply(200,R"({"access_token":"access","refresh_token":"next"})");
+    store.failSave = true;
+    running.line(R"(yg {"id":2,"type":"replayList"})");
+    clock.pass(4500);
+    CHECK(store.secrets[key].find("fixture") != std::string::npos);
+    CHECK(store.secrets[key+"/launcher"].find(sha256Hex("fixture")) != std::string::npos);
+    store.failSave = false;
+    clock.pass(2500);
+    CHECK(store.secrets[key+"/launcher"].find(sha256Hex("next")) != std::string::npos);
+    auto expected = dump(*vector->get("session"));
+    expected.replace(expected.find("fixture"),7,"next");
+    CHECK(store.secrets[key] == expected);
+    store.secrets[key].clear();
+    clock.pass(2500);
+    CHECK(lines.find(R"({"type":"signedOut"})") != std::string::npos);
+    CHECK(lines.rfind("netReady") > lines.rfind("signedOut") && lines.rfind("netReady") != std::string::npos);
+    running.end();
+
+    // Recovery inside adopt() must use the rotated token, not the snapshot
+    // read just before retrying the write.
+    Site retry;
+    retry.secrets[key] = dump(*vector->get("session"));
+    retry.replies = store.replies;
+    Host second(clock, retry, true, [](const auto&) {});
+    second.line(hello);
+    retry.failSave = true;
+    second.line(R"(yg {"id":2,"type":"replayList"})");
+    clock.pass(500);
+    retry.failSave = false;
+    second.line(R"(yg {"id":3,"type":"signOut"})");
+    clock.pass(500);
+    CHECK(!retry.asked.empty() && retry.asked.back().body.find("token=next") != std::string::npos);
+    CHECK(retry.secrets[key].empty());
+    second.end();
+  }
   Clock loop;
   Site site;
   std::string said;
@@ -76,11 +140,37 @@ int main() {
     CHECK(!has("signedIn"));
     site.replies["/oauth/token#code"] = reply(200, R"({"access_token":"a1","refresh_token":"r1","expires_in":3600})");
     site.replies["/api/multiplayer/code"] = reply(200, R"({"account":"42","name":"Ada"})");
+    const std::string slot = "https://staging.yougame.co/smash";
+    auto busy = site.lock(slot);
     loop.pass(6000);
+    CHECK(!has("signInFailed") && site.secrets[slot].empty());
+    busy.reset();
+    loop.pass(500);
+    CHECK(site.secrets[slot].find("u-42") != std::string::npos && site.opened.size() == 2);
     CHECK(has("{\"push\":{\"type\":\"signedIn\"}}") && has("netReady"));
     said.clear();
     host.line(HELLO);
     CHECK(has("\"signedIn\":true") && has(R"("id":"u-42","name":"Ada")"));
+
+    // A longer hold cannot discard approval or overwrite a concurrent sign-in.
+    for (bool timeout : {false, true}) {
+      Clock clock;
+      Site other;
+      other.replies = site.replies;
+      std::string events;
+      Host game(clock, other, true, [&](const auto& line) { events += line; });
+      game.line(HELLO);
+      game.line(R"(yg {"id":2,"type":"signIn"})");
+      auto held = other.lock(slot);
+      clock.pass(timeout ? 16000 : 5500);
+      if (!timeout) other.secrets[slot] = R"({"refresh":"other","id":"u-7"})";
+      held.reset();
+      clock.pass(3000);
+      game.line(HELLO);
+      CHECK(events.find("u-42") != std::string::npos && events.find("signInFailed") == std::string::npos);
+      CHECK(timeout ? other.secrets[slot].empty() : other.secrets[slot].find("other") != std::string::npos);
+      game.end();
+    }
 
     // Only the slug from hello, and the same player's sign-in on both metadata and body.
     site.replies["/api/replays"] = reply(200, R"({"replays":[{"id":"r"}],"quota":100})");

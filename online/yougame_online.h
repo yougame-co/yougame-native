@@ -63,6 +63,10 @@
  * "player_name" goes to the site as the request's `name`, and status() has "retry_after" when the site named a wait. */
 #define YG_MATCH_GUEST_NAME 1
 #define YG_MATCH_RETRY_AFTER 1
+/* ROOM {"room":"abc123","guest":true} joins an existing private 1v1 by code without sign-in. */
+#define YG_MATCH_GUEST_ROOM 1
+/* Find understands "account":"auto" and status() reports the selected "identity". */
+#define YG_MATCH_ACCOUNT_AUTO 1
 enum { YG_MATCH_NOTHING = 0, YG_MATCH_STATUS = 1, YG_MATCH_READY = 2, YG_MATCH_FAILED = 3 };
 typedef struct yg_match_event {
   int kind;

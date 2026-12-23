@@ -204,6 +204,9 @@ void unknownMode() {
   find("queue",R"({"omc_engine_release":false})"); s->loop.turn();
   assert(!s->client && s->outgoing.empty() && next(&ev,out)==YG_MATCH_FAILED);
   assert(std::string(ev.text).find("omc_engine_release")!=std::string::npos);
+  // Explicit guest rooms skip the app client entirely, including on invalid codes.
+  find("room",R"({"guest":true,"room":"bad"})"); s->loop.turn();
+  assert(!s->client && s->outgoing.empty() && next(&ev,out)==YG_MATCH_FAILED);
   // The known modes would start the real client (yg_init's thread, the app's local channel), so
   // check the gate itself rather than a live start.
   assert(knownMode(YG_MATCH_MODE_QUEUE) && knownMode(YG_MATCH_MODE_FRIEND) && knownMode(YG_MATCH_MODE_ROOM));
@@ -211,7 +214,8 @@ void unknownMode() {
   *current={};s->loop.clear();
 }
 void appInvite(bool launchRoom) {
-  MatchConfig cfg; cfg.slug="game";
+  // The app's invitations retain their account path even with guest defaults.
+  MatchConfig cfg; cfg.slug="game"; cfg.guest=true;
   cfg=MatchConfig::read(R"({"modes":[{"id":"unranked","players":2},{"id":"trio","players":3}]})",cfg);
   auto s=fixture(cfg); apiEnabled=true;
   std::vector<std::string> lines;
@@ -350,7 +354,7 @@ void shutdown() {
   for (int i=0; !weak.expired() && i<100; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
   assert(weak.expired() && !shuttingDown);
 }
-void runtime(bool app) {
+void runtime(bool app, bool signedOut=false) {
   Session s;apiEnabled=true; // this game called yougame_online_match()
   auto site=std::make_unique<Site>("alice");auto* fake=site.get();
   fake->secrets["https://staging.yougame.co/game"]=R"({"refresh":"fixture","client":"fixture","id":"u-alice","name":"alice"})";
@@ -367,16 +371,18 @@ void runtime(bool app) {
   // No endpoint is opened. This substitutes only the header's already-established channel.
   yg__g.transport=YG_TRANSPORT_LOCAL;yg__g.local_state=YG__CONNECTED;yg__g.hello_done=1;yg__g.ready=1;
   s.client=true;s.connected=true;privateOpen(&s,1,yg__host_say,nullptr);
-  int appCalls=0,nativeCalls=0;
+  int appCalls=0,nativeCalls=0,localCalls=0;
+  s.match->localSend=[&](const std::string& line){ ++localCalls; s.localLine(line); return true; };
   Host appHost(s.loop,*s.platform,true,[&](const std::string& text){
     auto v=value(text.substr(text.find('{')));
     if(auto* r=const_cast<V*>(v.get("result"))) if(auto* b=const_cast<V*>(r->get("netBroker"))) {
       for(auto& [k,item]:r->object)if(k=="app")item.boolean=true;
+      if (signedOut) for(auto& [k,item]:r->object) if(k=="signedIn") item.boolean=false;
       b->object.emplace_back("own",value("1"));
     }
     const auto line="yg "+dump(v)+"\n";privateHeard(&s,line.data(),line.size());
   });
-  s.match->find("queue","{}");
+  s.match->find("queue",signedOut?R"({"account":"auto"})":"{}");
   for(int i=0;i<100;++i) {
     s.pump();
     while(auto* out=yg__take_out()) {
@@ -389,7 +395,25 @@ void runtime(bool app) {
   char statusText[1024];assert(s.match->status(statusText,sizeof statusText)>0);
   assert(str(value(statusText),"phase")=="queue" && fake->tickets==1 && fake->wires.size()==1);
   assert(fake->wires[0]->url.find("accept=1")!=std::string::npos && heardByGame.empty());
-  assert(nativeCalls>0 && (app?appCalls>0 && s.privateOwn.load():appCalls==0));
+  if (signedOut) {
+    assert(appCalls==1 && !nativeCalls && localCalls>1 && s.match->localBroker());
+    assert(fake->opened==0 && !s.match->guest());
+    privateHeard(&s,R"(yg {"push":{"type":"netEnd"}})",sizeof(R"(yg {"push":{"type":"netEnd"}})")-1);
+    s.loop.turn();
+    assert(fake->wires[0]->open);
+    // Independent SDK requests can use an app ticket even during a local Find.
+    const auto ticket=b64(R"({"p":"app","g":"game","m":"unranked","q":"casual","k":2,"exp":4102444800})")+".fixture";
+    const auto line="yg "+Object().num("re",12).flag("ok",true).raw("result",
+        Object().str("url","wss://rooms-staging.yougame.co/branch").str("ticket",ticket).text()).text();
+    privateHeard(&s,line.data(),line.size());
+    s.loop.turn();
+    s.match->cancel();
+    s.loop.turn();
+    assert(!s.match->localBroker());
+    s.host->line("yg "+Object().num("id",33).str("type","netOpen").str("ticket",ticket).text());
+    assert(fake->wires.size()==2 && fake->wires.back()->open);
+    heardByGame.clear();
+  } else assert(!localCalls && nativeCalls>0 && (app?appCalls>0 && s.privateOwn.load():appCalls==0));
   // An ordinary game's answer remains public; a private late answer never escapes.
   s.said("yg {\"re\":27,\"ok\":true,\"result\":{}}\n");assert(heardByGame.size()==1);
   s.said("yg "+Object().num("re",PRIVATE_ID+0x100000001LL).flag("ok",true).raw("result","{}").text());assert(heardByGame.size()==1);
@@ -443,4 +467,4 @@ void untouchedWithoutApi() { // a game that never called yougame_online_match() 
   char text[1024];assert(s.match->status(text,sizeof text)>0 && str(value(text),"phase")!="room");
   assert(s.outgoing.empty() && heard.size()==1);
 }
-int main() {untouchedWithoutApi();poolClientRoute();runtime(false);runtime(true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();roomReportShutdown();shutdown();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}
+int main() {untouchedWithoutApi();poolClientRoute();runtime(false);runtime(true);runtime(true,true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();roomReportShutdown();shutdown();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}

@@ -12,7 +12,7 @@ struct Store : Platform {
   int made = 0;
   std::string random(size_t n) override { return std::string(n, static_cast<char>(++made)); }
   std::string loadSecret(const std::string& name) override { return kept[name]; }
-  void saveSecret(const std::string& name, const std::string& value) override { kept[name] = value; }
+  bool saveSecret(const std::string& name, const std::string& value) override { kept[name] = value; return true; }
   std::shared_ptr<void> lock(const std::string& name) override {
     if (name.find('\\') != std::string::npos) return nullptr;
     if (locks[name].lock()) return nullptr;

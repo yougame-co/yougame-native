@@ -51,7 +51,12 @@ struct Site : Platform {
   bool openBrowser(const std::string& url) override { opened.push_back(url); return browser; }
   std::string random(size_t n) override { return std::string(n, '\x5a'); }
   std::string loadSecret(const std::string& name) override { return secrets[name]; }
-  void saveSecret(const std::string& name, const std::string& value) override { secrets[name] = value; }
+  bool failSave = false;
+  bool saveSecret(const std::string& name, const std::string& value) override {
+    if (failSave && name.find("/launcher") == std::string::npos) return false;
+    secrets[name] = value;
+    return true;
+  }
   std::map<std::string, std::weak_ptr<void>> held;
   std::shared_ptr<void> lock(const std::string& name) override {
     if (held[name].lock()) return nullptr;

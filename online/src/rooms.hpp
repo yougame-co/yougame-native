@@ -22,6 +22,7 @@ struct Answer {
   bool ok = false;
   std::string result = "{}", code, error, field;
   int retryAfter = 0;  // seconds, when the site named a wait with a refusal
+  bool retryBusy = false;  // 503 busy while a private room recovers
   static Answer good(std::string value) { return {true, std::move(value), {}, {}, {}, 0}; }
   static Answer bad(std::string why, std::string sentence) { return {false, "{}", std::move(why), std::move(sentence), {}, 0}; }
 };
@@ -35,12 +36,15 @@ public:
   // The `netBroker` field of hello, a JSON object: mode "internet", the app's limits, and `direct`.
   std::string hello() const;
   // An mpTicket answer on its way to the game. Its ticket may open connections from now on.
-  void remember(const json::Value& answer);
-  // A guest queue answer's `socket` (POST /api/omc/queue, Host omcQueue): netOpen with its ticket and accept=1 opens
+  void remember(const json::Value& answer, bool local = false);
+  // Forget admission and leave this account's searches and lobbies only.
+  void depart(int64_t playing, bool local = true);
+  // A guest answer's socket (POST /api/omc/queue). The first hop, /match or the requested private room, opens
   // exactly that text, never rebuilt, with the upgrade headers `sign` makes for it (serverTime: the rooms server's clock
-  // after its 401 "clock", once; else none). Returns the ticket; empty when it isn't a queue socket this library opens.
+  // after its 401 "clock", once; else none). Returns the ticket; empty on a mismatch.
   using Signer = std::function<Headers(const std::string& url, std::optional<int64_t> serverTime)>;
-  std::string guest(const std::string& socket, Signer sign);
+  static bool validCode(const std::string& code);
+  std::string guest(const std::string& socket, Signer sign, const std::string& room = {});
   // The player's choice in the app: every link made from now on uses the relay.
   void relayOnly(bool on);
   // Current match room, else the last one closed in the past 15 minutes. Queue/world/watch sockets do not count.

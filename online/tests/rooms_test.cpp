@@ -167,7 +167,7 @@ struct FakePlatform : Platform {
     assert(false);
     return "";
   }
-  void saveSecret(const std::string &, const std::string &) override { assert(false); }
+  bool saveSecret(const std::string &, const std::string &) override { assert(false); return true; }
   std::string programSha256() override {
     assert(false);
     return "";
@@ -1150,14 +1150,18 @@ void replayRooms() {
 // A guest has no `ice` beside its ticket: the relay login comes in the go, or in the queue ticket itself.
 void guestRelay() {
   const std::string login = "\"urls\":[\"turn:relay.invalid:3478?transport=udp\"],\"username\":\"guest-user\",\"credential\":\"guest-pass\"";
-  const auto play = [&](const std::string &patch, const std::string &connect) {
+  const auto play = [&](const std::string &patch, const std::string &connect, bool join = false) {
     Fixture f;
-    const auto token = ticket("alice", true, patch);
-    const auto socket = "wss://rooms.yougame.co/match?ticket=" + token + "&accept=1";
-    assert(f.rooms.guest(socket, [](const std::string &, std::optional<int64_t>) { return Headers{{"omc-sig", "fixture"}}; }) == token);
-    assert(f.ask("netOpen", value(Object().str("ticket", token).num("accept", 1).text())).ok);
-    f.wire()->message(value("{\"type\":\"go\",\"room\":\"abcdef\"" + connect + "}"));
-    f.loop.pump();
+    const auto token = ticket("alice", !join, patch);
+    const auto socket = std::string("wss://rooms.yougame.co/") +
+                        (join ? "room/abcdef" : "match") + "?ticket=" + token + (join ? "" : "&accept=1");
+    const auto sign = [](const std::string &, std::optional<int64_t>) { return Headers{{"omc-sig", "fixture"}}; };
+    assert(f.rooms.guest(socket, sign, join ? "abcdef" : "") == token);
+    if (!join) {
+      assert(f.ask("netOpen", value(Object().str("ticket", token).num("accept", 1).text())).ok);
+      f.wire()->message(value("{\"type\":\"go\",\"room\":\"abcdef\"" + connect + "}"));
+      f.loop.pump();
+    }
     const auto a = f.ask("netOpen", value(Object().str("ticket", token).str("room", "abcdef").text()));
     assert(a.ok);
     f.welcomeRoom();
@@ -1173,6 +1177,7 @@ void guestRelay() {
   const auto inTicket = "{\"ok\":{\"q\":\"pool\",\"turn\":{" + login + "}}}";
   assert(play("{}", ",\"connect\":[{\"kind\":\"later\"},{\"kind\":\"turn\"," + login + "}]") == want);
   assert(play(inTicket, "") == want);
+  assert(play("{\"q\":\"private\"," + inTicket.substr(1), "", true) == want);
   // Malformed or missing: no relay, never a refusal.
   assert(play("{}", "") == "null");
   assert(play("{}", ",\"connect\":[{\"kind\":\"turn\",\"urls\":[\"http://relay.invalid\"],\"username\":\"u\",\"credential\":\"c\"}]") == "null");

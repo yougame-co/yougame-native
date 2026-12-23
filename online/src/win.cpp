@@ -784,10 +784,10 @@ public:
     CredFree(credential);
     return value;
   }
-  void saveSecret(const std::string& name, const std::string& value) override {
+  bool saveSecret(const std::string& name, const std::string& value) override {
     auto target = secretTarget(name);
-    if (target.empty() || value.size() > 2500) return;
-    if (value.empty()) { CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0); return; }
+    if (target.empty() || value.size() > 2500) return false;
+    if (value.empty()) return CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND;
     std::string copy(value);
     CREDENTIALW credential{};
     credential.Type = CRED_TYPE_GENERIC;
@@ -795,13 +795,14 @@ public:
     credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
     credential.CredentialBlobSize = DWORD(copy.size());
     credential.CredentialBlob = reinterpret_cast<LPBYTE>(copy.data());
-    CredWriteW(&credential, 0);
+    const bool saved = CredWriteW(&credential, 0) != 0;
     SecureZeroMemory(copy.data(), copy.size());
+    return saved;
   }
   std::shared_ptr<void> lock(const std::string& name) override {
     // The same thread takes and lets go of it, as Windows asks: every caller is on the loop's.
     HANDLE mutex = CreateMutexW(nullptr, FALSE, (L"Local\\YouGame:" + wide(name)).substr(0, MAX_PATH - 1).c_str());
-    if (!mutex) return std::make_shared<int>(0);  // no such lock here: one copy alone works as ever
+    if (!mutex) return nullptr;
     const DWORD got = WaitForSingleObject(mutex, 0);
     if (got != WAIT_OBJECT_0 && got != WAIT_ABANDONED) { CloseHandle(mutex); return nullptr; }
     return std::shared_ptr<void>(mutex, [](HANDLE held) { ReleaseMutex(held); CloseHandle(held); });

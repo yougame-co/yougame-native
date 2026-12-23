@@ -747,16 +747,26 @@ std::string load(const std::string& name) {
   CFRelease(found);
   return value;
 }
-void save(const std::string& name, const std::string& value) {
+bool save(const std::string& name, const std::string& value) {
   Item item(name);
-  if (!item.ok) return;
-  SecItemDelete(item.query);
-  if (value.empty()) return;
+  if (!item.ok) return false;
+  if (value.empty()) {
+    const auto status = SecItemDelete(item.query);
+    return status == errSecSuccess || status == errSecItemNotFound;
+  }
   CFDataRef data = CFDataCreate(nullptr, reinterpret_cast<const UInt8*>(value.data()), CFIndex(value.size()));
-  if (!data) return;
-  CFDictionarySetValue(item.query, kSecValueData, data);
+  if (!data) return false;
+  const void* key = kSecValueData;
+  const void* bytes = data;
+  auto changes = CFDictionaryCreate(nullptr, &key, &bytes, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  auto status = changes ? SecItemUpdate(item.query, changes) : errSecAllocate;
+  if (changes) CFRelease(changes);
+  if (status == errSecItemNotFound) {
+    CFDictionarySetValue(item.query, kSecValueData, data);
+    status = SecItemAdd(item.query, nullptr);
+  }
   CFRelease(data);
-  SecItemAdd(item.query, nullptr);
+  return status == errSecSuccess;
 }
 #else
 std::string load(const std::string& name) {
@@ -768,16 +778,17 @@ std::string load(const std::string& name) {
   close(fd);
   return n > 0 ? std::string(buffer, size_t(n)) : "";
 }
-void save(const std::string& name, const std::string& value) {
+bool save(const std::string& name, const std::string& value) {
   const std::string path = fileFor(name, ""), fresh = path + ".new";
-  if (path.empty() || value.size() > 4096) return;
-  if (value.empty()) { unlink(path.c_str()); return; }
+  if (path.empty() || value.size() > 4096) return false;
+  if (value.empty()) return unlink(path.c_str()) == 0 || errno == ENOENT;
   unlink(fresh.c_str());
   const int fd = open(fresh.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (fd < 0) return;
-  const bool whole = write(fd, value.data(), value.size()) == ssize_t(value.size());
-  if (close(fd) == 0 && whole) rename(fresh.c_str(), path.c_str());
-  else unlink(fresh.c_str());
+  if (fd < 0) return false;
+  const bool whole = write(fd, value.data(), value.size()) == ssize_t(value.size()) && fsync(fd) == 0;
+  if (close(fd) == 0 && whole && rename(fresh.c_str(), path.c_str()) == 0) return true;
+  unlink(fresh.c_str());
+  return false;
 }
 #endif
 
@@ -837,12 +848,12 @@ public:
     return yglink::random_bytes(out.data(), bytes) ? out : "";
   }
   std::string loadSecret(const std::string& name) override { return load(name); }
-  void saveSecret(const std::string& name, const std::string& value) override { save(name, value); }
+  bool saveSecret(const std::string& name, const std::string& value) override { return save(name, value); }
   std::shared_ptr<void> lock(const std::string& name) override {
     const std::string path = fileFor(name, ".lock");
-    const int fd = path.empty() ? -1 : open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) return std::make_shared<int>(0);  // no such lock here: one copy alone works as ever
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) { close(fd); return nullptr; }
+    const int fd = path.empty() ? -1 : open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return nullptr;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); return nullptr; }
     return std::shared_ptr<int>(new int(fd), [](int* held) { close(*held); delete held; });
   }
   std::string nativeConfig() override { return readNativeConfig(); }

@@ -3754,6 +3754,12 @@ static void yg__handle_line(char *line, size_t len) {
       /* Online play came after hello: its answer now says so, and then on_push hears netReady. */
       if (yg__g.local_state == YG__CONNECTED) yg__send_hello_line(4);
     } else {
+      if (!strcmp(type, "signedOut")) {
+        for (c = yg__g.calls; c; c = c->next)
+          if (c->is_hello > 1 && c->hello_gen == yg__g.local_gen) c->hello_gen = -1;
+        yg__forget_player();
+        yg__g.player_state = YG_PLAYER_NONE;
+      }
       /* Kept for yg_overlay_safe_area, and told like any other push. */
       if (!strcmp(type, "overlaySafeArea")) yg__take_safe_area(h.push);
       if (yg__g.cfg.on_notification && !strcmp(type, "notification") &&

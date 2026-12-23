@@ -16,7 +16,7 @@ With no app open it also answers the rest itself:
 - **Replays**: finished replay files go to the match from a signed-in stand-alone run (see below).
 - Everything else the app does (the in-game menu, friends, invites, ...) is refused with `notYet`.
 
-With the app open, the app answers everything but the connections: the player needs no browser sign-in, and parties,
+By default with the app open, the app answers everything but the connections: the player needs no browser sign-in, and parties,
 invites, voice and the in-game menu work as in any other game. It tells the library when to close the connections (the
 player changed, or YouGame stopped the game's online play). An app older than this makes the connections itself, as
 does the app for a game started by its Play button.
@@ -37,9 +37,6 @@ a game yet, and neither is any game on macOS or Linux; there, the library's own 
 
 Leave the library out and the game works as before: online play then needs the app.
 
-On macOS the sign-in is kept in the keychain, under "YouGame online play". On Linux it is a file only the player can
-read, in `$XDG_STATE_HOME/yougame-online` (`~/.local/state` when unset).
-
 Tests that need no Windows and no network: `bash tests/run.sh`. On macOS and Linux, configure with
 `-DYGONLINE_POSIX_SMOKE=ON` and run `./posix_smoke` in the build folder: it talks to staging and never touches the keychain.
 
@@ -52,6 +49,61 @@ game-pass response supplies no history. No pass or socket URL is logged or store
 
 The app's main hello currently has no `together` advertisement to copy. This library exposes the protocol's
 `{ v, level, ops, kinds }` descriptor there while signed in; its `together` hello matches the page's answer above.
+
+## Session store
+
+The native launcher and the library use one slot per site and listing. The key is
+`<site>/<slug>`, with the HTTPS issuer origin, no trailing slash, and the exact
+listing slug. The value is a UTF-8 JSON object with four string fields in this order.
+
+| Field | Value |
+| --- | --- |
+| `refresh` | Current player refresh token for this game |
+| `client` | Game client ID, the listing UUID |
+| `id` | `u-` followed by the account ID from the player's multiplayer code response |
+| `name` | Player name from the same response |
+
+Never put the access token, ID token or launcher grant in the slot. Never log the value.
+Lock the session key during a read, rotation, installation or deletion. The
+launcher releases it during the exchange and checks the slot again before
+installing. The game retries saving a rotated session while the old record
+remains. After device approval it retries a busy store for ten seconds and
+can keep playing with the approved session in memory for this run.
+
+- **Windows** uses a generic Credential Manager item named `YouGame:<key>`,
+  persisted with `CRED_PERSIST_LOCAL_MACHINE` for the current user. The blob contains
+  up to 2,500 bytes with no terminator. The named mutex is `Local\YouGame:<key>`.
+- **Linux** uses `$XDG_STATE_HOME/yougame-online`, falling back to
+  `$HOME/.local/state/yougame-online` when the state path is unset or relative.
+  The directory is owned by the player with mode 0700. The file name is the first
+  32 lowercase hexadecimal characters of SHA-256 of the UTF-8 key. Hold an exclusive
+  `flock` on the same file name plus `.lock`. Write at most 4,096 bytes to a mode
+  0600 file with suffix `.new` and rename it into place.
+- **macOS** uses the game's own browser sign-in and its existing Keychain item under
+  “YouGame online play”. The launcher skips the handoff. An independently signed
+  game could otherwise show a Keychain access prompt after launcher login. A shared
+  access group requires compatible signing and entitlements in both programs.
+  The launcher neither changes access controls nor saves the session in a plain file.
+
+On Windows and Linux the launcher also writes a separate marker under
+`<key>/launcher` in the same store, under the same session lock. It contains
+`owner` (launcher OAuth client ID) and `hash` (lowercase hexadecimal SHA-256 of
+the exact refresh string). This marker confers no online access. The library updates
+it on rotation only if it matched the token just spent. Launcher logout removes only
+a matching session. A game sign-out never signs the launcher out.
+
+After the first hello or pool call the running library checks for changes every two seconds on Windows
+and Linux, and again on hello. A completed handoff to a signed-out game pushes
+`signedIn` and `netReady`. The game can read the new identity with hello. The
+library alone refreshes the player session. If an existing session still works
+for the same account, the launcher keeps it and leaves its ownership unchanged.
+
+Both test suites read [the synthetic store vector](tests/session-store.json).
+For a cross-process check build `online_store_peer` with `-DYGONLINE_STORE_PEER=ON`
+and set `YGONLINE_STORE_PEER` to its absolute path. Run
+`cargo test --manifest-path engines/signin/rust/Cargo.toml platform_peer -- --ignored`
+from the repository root under a disposable test user. Windows uses an isolated test
+target. On Unix this runs the Linux file backend in a temporary test directory.
 
 ## Replays
 
@@ -197,11 +249,89 @@ Entry modes (`YG_MATCH_MODE_QUEUE`, `_FRIEND`, `_ROOM`, `_INVITE` in `yougame_on
 players name each other); `find("room", "{\"room\":\"abcdef\"}")`; or
 `find("invite", "{}")` for the app's friend picker. The picker requires an app that supports
 `mpFriend`; without one, status contains the host's existing refusal. Named-friend matching and
-joining a room also work without the app. A signed-out standalone search opens the existing browser
+joining a room also work without the app. By default, a signed-out standalone search opens the existing browser
 sign-in and resumes automatically. To search silently, pass `"ask_sign_in":false` in the target.
 A signed-out refusal then ends the search without opening a browser. With the match API enabled,
 the library handles the app's launch room once and explicit `join` pushes even before the first
 Find. `cancel()` and `match_over()` both leave the search/room.
+
+### Join a friend by code without an account
+
+A signed-in friend hosts a private 1v1 and shares the room code. With `YG_MATCH_GUEST_ROOM`,
+the game can join directly, even with the YouGame app closed. Use the game's own listing
+slug, OMC profile and `omc_fingerprint`, as for a guest search.
+
+```c
+m->find("room", "{\"room\":\"abc123\",\"guest\":true,\"player_name\":\"Blue\"}");
+```
+
+Codes are 6–12 ASCII letters or digits. The library converts letters to lowercase and signs
+the code with the request. This call never opens a browser or enters matchmaking. The room
+chooses the mode. While waiting, `status()` reports `"phase":"room"`, `"queued":false` and
+`"identity":"guest"`. Once matched, read `opponent` and take the link and ticket as usual.
+
+The optional `player_name` goes to the site as `name` (up to 32 characters). The site screens
+and shortens it. The friend sees “Blue · Game Title” or “Blue · Cross-play” for the pool's
+home listing. A missing or rejected name appears as “Game Title player” or “Cross-play opponent”.
+
+| Failure code | What happened |
+| --- | --- |
+| `bad_options` | Check the code format and game settings. |
+| `no_room` | No eligible room for this game is open under that code. |
+| `build_mismatch` | These builds can't play together. |
+| `room_full` | Both seats are taken. |
+| `account_required` | The mode requires an account. |
+| `removed` | The host removed this guest. Reconnecting stops. |
+| `room_closed` | The host left or closed the room before the match. |
+| `replaced` | The same guest seat was opened in another copy of the game. |
+| `unsupported` | The site returned a search answer. The library opens no socket. |
+
+Other guest search refusals carry the site's words and code too. During a restart the library
+retries a 503 `busy` up to five times, normally three seconds apart. If `retry_after` would
+exceed 15 seconds of total waiting, the game gets the refusal and the requested wait.
+A drop or expired ticket requests the same seat by code with a fresh nonce. Reconnects have
+a 20-second grace period; the room itself may give the seat up after 15 seconds of a running match.
+If the room ends during a match, a direct link plays on until the driver releases it, and nothing
+rejoins the room. Rematches on the same driver session keep the room. Send the receipt
+before releasing the link when you can; one that arrives later, even during the next Find, is
+still uploaded. Driver `done`, `match_over()` or `cancel()` leaves the room.
+To return while the host still has it open, call Find again with the same code. Right after a match
+the host can be out for a moment too, so that Find retries `no_room` for about five seconds.
+Repeating the Find for the room the game is already in changes nothing.
+
+Hosting and inviting still need an account. A guest cannot inherit the room when the host leaves.
+Invitations delivered by the app keep their existing account flow.
+
+### Choose the account for a search
+
+With `YG_MATCH_ACCOUNT_AUTO`, pass `{"account":"auto"}` in the Find target to use the first signed-in account
+below without opening a browser. Add `"guest":true` to permit a casual queue
+or a private 1v1 code join as a guest when both are signed out. Keep the existing guest profile and fingerprint.
+Automatic selection waits up to eight seconds while another copy of the game holds the session store,
+then fails with code `busy`; search again in a moment. A store it couldn't read never counts as signed out,
+so the player doesn't become a guest. A launcher account change ends the departing
+player’s local search and lobby. Guest connections and active matches continue.
+
+| App | Library session | Search |
+| --- | --- | --- |
+| Signed in | Any | App account, through the app |
+| Signed out or absent | Signed in | Saved game account, through this library's own connection |
+| Signed out or absent | None | Guest for an opted-in casual queue or room code, otherwise a sign-in message |
+
+A search keeps the account it started with through retries and reconnects. A sign-in meanwhile counts from the next
+search. While it runs, `status()` has `"identity"`: `app`, `library` or `guest`.
+
+If the app says the player is signed in but can't carry the game yet, the search waits up to the same eight seconds, then
+fails with code `app_not_ready`. It never turns a signed-in player into a guest by itself: a guest seat doesn't follow
+the player's own settings, such as who may watch. A game that offers guest play instead says so and searches again with
+`"guest":true`. A game the YouGame app started always plays through the app.
+
+A different saved account stays untouched. The library logs the difference once
+per search when the app supplies a comparable account in hello or the ticket.
+A private alias or browser player ID alone cannot identify a different account.
+A rejected ticket does not silently change the selected account. Test builds keep
+their guest result identity. Omitting `account` preserves the existing behavior,
+including an explicit `"guest":true` search even when an account is available.
 
 A game searching another queue at the same time can call `m->hold(1)` to pause this queue
 and keep its place, then `m->hold(0)` to resume. The pause survives a reconnect. After this
@@ -539,7 +669,7 @@ ctest --test-dir build -C Release -j 1 --output-on-failure
 
 ### Guest search (no YouGame account)
 
-A queue Find with `"guest": true`, in its target (`find("queue", "{\"guest\":true}")`) or in
+Without `"account":"auto"`, a queue Find with `"guest": true`, in its target (`find("queue", "{\"guest\":true}")`) or in
 `yougame-native.json`, searches the shared pool as a guest: no sign-in, no YouGame account, casual play only.
 If casual play needs no account, set `"guest": true` whenever the YouGame app is absent or signed out.
 A game can also choose guest play while the app is signed in. Without this option Find uses the signed-in path.
@@ -550,7 +680,7 @@ most 32 characters. The site screens it like an account name, cuts it to fit and
 (“Blue · Cross-play”), and may show “Cross-play opponent” instead. It is never used to match, rate or find an account,
 and is never proof of who someone is.
 Control characters and surrounding spaces are removed and the name is capped at 256 UTF-8 bytes.
-An absent or empty name uses this queue answer's `player.name` (for example, “Guest 0427”), then
+An absent or empty name uses this queue answer's `player.name` (for example, “Cross-play opponent”), then
 “Player”. Signed-in searches ignore `player_name` and use the account's shared name.
 
 For a guest search the library

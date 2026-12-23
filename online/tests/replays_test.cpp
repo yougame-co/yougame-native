@@ -115,7 +115,7 @@ struct Site : Platform {
   bool openBrowser(const std::string&) override { assert(false); return false; }
   std::string random(size_t n) override { return std::string(n, 'x'); }
   std::string loadSecret(const std::string& name) override { return secrets[name]; }
-  void saveSecret(const std::string& name, const std::string& v) override { secrets[name] = v; }
+  bool saveSecret(const std::string& name, const std::string& v) override { secrets[name] = v; return true; }
   std::map<std::string, std::weak_ptr<void>> locks;
   std::shared_ptr<void> lock(const std::string& key) override {
     if (!locks[key].expired()) return {};

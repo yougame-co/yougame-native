@@ -370,7 +370,7 @@ void Match::meshOpen() {
     for (int i=0;i<mesh_->config.roster.n_peers;i++) {
       if (i==player_ || mesh_->routes[i].mine>=0) continue;
       auto& route=mesh_->routes[i]; route.opening=true;
-      ask("directOpen",Object().num("conn",conn_).str("peer",route.connection).text(),[this,i,local=guest()](const V& a){
+      ask("directOpen",Object().num("conn",conn_).str("peer",route.connection).text(),[this,i,local=localBroker()](const V& a){
         const auto* result=a.get("result");
         const auto id=result && a.flag("ok")==true?result->integer("link",1,65535).value_or(0):0;
         if (!mesh_ || mesh_->settled || mesh_->routes[i].mine>=0) return closeDirect(id,local);
@@ -425,7 +425,7 @@ void Match::meshTick() {
     auto& r=m.routes[i];
     const int result=omc_rr_start(r.relay,r.mine,r.theirs,nullptr,&r.pipe);
     if (result<0) return meshAbort(false);
-    if (result==1 && r.id) closeDirect(std::exchange(r.id,0),guest());
+    if (result==1 && r.id) closeDirect(std::exchange(r.id,0),localBroker());
   }
   m.settled=true;
   before_.clear();
@@ -467,7 +467,7 @@ void Match::meshEnd() {
     mesh_->stopped=true;
     for (auto& route:mesh_->routes) {
       if (route.relay) omc_rr_end(route.relay);
-      if (route.id) closeDirect(route.id,guest());
+      if (route.id) closeDirect(route.id,localBroker());
     }
     mesh_.reset();
   }

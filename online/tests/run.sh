@@ -17,8 +17,8 @@ check_abi() {
 check_abi third_party/omc/include
 reference=${OMC_REFERENCE_INCLUDE:-tests/omc-reference/include}
 if [ -n "${OMC_REFERENCE_INCLUDE:-}" ] || [ -d "$reference" ]; then check_abi "$reference"; fi
-flags=()
-if [ "${YGONLINE_SANITIZE:-0}" = 1 ]; then flags=(-fsanitize=address,undefined -g -fno-omit-frame-pointer); fi
+flags=(-DYGONLINE_TEST)
+if [ "${YGONLINE_SANITIZE:-0}" = 1 ]; then flags+=(-fsanitize=address,undefined -g -fno-omit-frame-pointer); fi
 cc "${flags[@]}" -std=c99 -fPIC -fvisibility=hidden -I $N/third_party/monocypher -I $N/third_party/omc/include -c $N/third_party/monocypher/monocypher.c -o "$O/mono.o"
 cc "${flags[@]}" -std=c99 -fPIC -fvisibility=hidden -I $N/third_party/monocypher -I $N/third_party/omc/include -c $N/third_party/monocypher/monocypher-ed25519.c -o "$O/ed.o"
 cc "${flags[@]}" -std=c99 -fPIC -fvisibility=hidden -I $N/third_party/omc/include -c $N/third_party/omc/room_relay.c -o "$O/room_relay.o"

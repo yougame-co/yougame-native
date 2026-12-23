@@ -165,6 +165,12 @@ static void on_volume(void *user, float v) {
 }
 static void on_push(void *user, const char *type, const char *json) {
   (void)user;
+  if (!strcmp(type, "signedOut")) {
+    CHECK(yg_player_status() == YG_PLAYER_NONE);
+    CHECK_STR(yg_player_id(), "");
+    CHECK_STR(yg_player_name(), "");
+    CHECK_STR(yg_hello_json(), "");
+  }
   ++push_fired;
   copy(last_push_type, sizeof last_push_type, type);
   copy(last_push_json, sizeof last_push_json, json);
@@ -2568,6 +2574,15 @@ static void test_local_player(void) {
   CHECK_HAS(yg_hello_json(), "netBroker");
   CHECK(yg_player_status() == YG_PLAYER_KNOWN);
   CHECK_STR(yg_player_id(), "p1");
+
+  peer_send(&app, "yg {\"push\":{\"type\":\"netReady\"}}\n");
+  CHECK(game_line(&app, line, sizeof line, 2000));
+  peer_send(&app, "yg {\"push\":{\"type\":\"signedOut\"}}\n");
+  reply(&app, line_id(line), "\"ok\":true,\"result\":{\"signedIn\":true,\"player\":{\"name\":\"Blue\"}}");
+  pump_ms(100);
+  CHECK_STR(last_push_type, "signedOut");
+  CHECK_STR(yg_player_name(), "");
+  --push_fired;
 
   /* A notice can cross sign-out. No name, id or broker outlives that account. */
   peer_send(&app, "yg {\"push\":{\"type\":\"signedIn\",\"name\":\"Blue\"}}\n");

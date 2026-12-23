@@ -109,7 +109,7 @@ struct Site : Platform {
   bool openBrowser(const std::string&) override { return true; }
   std::string random(size_t n) override { return std::string(n, char(128)); }
   std::string loadSecret(const std::string& name) override { return secrets[name]; }
-  void saveSecret(const std::string& name, const std::string& v) override { secrets[name] = v; }
+  bool saveSecret(const std::string& name, const std::string& v) override { secrets[name] = v; return true; }
   std::shared_ptr<void> lock(const std::string&) override { return std::make_shared<int>(0); }
   std::string programSha256() override { assert(false); return ""; }
   bool startLinks(Handles*, Handles*, std::function<void(std::string)>) override { assert(false); return false; }

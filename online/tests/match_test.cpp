@@ -120,11 +120,13 @@ struct Site:Platform {
   std::unique_ptr<Ws> connect(const std::string& url,size_t,WsHandlers h) override {
     auto w=std::make_shared<Wire>();w->url=url;w->on=std::move(h);wires.push_back(w);w->on.open();return std::make_unique<Socket>(w);
   }
-  bool openBrowser(const std::string&) override {return true;}
+  int opened=0;
+  bool openBrowser(const std::string&) override {++opened;return true;}
   std::string random(size_t n) override {return std::string(n,char(1+(++randomCount)%200));}
   std::string loadSecret(const std::string& name) override {return secrets[name];}
-  void saveSecret(const std::string& name,const std::string& v) override {secrets[name]=v;}
-  std::shared_ptr<void> lock(const std::string&) override {return std::make_shared<int>(0);}
+  bool saveSecret(const std::string& name,const std::string& v) override {secrets[name]=v; return true; }
+  bool locked=false;
+  std::shared_ptr<void> lock(const std::string&) override {return locked?nullptr:std::make_shared<int>(0);}
   std::string programSha256() override {return std::string(64,'a');}
   bool startLinks(Handles*,Handles*,std::function<void(std::string)>) override {return false;}
   void links(const std::string&) override {}
@@ -165,6 +167,7 @@ struct Copy {
       const auto line="yg "+dump(v)+"\n";
       if (!match || !match->line(line)) game.push_back(line);
     });
+    host->playing=[this]{return match->playing();};
     host->wallClock=[this]{return loop.wall()/1000;};
     match=std::make_unique<Match>(loop,site,cfg,[this](const std::string& text){
       const auto v=value(text.substr(text.find('{')));asked.push_back(v);
@@ -202,7 +205,8 @@ struct Copy {
     assert(found); return *found;
   }
   bool askedType(const std::string& t) const {for(const auto& a:asked)if(str(a,"type")==t)return true;return false;}
-  std::string phase() const {char out[2048];assert(match->status(out,sizeof out)>0);return str(value(out),"phase");}
+  V status() const {char out[2048];assert(match->status(out,sizeof out)>0);return value(out);}
+  std::string phase() const {return str(status(),"phase");}
   std::string take() {if(!calls.ctx)assert(match->link(&calls)==1);char bytes[4096];const int n=match->take(bytes,sizeof bytes);assert(n>0);return std::string(bytes,size_t(n));}
 };
 const std::string proposal(32,'a');
@@ -790,7 +794,8 @@ void v2() {
     a.match->onOver=[&]{over=true;};
     a.calls.done(a.calls.ctx);a.calls.ctx=nullptr;
     // Close checks the driver's done flag before cancelling, even without another tick.
-    assert(a.match->finishLink() && over && result==std::string("\0\xffR1",4));
+    assert(!a.match->finishLink() && !over); clock.pump(); // receipts already posted go first
+    assert(over && result==std::string("\0\xffR1",4));
     assert(!a.match->finishLink());
     a.pass(10);
     assert(a.phase()=="idle" && a.site.uploads==1 && a.site.requests.back().body==std::string("\0\xffR1",4));
@@ -818,6 +823,14 @@ void v2() {
     a.calls.done(a.calls.ctx);a.calls.ctx=nullptr;a.pass(10);assert(a.phase()=="idle");
     bool told=false;for(const auto& m:a.site.wires[0]->sent)told|=str(value(m),"type")=="didnt-start";assert(told); // no receipt: it may not have started
     a.match->over();clock.pump();assert(a.phase()=="idle");
+  }
+  {
+    // The driver's receipt is posted, then done(): a tick between the two must not report didnt-start.
+    Clock clock;Copy a(clock,"alice"),b(clock,"bob");a.find();b.find();go(a,0);go(b,1);pair(a,b);a.take();
+    clock.post([&]{a.match->receipt("R");});
+    a.calls.done(a.calls.ctx);a.calls.ctx=nullptr;a.match->tick();assert(a.phase()=="matched");
+    a.pass(20);assert(a.phase()=="idle" && a.site.uploads==1);
+    for(const auto& w:a.site.wires)for(const auto& m:w->sent)assert(str(value(m),"type")!="didnt-start");
   }
   {
     // A rejoin is for the same seat. A new Find names a new key.
@@ -1324,6 +1337,121 @@ int main() {
     c.pass(4000);assert(pings()==1);
     c.pass(1000);assert(pings()==2);
     c.pass(5000);assert(pings()==3);
+  }
+  // An in-flight installation can delay auto for up to eight seconds in total.
+  for (bool timeout : {false,true}) {
+    Clock clock; Copy c(clock,"sky");
+    c.site.locked=true;
+    c.find("queue",R"({"account":"auto","guest":true})");
+    c.pass(7900);
+    assert(!c.askedType("mpTicket") && !c.askedType("omcQueue"));
+    c.site.locked=timeout;
+    c.pass(100);
+    assert(c.askedType("mpTicket")!=timeout && !c.askedType("omcQueue") && !c.askedType("signIn") && c.site.opened==0);
+    if (timeout) assert(c.phase()=="idle" && str(c.status(),"code")=="busy");
+    c.match->cancel();
+    assert(!c.match->localBroker() && !c.match->guest());
+  }
+  {
+    Clock clock; Copy c(clock,"sky");
+    c.find("queue",R"({"account":"auto","guest":true,"joint_pool":true,"channel":"invite"})");
+    assert(!c.askedType("mpTicket") && !c.askedType("omcQueue") && c.phase()=="idle");
+  }
+  for (bool lobby : {false,true}) {
+    Clock clock; Copy c(clock,"sky");
+    c.find();
+    if (lobby) go(c,0);
+    c.site.secrets.clear();
+    c.pass(2500);
+    assert(c.phase()=="idle" && !c.site.wires.back()->open);
+  }
+  {
+    Clock clock; Copy a(clock,"alice"), b(clock,"bob");
+    a.find(); b.find(); go(a,0); go(b,1); pair(a,b);
+    assert(a.phase()=="matched");
+    a.site.secrets.clear();
+    a.pass(2500);
+    assert(a.phase()=="matched" && a.site.wires.back()->open);
+    assert(!a.take().empty());
+  }
+  // The app hello is independent of the real Host, including when it stays attached signed out.
+  for (const auto& app : {"absent", "signedOut", "same", "different"}) for (bool saved : {false,true}) {
+    Clock clock; Copy c(clock,"sky");
+    const std::string state=app, key="https://staging.yougame.co/game";
+    if (!saved) c.site.secrets.erase(key);
+    const auto before=c.site.secrets[key];
+    const bool attached=state!="absent", signedApp=state=="same" || state=="different";
+    std::vector<std::string> local;
+    c.match->localSend=[&](const std::string& line) {
+      local.push_back(str(value(line.substr(line.find('{'))),"type"));
+      clock.post([&,line]{c.host->line(line);}); return true;
+    };
+    c.delayHello=attached;
+    c.find("queue",R"({"account":"auto","guest":true})");
+    if (attached) {
+      c.answer(c.once("hello"),Answer::good(Object().flag("signedIn",signedApp)
+          .str("account",signedApp?(state=="same"?"971651ca-5c40-4099-ad79-ca0f080dc819":"f4c29794-5151-4ad5-85f7-877b9ad1043c"):"")
+          .raw("netBroker",R"({"mode":"internet"})").text()));
+      clock.pump();
+    }
+    // This fixture refuses guest admission. A failed search has no route.
+    assert(!c.match->guest());
+    assert(c.match->localBroker()==(!signedApp && saved));
+    if (signedApp) {
+      assert(c.askedType("mpTicket") && local.empty() && c.site.secrets[key]==before);
+      int warnings=0;
+      for(const auto& log:c.site.logs) if(log.find("saved account is different")!=std::string::npos) ++warnings;
+      assert(warnings==int(saved && state=="different"));
+    } else {
+      assert(std::count(local.begin(),local.end(),saved?"mpTicket":"omcQueue")==1);
+      if (saved) assert(c.site.tickets==1);
+    }
+    assert(c.site.opened==0 && !c.askedType("signIn"));
+    c.match->cancel(); clock.pump();
+    assert(!c.match->localBroker() && !c.match->guest());
+  }
+  {
+    Clock clock; Copy c(clock,"sky");
+    c.site.secrets.clear();
+    c.find("queue",R"({"account":"auto"})");
+    assert(c.site.opened==0 && !c.askedType("signIn") && !c.askedType("omcQueue") && !c.askedType("mpTicket"));
+  }
+  // Signed in, but the app can't carry the game yet: waits, never a guest or the saved account. Ready in time: the app's.
+  for (const bool ready : {false,true}) {
+    Clock clock; Copy c(clock,"sky");
+    c.delayHello=true;
+    c.host->line(R"(yg {"id":900,"type":"hello","game":"game","version":"v1","engine":"native","connects":1})"); clock.pump(); // it answers the ticket below
+    c.find("queue",R"({"account":"auto","guest":true})");
+    c.answer(c.once("hello"),Answer::good(R"({"signedIn":true})")); clock.pump();
+    c.asked.clear(); c.pass(600);
+    c.answer(c.once("hello"),Answer::good(ready?R"({"signedIn":true,"netBroker":{"mode":"internet"}})":R"({"signedIn":true})")); clock.pump();
+    assert(!c.match->localBroker() && !c.match->guest() && !c.askedType("omcQueue"));
+    if (ready) { assert(c.askedType("mpTicket") && str(c.status(),"identity")=="app"); continue; }
+    for (int i=0;i<20 && str(c.status(),"error").empty();++i) {
+      c.asked.clear(); c.pass(600);
+      if (c.askedType("hello")) c.answer(c.once("hello"),Answer::good(R"({"signedIn":true})")), clock.pump();
+    }
+    assert(str(c.status(),"code")=="app_not_ready" && !c.askedType("omcQueue") && !c.askedType("mpTicket"));
+  }
+  {
+    // A game the app started is never told signedIn: it stays with the app, signed out or not.
+    Clock clock; Copy c(clock,"sky");
+    c.delayHello=true;
+    c.find("queue",R"({"account":"auto","guest":true})");
+    c.answer(c.once("hello"),Answer::good(R"({"account":"","player":null,"netBroker":{"mode":"yougame"}})")); clock.pump();
+    assert(c.askedType("mpTicket") && !c.askedType("omcQueue") && !c.match->localBroker() && !c.match->guest());
+  }
+  // The local app omits account in hello. Compare only its identified ticket.
+  for (const auto& id:{"u-sky","u-other","a-alias"}) {
+    Clock clock; Copy c(clock,"sky");
+    c.delayHello=true;
+    c.find("queue",R"({"account":"auto"})");
+    c.answer(c.once("hello"),Answer::good(R"({"signedIn":true,"netBroker":{"mode":"internet"}})"));
+    c.answer(c.once("mpTicket"),Answer::good(Object().str("ticket","fixture").raw("player",Object().str("id",id).text()).text()));
+    int warnings=0;
+    for(const auto& log:c.site.logs) if(log.find("saved account is different")!=std::string::npos) ++warnings;
+    assert(warnings==int(std::string(id)=="u-other"));
+    assert(c.site.opened==0);
   }
   std::cout<<"match_test: flow, identity and POSIX ring checks passed (offline)\n";
   return 0;

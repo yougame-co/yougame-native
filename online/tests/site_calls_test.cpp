@@ -265,7 +265,7 @@ void feeds() {
   run.ask("signOut");
   const auto count = run.site.asked.size();
   run.loop.pass(61000);
-  assert(count == run.site.asked.size() && run.events.size() == 4);
+  assert(count == run.site.asked.size() && run.events.size() == 5 && run.events.back().str("type") == "netReady");
 
   // A successful Mine that arrives after sign-out cannot leak a cup or start a poll.
   Run late;
@@ -275,7 +275,7 @@ void feeds() {
   late.ask("signOut");
   late.site.answer();
   late.loop.pass(60000);
-  assert(late.reply.str("code") == "signedOut" && late.events.size() == 1 && late.events.front().str("type") == "signedOut");
+  assert(late.reply.str("code") == "signedOut" && late.events.size() == 2 && late.events.front().str("type") == "signedOut" && late.events.back().str("type") == "netReady");
 
   Run guest(false);
   for (auto type : {"tournamentsMine", "tournamentsJoin", "tournamentsLeave", "tournamentsCheckIn", "tournamentsPlay",

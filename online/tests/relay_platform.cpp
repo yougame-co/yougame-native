@@ -22,7 +22,7 @@ struct Offline : Platform {
     if (name.find("/stall-loop") != std::string::npos) std::this_thread::sleep_for(std::chrono::seconds(4));
     std::lock_guard g(m); return kept[name];
   }
-  void saveSecret(const std::string& name, const std::string& value) override { std::lock_guard g(m); kept[name] = value; }
+  bool saveSecret(const std::string& name, const std::string& value) override { std::lock_guard g(m); kept[name] = value; return true; }
   std::shared_ptr<void> lock(const std::string& name) override {
     std::lock_guard g(m);
     if (locks[name].lock()) return nullptr;

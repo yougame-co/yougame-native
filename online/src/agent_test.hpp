@@ -53,7 +53,7 @@ public:
   bool openBrowser(const std::string& url) override { return p_->openBrowser(url); }
   std::string random(size_t n) override { return p_->random(n); }
   std::string loadSecret(const std::string& name) override { return p_->loadSecret(name); }
-  void saveSecret(const std::string& name, const std::string& value) override { p_->saveSecret(name, value); }
+  bool saveSecret(const std::string& name, const std::string& value) override { return p_->saveSecret(name, value);}
   std::shared_ptr<void> lock(const std::string& name) override { return p_->lock(name); }
   std::string nativeConfig() override { return p_->nativeConfig(); }
   std::string replayDataDir(const std::string& d) override { return p_->replayDataDir(d); }

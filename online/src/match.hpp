@@ -36,7 +36,7 @@ struct MatchConfig {
   bool agentTest = false;  // YOUGAME_AGENT_TEST=1 (agent_test.hpp): never online unless staging; not read from JSON
   enum class PeerFault { None, Drop, Silent };
   PeerFault peerFault = PeerFault::None; // agent environment only, never read from game options
-  // "guest": true, in yougame-native.json or a queue Find's target: the search queues in the shared pool with no YouGame
+  // "guest": true, in yougame-native.json or a queue or room Find: join the shared pool or a private room with no YouGame
   // account (POST /api/omc/queue), signed by the Find's session key. Needs omc_fingerprint and a profile.
   bool guest = false;
   int seats = 1;
@@ -67,6 +67,7 @@ struct PoolFind {
   std::optional<std::string> engineRelease;
   bool guest;
   int64_t issued;
+  bool localFallback = false;
   bool app = false; // admitted by the YouGame app (stdio relay or its local channel), not this process
 };
 // State and requests live on Loop. Snapshot methods take a mutex; frame/driver calls
@@ -79,7 +80,9 @@ public:
   Match(Loop&, Platform&, MatchConfig, Send, Channel = MatchChannel::open);
   ~Match();
   void configure(MatchConfig defaults) { config_ = std::move(defaults); } // loop thread, before find
-  void resetSnapshot(bool newFind = false); // calling thread, before posting find/cancel
+  uint64_t resetSnapshot(bool newFind = false); // calling thread, before posting find/cancel
+  void leavingRoom() { std::lock_guard lock(snapshot_); openRoom_.clear(); } // calling thread, before posting over
+  bool sameRoom(const std::string& mode, const std::string& target) const; // calling thread: already in that room
   std::shared_ptr<const PoolFind> poolFind() const {
     std::lock_guard lock(snapshot_);
     return poolFind_;
@@ -89,9 +92,11 @@ public:
     const auto it=pending_.find(id);
     return it!=pending_.end() && it->second.generation==generation_ && it->second.type=="hello";
   } // loop thread
-  bool guest() const { return mode_=="queue" && active_.guest; } // loop thread: this search's lines go to the in-process host
+  bool guest() const { return active_.guest && (mode_=="queue" || mode_=="room"); }
+  int64_t playing() const { return withoutApp_ && !guest() && phase_=="matched" ? conn_ : 0; }
+  bool localBroker() const { return guest() || localAccount_; }
   void find(const std::string& mode, const std::string& target);
-  void find(const std::string& mode, const std::string& target, MatchConfig active);
+  void find(const std::string& mode, const std::string& target, MatchConfig active, uint64_t request = 0);
   void cancel();
   // The dual queue (yougame_online.h hold): pause or resume this queue's ticket.
   void hold(bool paused);
@@ -119,6 +124,20 @@ private:
   struct Link;
   int64_t ask(const std::string&, const std::string&, std::function<void(const V&)> = {}, int64_t timeout = 30000, bool local = false);
   void hello();
+  void compareAppAccount(const std::string&,const std::string&);
+  bool chooseAccount(const json::Value&);
+  bool guestRequest();
+  bool guestRoom() const { return mode_=="room" && guest(); }
+  void roomRefused(const V&);
+  void roomEnded(const std::string& text, const std::string& code);
+  // roomGone_: this seat's room is over, so nothing rejoins it; a match on its own link plays on.
+  bool roomGone_ = false, roomClosed_ = false;
+  std::string lastRoom_; // the code this game just played in, while its host may be on the way back
+  int64_t lastRoomAt_ = 0;
+  int rematchTries_ = -1; // -1: not a rematch by the same code
+  int busyRetries_ = 0, busySeconds_ = 0;
+  int64_t busyAt_ = 0;
+  bool automatic_ = false, allowGuest_ = false, localAccount_ = false, mismatchLogged_ = false;
   void readPlayer(const V& hello);
   void forgetPlayer();
   std::string accountName() const;
@@ -214,6 +233,7 @@ private:
   int64_t seatRequest_ = 0; // outstanding OMC0 playerSeat request
   bool ready_ = false, requeue_ = false, opening_ = false;
   int helloTries_ = 0, player_ = -1;
+  int64_t accountUntil_ = 0, accountRetry_ = 0;
   int64_t helloAt_ = 0, conn_ = 0, held_ = 0, ticketAt_ = 0, roomAt_ = 0, goAt_ = 0;
   // An invited friend still getting the build (the app's roomPreparing push): the room waits for them. At = their
   // last word (it counts for 60 s), since = their first (15 min at most). 0 = nobody preparing.
@@ -234,6 +254,11 @@ private:
   std::shared_ptr<Link> current_;
   std::weak_ptr<void> given_;
   mutable std::mutex snapshot_;
+  void clearSnapshot(bool newFind); // snapshot_ held
+  uint64_t requestedFind_ = 0, runningFind_ = 0;
+  std::string openRoom_; // friendRoom_ in lower case, for the calling thread (snapshot_ held)
+  std::string matchedStatus(const char* error = nullptr) const;
+  bool matchedGuestRoom_ = false;
   std::shared_ptr<const PoolFind> poolFind_;
   std::string status_ = "{\"phase\":\"idle\",\"text\":\"\",\"queued\":false}", output_;
   int retryAfter_ = 0; // seconds the site asked for, only while its refusal is being shown

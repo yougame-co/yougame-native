@@ -1,5 +1,5 @@
 // What a game started on its own hears when no YouGame app is open (with it open, only the net*/direct* requests and
-// matchReceipt come here): hello, signIn, signOut, playerSeat, matchReceipt, mpTicket and
+// matchReceipt normally come here, plus auto searches when the app is signed out): hello, signIn, signOut, playerSeat, matchReceipt, mpTicket and
 // the game-facing site calls (site_calls.cpp), together and the net*/direct* requests, answered as the app's local channel answers them (desktop/src/local-channel.ts).
 #pragma once
 #include <deque>
@@ -32,10 +32,11 @@ public:
   void appStarted() { appStarted_ = true; stopFeeds(); replays_.stop(); }
   // Internal pool client only. Not a general game-controlled HTTP call.
   void poolCall(const std::string& game, const json::Value& request,
-                std::shared_ptr<const OmcSession> guest, Answered done);
+                std::shared_ptr<const OmcSession> guest, Answered done, bool standalone = false);
   void matchOver() { replays_.matchOver(); }
   void archive(std::string packet, int attempt = 0);
   bool replayResult(const std::string& bytes);
+  std::function<int64_t()> playing;  // currently playing match connection, if any
   bool agentTest = false;  // YOUGAME_AGENT_TEST=1 (agent_test.hpp): tickets say so, so production can refuse the seat
   std::function<int64_t()> wallClock;  // Unix seconds, for the guest queue's signatures; empty: this computer's clock
 
@@ -44,7 +45,7 @@ private:
 
   void answer(int64_t id, const Answer& a, int retryAfter = 0);
   void push(const std::string& object);
-  std::string hello() const;
+  std::string hello(bool ready) const;
   void http(HttpRequest request, std::function<void(HttpReply)> done);
   uint64_t after(int64_t ms, Loop::Task task);
 
@@ -85,8 +86,16 @@ private:
   void follow(const std::string& call, const json::Value& page, bool poll, int retry);
   bool stopped_ = false;
 
-  void load();
-  void save();
+  void load(const json::Value& entry);
+  bool checkStore();
+  void storeDevice();
+  bool retrySave(const std::string& stored);
+  void signedOut();
+  bool watching_ = false, loaded_ = false;
+  int64_t deviceUntil_ = 0;  // -1: this run only
+  std::string stale_, owner_;
+  void watchStore();
+  bool save();
   void forget();
   json::Value kept();
   bool adopt();

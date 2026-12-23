@@ -94,7 +94,7 @@ public:
   virtual std::string random(size_t bytes) = 0;  // raw bytes
   // Sign-ins and player seeds, in the operating system's own credential store.
   virtual std::string loadSecret(const std::string& name) = 0;
-  virtual void saveSecret(const std::string& name, const std::string& value) = 0;  // empty: forget it
+  virtual bool saveSecret(const std::string& name, const std::string& value) = 0;  // empty: forget it
   // Held by one copy of the game at a time, until the last reference goes. Null: another copy has it.
   virtual std::shared_ptr<void> lock(const std::string& name) = 0;
   virtual std::string nativeConfig() { return "{}"; } // yougame-native.json beside the executable

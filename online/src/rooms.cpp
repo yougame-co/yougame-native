@@ -403,8 +403,9 @@ struct Rooms::Impl {
   struct State : std::enable_shared_from_this<State> {
     struct Entry {
       std::string ticket, origin, first, ice;
-      std::string socket; // a guest queue socket, exactly as the site answered it (with sign)
+      std::string socket; // a guest socket, exactly as the site answered it (with sign)
       Rooms::Signer sign;
+      bool local = false;
       std::optional<std::string> account;
       V info;
       double forgetAt;
@@ -420,6 +421,8 @@ struct Rooms::Impl {
       int64_t id = 0, at = 0;
       std::shared_ptr<Entry> entry;
       std::string path;
+      // A queue placement reuses the search ticket, but never signs its second hop.
+      bool signedSocket() const { return entry->sign && path == entry->first; }
       std::unique_ptr<Ws> ws;
       double messages = 600, bytes = 524288, perSecond = 120;
       // Room relay frames ({"t":"omc"}) ride the rooms Worker's own budget for them, not the 120 above: the welcome's
@@ -428,7 +431,7 @@ struct Rooms::Impl {
       double omcN = 0, omcB = 0, omcFps = 150, omcBps = 327680;
       int64_t omcAt = -1;
       bool left = false;
-      // A guest queue socket's refused upgrade (status and body), and whether it was signed again for the server's clock.
+      // A signed socket's refused upgrade (status and body), and whether it was signed again for the server's clock.
       int refusedStatus = 0;
       std::string refusedBody;
       bool resigned = false;
@@ -514,21 +517,24 @@ struct Rooms::Impl {
                         searchKey(c.entry->info),
                         c.entry->ice};
     }
-    void remember(V v) {
+    void remember(V v, bool local) {
       lastMembers(v);
       const auto token = str(v, "ticket");
       const auto info = ticketInfo(token);
       const auto host = origin(str(v, "url"));
       if (!info || host.empty() || refused(*info, v.get("server"))) return;
-      add(token, *info, host, v);
+      add(token, *info, host, v)->local = local;
     }
-    std::string guest(const std::string &socket, Rooms::Signer sign) {
+    std::string guest(const std::string &socket, Rooms::Signer sign, const std::string &code) {
+      const std::string path = code.empty() ? "/match" : "/room/" + code;
       const auto host = origin(socket);
       const auto query = socket.find('?');
       if (host.empty() || !sign || socket.compare(0, host.size(), host) != 0 || query == std::string::npos ||
-          socket.compare(host.size(), query - host.size(), "/match") != 0 ||
+          socket.compare(host.size(), query - host.size(), path) != 0 ||
           socket.find_first_of(" #\r\n\t\\") != std::string::npos || socket.size() > 8192)
         return "";
+      if (!code.empty() && (!roomCode(code) || socket.compare(query, 8, "?ticket=") != 0 ||
+                            socket.find('&', query) != std::string::npos)) return "";
       // The ticket, read only to find this entry and its rules; the socket itself is opened as written.
       std::string token;
       bool accept = false;
@@ -550,7 +556,8 @@ struct Rooms::Impl {
         at = end + 1;
       }
       const auto info = ticketInfo(token);
-      if (!accept || !info || refused(*info) || firstPath(*info) != "/match") return "";
+      if (!info || refused(*info) || firstPath(*info) != path ||
+          (code.empty() ? !accept : str(*info, "q") != "private")) return "";
       auto e = add(token, *info, host, V{});
       e->socket = socket;
       e->sign = std::move(sign);
@@ -619,7 +626,7 @@ struct Rooms::Impl {
       if (str(v, "t") != "transfer" || !worldId(to) || !info || refused(*info) || str(*info, "w") != to ||
           str(*info, "g") != str(c.entry->info, "g") || !info->get("sv"))
         return;
-      add(str(v, "ticket"), *info, c.entry->origin, V{});
+      add(str(v, "ticket"), *info, c.entry->origin, V{})->local = c.entry->local;
     }
     void inbound(const std::shared_ptr<Conn> &c, const std::string &text) {
       if (c->state != Conn::Open) return;
@@ -633,7 +640,9 @@ struct Rooms::Impl {
               c->omcBps = static_cast<double>(o->integer("bps", 1024, 16 << 20).value_or(327680));
             }
         const auto meta = room(*c);
-        if (meta) {
+        // Pass a kick to Match before link teardown can report a generic close.
+        // Its cancel closes the link, and the server also closes this socket.
+        if (meta && !(c->signedSocket() && str(*frame, "t") == "kicked")) {
           ensureDirect();
           auto links = direct;
           links->frame(*meta, *frame);
@@ -652,8 +661,8 @@ struct Rooms::Impl {
     }
     void closed(const std::shared_ptr<Conn> &c, int code, const std::string &reason, bool failed) {
       if (c->state == Conn::Closed) return;
-      // A guest queue socket the rooms server refused for its clock: signed once more with the server's time.
-      if (c->state == Conn::Connecting && c->entry->sign && c->path == "/match" && !c->resigned && c->refusedStatus == 401) {
+      // A signed socket the rooms server refused for its clock: signed once more with the server's time.
+      if (c->state == Conn::Connecting && c->signedSocket() && !c->resigned && c->refusedStatus == 401) {
         const auto body = parse(c->refusedBody);
         const auto time = body ? body->integer("time", 1, 999999999999LL) : std::nullopt;
         if (body && str(*body, "code") == "clock" && time) {
@@ -684,14 +693,21 @@ struct Rooms::Impl {
                  .str("message", message)
                  .text());
       }
-      if (*life)
-        emit(Object()
-                 .str("type", "net")
-                 .num("conn", c->id)
-                 .str("event", "close")
-                 .num("code", code)
-                 .str("reason", reason)
-                 .text());
+      if (!*life) return;
+      auto event = Object().str("type", "net").num("conn", c->id).str("event", "close").num("code", code).str("reason", reason);
+      // A room can fill or the host can remove a player between the POST and the upgrade.
+      // An expired ticket has no refusal code and follows the normal reconnect path.
+      if (!wasOpen && c->signedSocket() && c->path != "/match" && c->refusedStatus) {
+        const auto body = parse(c->refusedBody);
+        if (body && !str(*body, "code").empty()) {
+          auto why = Object().str("code", str(*body, "code")).str("error", str(*body, "error"));
+          if (c->refusedStatus == 503 && str(*body, "code") == "busy") why.flag("retryBusy", true);
+          for (const auto *key : {"retry_after", "retryAfter"})
+            if (auto wait = body->integer(key, 1, 86400)) { why.num("retryAfter", *wait); break; }
+          event.raw("refusal", why.text());
+        }
+      }
+      emit(event.text());
     }
     template <class F> void queue(const std::shared_ptr<std::atomic<bool>> &life, F fn) {
       if (!*life) return;
@@ -760,10 +776,17 @@ struct Rooms::Impl {
       const auto *m = entry->first == "/match" && v.get("room") ? match(*entry, str(v, "room")) : nullptr;
       if (m && !m->ticket.empty() && m->exp > *entry->info.num("exp") && m->exp * 1000 > now)
         token = m->ticket;
-      // A guest's queue socket opens exactly as the site wrote it, accept=1 included, its upgrade signed.
-      const bool signedSocket = entry->sign && path == "/match";
+      const bool signedSocket = entry->sign && path == entry->first;
       const bool accept = v.flag("accept") == true || v.integer("accept", 1, 1) == 1; // older callers sent 1
-      if (signedSocket && !accept) return bad("A guest queue search opens with accept=1.");
+      if (signedSocket && path == "/match" && !accept) return bad("A guest queue search opens with accept=1.");
+      if (signedSocket && path != "/match") {
+        if (v.get("accept") || v.get("session") || v.get("pass")) return bad("A guest joins only the room on its ticket.");
+        // One socket per seat: rooms would close the first as replaced, and the two would take turns.
+        for (const auto &[id, c] : conns)
+          if (c->signedSocket() && c->path == path && c->entry->origin == entry->origin &&
+              str(c->entry->info, "p") == str(entry->info, "p") && (c->state == Conn::Connecting || c->state == Conn::Open))
+            return Answer::bad("already_open", "This room is already open.");
+      }
       auto url = signedSocket ? entry->socket : entry->origin + path + "?ticket=" + encoded(token);
       if (v.get("accept") && !signedSocket) {
         if (path != "/match" || !accept) return bad("accept=1 is for a queue search.");
@@ -791,7 +814,7 @@ struct Rooms::Impl {
       }
       return Answer::good(Object().num("conn", c->id).text());
     }
-    // Connects `c` to `url`: signed when it is a guest's queue socket (serverTime after the server's clock refusal).
+    // Connects `c` to `url`: signed for a guest's first hop (serverTime after the server's clock refusal).
     bool dial(const std::shared_ptr<Conn> &c, const std::string &url, std::optional<int64_t> serverTime) {
       const auto weak = weak_from_this();
       const std::weak_ptr<Conn> weakConn = c;
@@ -822,7 +845,7 @@ struct Rooms::Impl {
               s.closed(conn, code, reason, failed);
             });
       };
-      const bool signedSocket = c->entry->sign && c->path == "/match";
+      const bool signedSocket = c->signedSocket();
       if (signedSocket)
         handlers.refused = [weak, weakConn, life](int status, std::string body) {
           if (!*life) return;
@@ -1059,14 +1082,29 @@ std::string Rooms::hello() const {
            "\"messagesPerSecond\":120,\"bytesPerSecond\":262144}")
       .text();
 }
-void Rooms::remember(const V &v) {
+void Rooms::remember(const V &v, bool local) {
   auto s = impl_->state;
-  s->remember(v);
+  s->remember(v, local);
 }
-std::string Rooms::guest(const std::string &socket, Signer sign) {
+void Rooms::depart(int64_t playing, bool local) {
+  auto s = impl_->state;
+  const auto owned = [local](const auto& e) { return !e->sign && e->local == local; };
+  auto& tickets = s->tickets;
+  tickets.erase(std::remove_if(tickets.begin(), tickets.end(), owned), tickets.end());
+  auto& matches = s->matched;
+  matches.erase(std::remove_if(matches.begin(), matches.end(),
+      [&](const auto& m) { return owned(m.second.entry); }), matches.end());
+  // close() can synchronously erase a connection and call back into the game.
+  std::vector<int64_t> leaving;
+  for (const auto& [id,c] : s->conns)
+    if (id != playing && owned(c->entry)) leaving.push_back(id);
+  for (auto id : leaving) s->close(*parse(Object().num("conn", id).text()));
+}
+bool Rooms::validCode(const std::string &code) { return roomCode(code); }
+std::string Rooms::guest(const std::string &socket, Signer sign, const std::string &room) {
   auto s = impl_->state;
   try {
-    return s->guest(socket, std::move(sign));
+    return s->guest(socket, std::move(sign), room);
   } catch (...) {
     return "";
   }

@@ -108,15 +108,16 @@ struct Session {
   // Every pool call goes through the broker that admitted the search: this process's Host,
   // the app over stdio (Relay), or the app's local channel through our own client (Client).
   // A changed broker fails the call instead of renewing the ticket somewhere else.
-  enum class PoolRoute { Host, Relay, Client };
+  enum class PoolRoute { Host, Relay, Client, Standalone };
   void poolCall(const std::string& game, PoolRoute route, const json::Value& m, std::shared_ptr<const OmcSession> guest, Answered done) {
     const auto down=Answer::bad("unavailable","The pool connection closed. Reopen the game.");
     const bool relay=relayUp();
-    if (closing || (route==PoolRoute::Relay ? !relay : route==PoolRoute::Client ? relay || !client || !connected : relay))
+    if (closing || (route==PoolRoute::Relay ? !relay : route==PoolRoute::Client ? relay || !client || !connected : route==PoolRoute::Host && relay))
       return done(down);
     if (!routed.staging || (!config.slug.empty() && config.slug!=game))
       return done(Answer::bad("wrong_game","This pool needs its staging game. Open the registered listing on staging."));
-    if (route==PoolRoute::Host) return host->poolCall(game,m,std::move(guest),std::move(done));
+    if (route==PoolRoute::Host || route==PoolRoute::Standalone)
+      return host->poolCall(game,m,std::move(guest),std::move(done),route==PoolRoute::Standalone);
     if (guest) return done(down); // session secrets never go through the app
     const auto id=++poolId;
     Object out;
@@ -187,6 +188,7 @@ struct Session {
       const auto at=text.find('{'); const auto v=at==std::string::npos?std::optional<json::Value>{}:json::parseLoose(text.substr(at));
       if (v && v->integer("re",1,PRIVATE_ID-1)) tell(text,false);
     }, (launched && *launched) || relayUp());
+    host->playing=[this] { return match ? match->playing() : 0; };
     host->agentTest=active.agentTest;
   }
   void learn(const json::Value& game,const char* slug) {
@@ -208,13 +210,13 @@ struct Session {
       makeHost(active);
     }
   }
-  // A guest search's lines (Match::guest) go to the in-process host whether or not an app is there: the app's channel
+  // A guest or standalone account search's lines go to the in-process host whether or not an app is there: the app's channel
   // knows no omcQueue, and the search's session key never leaves this process. Its ids are offset as the private client's.
   void localLine(const std::string& line) {
     const auto at=line.find('{'); auto v=at==std::string::npos?std::optional<json::Value>{}:json::parseLoose(line.substr(at));
     if (!v) return;
     const bool receipt=v->str("type")=="matchReceipt";
-    if (receipt && relayed && !closing && !match->guest()) return outgoing.push_back(line); // app owns stdio
+    if (receipt && relayed && !closing && !match->localBroker()) return outgoing.push_back(line); // app owns stdio
     for (auto& [k,item]:v->object) if (k=="id" && item.type==json::Value::Type::Number) item.number+=double(PRIVATE_ID);
     auto text="yg "+dump(*v)+"\n";
     // A final receipt can be the last task before close. Queue it durably on
@@ -269,7 +271,7 @@ struct Session {
     if (client) {
       yg_update();
       const bool up=yg_connected()!=0;
-      if (connected && !up) { outgoing.clear(); match->disconnected(); privateOwn=false; }
+      if (connected && !up) { outgoing.clear(); if (!match->localBroker()) match->disconnected(); privateOwn=false; }
       connected=up;
       if (up) {
         while (!outgoing.empty()) {
@@ -280,7 +282,7 @@ struct Session {
     }
     if (relayed && !closing) {
       std::lock_guard lock(relayLock);
-      if (!relayOut) { relayed=false; outgoing.clear(); match->disconnected(); }
+      if (!relayOut) { relayed=false; outgoing.clear(); if (!match->localBroker()) match->disconnected(); }
       while (relayOut && !outgoing.empty()) {
         // The library's ids are offset into their own range, as on the private client, so their answers stay ours.
         const auto line=std::move(outgoing.front()); outgoing.pop_front();
@@ -421,7 +423,8 @@ void privateHeard(void* ctx,const char* line,size_t len) {
         return s->poolAnswer(*id,v->flag("ok")==true && r ? Answer::good(dump(*r)) :
           Answer::bad(v->str("code").value_or("unavailable"),"The app refused the pool request. Restart the game."));
       }
-    if (Host::concerns(text)) s->host->heard(text); s->match->line(text,Match::Broker::App);});
+    if (Host::concerns(text)) s->host->heard(text);
+    s->match->line(text,Match::Broker::App);});
 }
 bool localRequest(const char* line,size_t len,bool own) {
   const std::string text(line,len); const auto at=text.find('{');
@@ -558,21 +561,23 @@ bool knownMode(const std::string& m) {
 }
 void find(const char* mode,const char* target) {
   try { const std::string options=target?target:"{}"; auto s=ensure(-1,options); if (!s || s->closing) return;
-    s->match->resetSnapshot(true);
+    if (s->match->sameRoom(mode?mode:"",options)) return; // a second press of Join
+    const auto request=s->match->resetSnapshot(true);
     // An unknown mode is the game's own mistake: refuse it here, before any sign-in or connection
     // starts. Match::find then reports FAILED and logs the mode's name.
     const std::string m=mode?mode:"";
     const bool known=knownMode(m);
-    s->loop.post([s,mode=m,options,known]{
+    s->loop.post([s,mode=m,options,known,request]{
       auto active=s->readConfig(options);
-      if (known && !active.validationError()) s->initClient(active,mode=="queue" && active.guest);
-      s->match->find(mode,options,std::move(active));
+      if (known && !active.validationError()) s->initClient(active,(mode=="queue" || mode=="room") && active.guest &&
+          json::parseLoose(options).value_or(json::Value{}).str("account")!="auto");
+      s->match->find(mode,options,std::move(active),request);
     });
   } catch (...) {}
 }
 void cancel() { try { auto s=get(); if (s && !s->closing) { s->match->resetSnapshot(); s->loop.post([s]{s->match->cancel();}); } } catch (...) {} }
 void hold(int paused) { try { auto s=get(); if (s && !s->closing) s->loop.post([s,paused]{s->match->hold(paused!=0);}); } catch (...) {} }
-void matchOver() { try { auto s=get(); if (s && !s->closing) s->loop.post([s]{s->match->over(s->closing);}); } catch (...) {} }
+void matchOver() { try { auto s=get(); if (s && !s->closing) s->match->leavingRoom(), s->loop.post([s]{s->match->over(s->closing);}); } catch (...) {} }
 int take(void* buf,size_t cap) { try { auto s=get(); return s?s->match->take(buf,cap):0; } catch (...) { return -1; } }
 int link(void* out) { try { auto s=get(); return s?s->match->link(out):0; } catch (...) { return 0; } }
 int status(char* buf,size_t cap) {
@@ -641,11 +646,11 @@ yg_pool* openPool(yg_pool_config config,char* error,yg_pool_seat_identity* ident
     auto route=app ? Session::PoolRoute::Relay : Session::PoolRoute::Host;
     if (identity) {
       find=s->match->poolFind();
-      if (!find || find->game!=config.game || (app && find->guest)) {
+      if (!find || find->game!=config.game || (app && find->guest && !find->localFallback)) {
         if (error) copyText(error,256,"Start a joint pool search and wait for admission.");
         return nullptr;
       }
-      route=!find->app ? Session::PoolRoute::Host : app ? Session::PoolRoute::Relay : Session::PoolRoute::Client;
+      route=find->localFallback ? Session::PoolRoute::Standalone : !find->app ? Session::PoolRoute::Host : app ? Session::PoolRoute::Relay : Session::PoolRoute::Client;
       config.mode=find->mode.c_str(); config.pool=find->pool.c_str();
       config.fingerprint=find->fingerprint.c_str(); config.profile=find->profile.c_str();
       config.channel=find->channel.c_str(); config.guest=find->guest;

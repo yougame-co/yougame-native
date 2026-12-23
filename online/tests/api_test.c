@@ -2,6 +2,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "yougame_online.h"
+#if YG_MATCH_GUEST_ROOM != 1 || YG_MATCH_ACCOUNT_AUTO != 1
+#error "Missing room or automatic account support"
+#endif
 #include <assert.h>
 #include <stdio.h>
 static void staging_env(const char *value) {
