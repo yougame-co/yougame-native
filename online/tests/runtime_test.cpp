@@ -111,6 +111,22 @@ void appStaging() {
   assert(checked.get_future().wait_for(std::chrono::seconds(3))==std::future_status::ready);
   relay(nullptr,0,nullptr,nullptr);
 }
+// The host's word about this copy's age reaches the game's status, for the game and site it was asked about.
+void copyAge() {
+  MatchConfig cfg;cfg.slug="game";cfg.version="v1";cfg.staging=true;cfg.profile="toy@0";cfg.fingerprint=std::string(64,'f');
+  auto platform=std::make_unique<Site>("alice");platform->age={410,"{}"};
+  auto s=fixture(cfg,std::move(platform));
+  const auto shown=[&]{char text[2048];assert(s->match->status(text,sizeof text)>0);return bool(value(text).get("newer_version"));};
+  assert(!shown());
+  s->host->newer(true);assert(shown());
+  auto other=cfg;other.staging=false;
+  const auto late=s->host->newer;
+  s->route(other);assert(!shown());
+  late(true);assert(!shown()); // the old site's late answer
+  s->host->newer(true);assert(shown());
+  s->host->newer(false);assert(!shown());
+  s->loop.turn();*current={};s->loop.clear();
+}
 void retiredCallbacks() {
   MatchConfig cfg;cfg.slug="game";cfg.staging=true;
   auto platform=std::make_unique<DelayedSite>("alice");auto* site=platform.get();
@@ -467,4 +483,4 @@ void untouchedWithoutApi() { // a game that never called yougame_online_match() 
   char text[1024];assert(s.match->status(text,sizeof text)>0 && str(value(text),"phase")!="room");
   assert(s.outgoing.empty() && heard.size()==1);
 }
-int main() {untouchedWithoutApi();poolClientRoute();runtime(false);runtime(true);runtime(true,true);routing();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();roomReportShutdown();shutdown();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}
+int main() {untouchedWithoutApi();poolClientRoute();runtime(false);runtime(true);runtime(true,true);routing();copyAge();retiredCallbacks();snapshotsAndInvites();unknownMode();appInvite(false);appInvite(true);firstInvitation();relayReceiptShutdown();roomReportShutdown();shutdown();appStaging();std::cout<<"match runtime routing, snapshots and shutdown passed (no IPC/network)\n";}

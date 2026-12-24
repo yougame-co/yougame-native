@@ -404,6 +404,26 @@ long long yg_save_load(yg_callback cb, void *user);
 long long yg_save_clear(yg_callback cb, void *user);
 /* kind YG_FEEDBACK_*; draft_text (UTF-8, may be NULL) is cut to 2,000 characters. */
 long long yg_open_feedback(int kind, const char *draft_text, yg_callback cb, void *user);
+/* Which match a feedback report is about, so the player is never asked. Every field is optional: NULL
+ * or "" when the game does not know it. Zero-initialize, so a field added later is NULL.
+ * A client is a short id the games of one mode agree on: 1 to 32 characters of a-z, 0-9 and "-". The
+ * other texts are 1 to 64 characters: letters, digits, space and . _ + - ( ) : only. */
+typedef struct yg_feedback_match {
+  const char *client;           /* this game's id */
+  const char *client_version;   /* this game's version */
+  const char *opponent_client;  /* the id of the opponent's game */
+  const char *opponent_version; /* the opponent's version */
+  const char *room;             /* only for a match found by searching: the code of a private or bracket
+                                 * room lets somebody in, so leave it NULL there */
+  const char *match_at;         /* when the match started, in UTC: 2026-12-24T06:30:00Z (or ...00.000Z) */
+} yg_feedback_match;
+/* Say it when a match starts (and again when more is known): every yg_open_feedback after it carries
+ * these values, to the YouGame app or in the browser page's address. The strings are copied. Each call
+ * replaces all six values; NULL clears them, for a report that is not about a match. Kept until
+ * yg_shutdown: after a new yg_init, say it again. Nothing is sent by this call.
+ * A value that breaks the rules above is left out and never stops the feedback sheet or page. Returns
+ * how many values were kept (0 to 6), or -1 before yg_init. */
+int yg_set_feedback_match(const yg_feedback_match *match);
 long long yg_open_menu(yg_callback cb, void *user);
 /* Report the game's own input events, never poll input for the plugin. kind: keys, ps, pad, gc.
  * Call set_input_kind on changes; menu_button once on the menu press (PS/Home, or GC chord).
@@ -1505,20 +1525,120 @@ static int yg__normalize_site(const char *site, char *out, size_t out_size) {
   return 1;
 }
 
-long yg_feedback_page_url(const char *site, const char *slug, int kind, char *out, size_t out_size) {
+/* yg_set_feedback_match's values, checked ("": left out). The names, their order, the rules and the
+ * encoding are mini/src/feedback.ts MATCH_FIELDS's too: both build the same address, and the mini app
+ * refuses any other (mini/tests/feedback-link.test.cjs compares the two). */
+#define YG__MATCH_FIELDS 6
+#define YG__MATCH_TEXT_MAX 64
+#define YG__MATCH_CLIENT_MAX 32
+/* The longest feedback page address: more than a 253-character host, a port, an 80-character slug and
+ * the six longest values take together (1,108). */
+#define YG__FEEDBACK_URL_MAX 1200
+typedef struct yg__match {
+  char v[YG__MATCH_FIELDS][YG__MATCH_TEXT_MAX + 1];
+} yg__match;
+/* As in the message to the app. In the address the room is matchRoom: the game's page reads a plain
+ * room as an invite to join it. */
+static const char *const yg__match_names[YG__MATCH_FIELDS] = {"client",          "clientVersion", "opponentClient",
+                                                              "opponentVersion", "room",          "matchAt"};
+
+/* Two digits at s as a number, or -1. */
+static int yg__two_digits(const char *s) {
+  if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9') return -1;
+  return (s[0] - '0') * 10 + (s[1] - '0');
+}
+
+/* YYYY-MM-DDTHH:MM:SSZ or YYYY-MM-DDTHH:MM:SS.mmmZ, each part in its range. */
+static int yg__match_time_ok(const char *s, size_t n) {
+  int month, day;
+  if (n != 20 && n != 24) return 0;
+  if (yg__two_digits(s) < 0 || yg__two_digits(s + 2) < 0) return 0;
+  if (s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' || s[n - 1] != 'Z') return 0;
+  month = yg__two_digits(s + 5);
+  day = yg__two_digits(s + 8);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return 0;
+  if (yg__two_digits(s + 11) < 0 || yg__two_digits(s + 11) > 23) return 0;
+  if (yg__two_digits(s + 14) < 0 || yg__two_digits(s + 14) > 59) return 0;
+  if (yg__two_digits(s + 17) < 0 || yg__two_digits(s + 17) > 59) return 0;
+  return n == 20 || (s[19] == '.' && yg__two_digits(s + 20) >= 0 && s[22] >= '0' && s[22] <= '9');
+}
+
+static int yg__match_value_ok(int field, const char *s) {
+  size_t n;
+  int client = field == 0 || field == 2;
+  if (!s) return 0;
+  for (n = 0; s[n]; ++n) {
+    char c = s[n];
+    if (n >= (client ? YG__MATCH_CLIENT_MAX : YG__MATCH_TEXT_MAX)) return 0;
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') continue;
+    if (client || !((c >= 'A' && c <= 'Z') || strchr(" ._+():", c))) return 0;
+  }
+  return n > 0 && (field != 5 || yg__match_time_ok(s, n));
+}
+
+/* The good values of m into out, the rest left out. How many were kept. */
+static int yg__match_take(yg__match *out, const yg_feedback_match *m) {
+  const char *from[YG__MATCH_FIELDS];
+  int i, kept = 0;
+  memset(out, 0, sizeof *out);
+  if (!m) return 0;
+  from[0] = m->client;
+  from[1] = m->client_version;
+  from[2] = m->opponent_client;
+  from[3] = m->opponent_version;
+  from[4] = m->room;
+  from[5] = m->match_at;
+  for (i = 0; i < YG__MATCH_FIELDS; ++i) {
+    if (!yg__match_value_ok(i, from[i])) continue;
+    memcpy(out->v[i], from[i], strlen(from[i]) + 1);
+    ++kept;
+  }
+  return kept;
+}
+
+/* The feedback page's address, with the match's values when there are any. All of it or nothing: it is
+ * built whole first and copied only when it fits. */
+static long yg__feedback_url(const char *site, const char *slug, int kind, const yg__match *match, char *out,
+                             size_t out_size) {
   char origin[320];
-  const char *k = kind == YG_FEEDBACK_BUG ? "bug" : kind == YG_FEEDBACK_IDEA ? "idea" : "1";
-  size_t need;
+  yg__buf url = {NULL, 0, 0, 0};
+  const char *s;
+  long len = -1;
+  int i;
   if (out && out_size) out[0] = 0;
   if (!out || !yg_valid_slug(slug) || !yg__normalize_site(site, origin, sizeof origin)) return -1;
-  need = strlen(origin) + 3 + strlen(slug) + 10 + strlen(k);
-  if (need + 1 > out_size) return -1;
-  strcpy(out, origin);
-  strcat(out, "/g/");
-  strcat(out, slug);
-  strcat(out, "?feedback=");
-  strcat(out, k);
-  return (long)need;
+  yg__buf_puts(&url, origin);
+  yg__buf_puts(&url, "/g/");
+  yg__buf_puts(&url, slug);
+  yg__buf_puts(&url, "?feedback=");
+  yg__buf_puts(&url, kind == YG_FEEDBACK_BUG ? "bug" : kind == YG_FEEDBACK_IDEA ? "idea" : "1");
+  for (i = 0; match && i < YG__MATCH_FIELDS; ++i) {
+    if (!match->v[i][0]) continue;
+    yg__buf_putc(&url, '&');
+    yg__buf_puts(&url, i == 4 ? "matchRoom" : yg__match_names[i]);
+    yg__buf_putc(&url, '=');
+    for (s = match->v[i]; *s; ++s) {
+      /* Only the characters yg__match_value_ok lets through. A space is %20, never +. */
+      switch (*s) {
+        case ' ': yg__buf_puts(&url, "%20"); break;
+        case '(': yg__buf_puts(&url, "%28"); break;
+        case ')': yg__buf_puts(&url, "%29"); break;
+        case '+': yg__buf_puts(&url, "%2B"); break;
+        case ':': yg__buf_puts(&url, "%3A"); break;
+        default: yg__buf_putc(&url, *s); break;
+      }
+    }
+  }
+  if (!url.failed && url.len <= YG__FEEDBACK_URL_MAX && url.len + 1 <= out_size) {
+    memcpy(out, url.p, url.len + 1);
+    len = (long)url.len;
+  }
+  yg__buf_free(&url);
+  return len;
+}
+
+long yg_feedback_page_url(const char *site, const char *slug, int kind, char *out, size_t out_size) {
+  return yg__feedback_url(site, slug, kind, NULL, out, out_size);
 }
 
 #if defined(_WIN32) || defined(YOUGAME_TESTING)
@@ -1654,6 +1774,7 @@ typedef struct yg__call {
   char *signin_push; /* owned until the fresh hello answers or the connection ends */
   long long hello_gen;
   int feedback_kind;
+  yg__match feedback_match; /* yg_set_feedback_match's values when the feedback was asked */
   int browser_wait;  /* the feedback page is opening: the answer waits for the opener */
   int browser_tried; /* the page was tried once: never again for this call */
 } yg__call;
@@ -1687,6 +1808,7 @@ static struct {
   /* yg_report_disc: the disc file's path (NULL: never said), and whether this connection heard it. */
   char *disc_path;
   int disc_sent;
+  yg__match feedback_match; /* yg_set_feedback_match: the match the next feedback is about */
   char *player_id, *player_name, *game_id, *hello_json;
   /* The longest line this connection's app takes: YG__LOCAL_LINE_OLD until its hello names a
    * larger `lineMax` (never above YG__LOCAL_LINE_MAX); back to it on every new look. */
@@ -2645,7 +2767,7 @@ static void *yg__local_main(void *arg)
 
 typedef struct yg__open_job {
   long long id, epoch;
-  char url[400];
+  char url[YG__FEEDBACK_URL_MAX + 1];
 } yg__open_job;
 
 static void yg__open_done(yg__open_job *job, int ok) {
@@ -2657,7 +2779,7 @@ static void yg__open_done(yg__open_job *job, int ok) {
 #ifdef _WIN32
 static unsigned __stdcall yg__open_main(void *arg) {
   yg__open_job *job = (yg__open_job *)arg;
-  wchar_t wurl[400];
+  wchar_t wurl[YG__FEEDBACK_URL_MAX + 1];
   size_t i;
   int ok;
   HRESULT co;
@@ -2728,10 +2850,10 @@ static void *yg__open_main(void *arg) {
 #endif
 
 /* 0: no page to open (then the result stays NotAvailable). */
-static int yg__open_page(long long id, int kind) {
+static int yg__open_page(long long id, int kind, const yg__match *match) {
   yg__open_job *job = (yg__open_job *)calloc(1, sizeof *job);
   if (!job) return 0;
-  if (yg_feedback_page_url(yg__g.site, yg__g.slug, kind, job->url, sizeof job->url) < 0) {
+  if (yg__feedback_url(yg__g.site, yg__g.slug, kind, match, job->url, sizeof job->url) < 0) {
     free(job);
     yg__log(YG_LOG_WARN, "YouGame: no feedback page to open; set a valid game slug (and feedback site)%s", NULL);
     return 0;
@@ -3533,7 +3655,7 @@ static void yg__complete(yg__call *c, const yg__reply *r, int browser) {
   if (!browser && !c->browser_tried && yg__g.transport == YG_TRANSPORT_LOCAL && !strcmp(c->type, "openFeedback") &&
       res.feedback.reason == YG_REASON_NOT_AVAILABLE) {
     yg__pool_free(&pool);
-    if (yg__open_page(c->id, c->feedback_kind)) {
+    if (yg__open_page(c->id, c->feedback_kind, &c->feedback_match)) {
       c->browser_wait = c->browser_tried = 1; /* the answer comes when the opener says how it went */
       c->deadline = yg__now() + YG__TIMEOUT;
       return;
@@ -4756,11 +4878,17 @@ int yg_report_disc(const char *path) {
   return yg__disc_flush();
 }
 
+int yg_set_feedback_match(const yg_feedback_match *match) {
+  if (!yg__g.inited) return -1;
+  return yg__match_take(&yg__g.feedback_match, match);
+}
+
 long long yg_open_feedback(int kind, const char *draft_text, yg_callback cb, void *user) {
   yg__buf draft = {NULL, 0, 0, 0}, extra = {NULL, 0, 0, 0};
   yg__span none = {NULL, 0};
   yg__call *c;
   long long id;
+  int i, said = 0;
   /* As YouGame.feedback(): kind only for bug or idea, the draft cut to 2,000 characters. */
   if (kind == YG_FEEDBACK_BUG) yg__buf_puts(&extra, ",\"kind\":\"bug\"");
   else if (kind == YG_FEEDBACK_IDEA) yg__buf_puts(&extra, ",\"kind\":\"idea\"");
@@ -4769,9 +4897,22 @@ long long yg_open_feedback(int kind, const char *draft_text, yg_callback cb, voi
     yg__buf_puts(&extra, ",\"draftText\":");
     yg__json_str(&extra, draft.p, draft.len);
   }
+  /* "match": yg__match_names. An app that does not know it ignores it. */
+  for (i = 0; i < YG__MATCH_FIELDS; ++i) {
+    const char *v = yg__g.feedback_match.v[i];
+    if (!v[0]) continue;
+    yg__buf_puts(&extra, said++ ? "," : ",\"match\":{");
+    yg__json_str(&extra, yg__match_names[i], strlen(yg__match_names[i]));
+    yg__buf_putc(&extra, ':');
+    yg__json_str(&extra, v, strlen(v));
+  }
+  if (said) yg__buf_putc(&extra, '}');
   id = yg__call_start("openFeedback", none, &extra, YG__TIMEOUT, cb, user, 0);
   c = id ? yg__find(id) : NULL;
-  if (c) c->feedback_kind = kind;
+  if (c) {
+    c->feedback_kind = kind;
+    c->feedback_match = yg__g.feedback_match;
+  }
   yg__buf_free(&draft);
   yg__buf_free(&extra);
   return id;

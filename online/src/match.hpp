@@ -1,6 +1,7 @@
 // Match flow ported, without Qt, from YouGame's own Dolphin plugin code (YouGameMatch, which YouGame
 // wrote; MIT here like the rest of this library).
 #pragma once
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -12,6 +13,7 @@
 struct omc_room_relay; // third_party/omc: libomc's room relay
 
 namespace ygonline {
+constexpr const char* CLOCK_OFF="Check your computer's clock, then try again.";
 struct MatchLinkCalls {
   void* ctx = nullptr;
   void (*send)(void*, const void*, size_t) = nullptr;
@@ -50,6 +52,7 @@ struct MatchConfig {
   // Set only by the engine's opt-in call, never by a room or Find JSON.
   std::string issuerName, issuerKey;
   uint8_t maxMinor = 0;
+  bool freeForAll() const { return selected.id=="ffa" && selected.pool=="omc-1:pplus-ffa"; }
   bool namedMesh() const { return selected.pool.rfind("omc-1:",0)==0; }
   bool omc1() const {
     return !modes.empty() && issuerKey.size()==32 && (namedMesh() ||
@@ -81,8 +84,11 @@ public:
   ~Match();
   void configure(MatchConfig defaults) { config_ = std::move(defaults); } // loop thread, before find
   int pairKey(char* out);
+  std::function<void(std::function<void(std::string)>)> requestPairId;
+  int pairId(char* out);
+  int roomCommand(const char* command,int64_t revision,int team,const char* id);
   uint64_t resetSnapshot(bool newFind = false, bool paired = false); // calling thread, before posting find/cancel
-  void leavingRoom() { std::lock_guard lock(snapshot_); openRoom_.clear(); } // calling thread, before posting over
+  void leavingRoom() { std::lock_guard lock(snapshot_); openRoom_.clear(); otherVersion_=0; } // calling thread, before posting over
   bool sameRoom(const std::string& mode, const std::string& target) const; // calling thread: already in that room
   std::shared_ptr<const PoolFind> poolFind() const {
     std::lock_guard lock(snapshot_);
@@ -99,6 +105,8 @@ public:
   void find(const std::string& mode, const std::string& target);
   void find(const std::string& mode, const std::string& target, MatchConfig active, uint64_t request = 0);
   void cancel();
+  void newerVersion(bool out) { std::lock_guard lock(snapshot_); newerVersion_=out; } // information only
+  void retireBroker(); // room access belongs to this site and game
   void leave(bool cancelSearch); // explicit game action, distinct from a driver or socket ending
   int setReport(const char* id, const int* games, size_t count);
   int setAbort(const char* id);
@@ -126,7 +134,7 @@ private:
   using V = json::Value;
   struct Pending { std::string type; int64_t until; uint64_t generation; std::function<void(const V&)> done; bool always = false, local = false; };  // always: answered even after a cancel
   struct Link;
-  int64_t ask(const std::string&, const std::string&, std::function<void(const V&)> = {}, int64_t timeout = 30000, bool local = false);
+  int64_t ask(const std::string&, const std::string&, std::function<void(const V&)> = {}, int64_t timeout = 30000, Broker route = Broker::Current);
   void hello();
   void compareAppAccount(const std::string&,const std::string&);
   bool chooseAccount(const json::Value&);
@@ -138,10 +146,13 @@ private:
   bool roomGone_ = false, roomClosed_ = false;
   std::string lastRoom_; // the code this game just played in, while its host may be on the way back
   int64_t lastRoomAt_ = 0;
+  int64_t focusUntil_ = 0; // one handoff after a foreground Find or an accepted invitation
   int rematchTries_ = -1; // -1: not a rematch by the same code
   int busyRetries_ = 0, busySeconds_ = 0;
   int64_t busyAt_ = 0, waitUntil_ = 0;
-  bool directSearch_ = false;
+  int64_t directUntil_ = 0;
+  int directRetries_ = 0;
+  bool retryDirect(const V&);
   bool waitingExpired();
   void showRoomCodes(const V&);
   bool automatic_ = false, allowGuest_ = false, localAccount_ = false, mismatchLogged_ = false;
@@ -150,6 +161,7 @@ private:
   std::string accountName() const;
   bool nameHidden_ = false; // the last hello said this game may not have the player's name
   void begin();
+  void askWhyNotReady();
   void ticket(bool renew = false);
   bool canProveSeat() const;
   void seat(bool openQueue = false);
@@ -172,48 +184,104 @@ private:
   struct Set {
     std::string id, info, games;
     int bestOf, wins;
-    int64_t expires;
-    bool abort=false, sent=false, final=false;
+    int64_t until; // steady clock, renewed by each welcome; Rooms keeps the real deadline
+    int64_t goneAt=0;
+    bool abort=false, sent=false, final=false, accepted=false;
+    bool organizer=false; // decided by the organizer: a finished report still goes to them
+    bool lost=false; // a tournament match whose room is gone, so no verdict can come any more
   };
+  struct Cup {
+    std::string match, status;
+    int bestOf;
+    std::vector<int> prior;
+    std::string waiting; // status before a go, shown again when the opponent couldn't start
+  };
+  std::optional<Cup> cup_; // loop writes under snapshot_, never contains the entry code
   std::optional<Set> set_;
   std::string setResult_;
-  int64_t setUntil_=0, welcomeUntil_=0;
-  bool setWelcomed_=false;
-  std::function<void()> afterSet_;
-  bool rankedSet() const {
-    return guest() && mode_=="queue" && active_.selected.id=="bo3" && active_.selected.pool=="omc-0:pplus-bo3";
+  int64_t welcomeUntil_=0;
+  bool setWelcomed_=false, finishingSet_=false;
+  // A new Find can start while a completed set awaits its verdict. Retain
+  // the signed message and room access only, never the previous signing key.
+  struct SetDelivery {
+    std::string id, room, ticket, frame;
+    Broker route;
+    int64_t giveUpAt=0, goneAt=0, conn=0, retryAt=0, until=0, pingAt=0;
+    int delay=1000;
+    bool done=false, opening=false, sent=false, accepted=false, cup=false, organizer=false;
+  };
+  std::vector<std::shared_ptr<SetDelivery>> deliveries_;
+  // Longer than any set at Rooms. The PC's own clock can be hours off, so it never ends a set.
+  static constexpr int64_t setWait=10800000;
+  // True once Rooms has kept answering that this set's room or its ticket is over.
+  bool setGone(const V& close,int64_t& since) const;
+  std::string setFrame(const std::string& id,const std::string& games) const;
+  void detachSet();
+  void pumpDeliveries();
+  void deliveryOpened(const std::shared_ptr<SetDelivery>&, const V&);
+  bool deliveryEvent(const V&,Broker);
+  bool randomTeams() const {
+    return mode_=="queue" && active_.selected.id=="2v2" && active_.selected.pool=="omc-1:pplus-2v2";
   }
-  bool beginSet(const V&);
+  bool cupSet() const {
+    return mode_=="queue" && active_.selected.id=="cup" && active_.selected.pool=="omc-0:pplus-cup";
+  }
+  bool rankedSet() const {
+    return cupSet() || (mode_=="queue" && active_.selected.id=="bo3" && active_.selected.pool=="omc-0:pplus-bo3");
+  }
+  bool accountSet() const { return rankedSet() && !guest(); }
+  bool cupTicket(const V&);
+  bool beginSet(const V& go);
   void setResult(const V&);
+  bool matchLost() const;
   bool flushSet(bool leaving=false);
   struct Mesh;
   std::shared_ptr<Mesh> mesh_, readyMesh_;
-  std::string offerDigest_, offerRoster_, offerPolicy_, roomRelay_;
+  std::string offerDigest_, offerRoster_, offerPolicy_, offerMatchId_, offerRoom_, roomRelay_;
+  int64_t offerRevision_=0;
   std::vector<std::string> offerPeers_;
   V roomPlayers_;
   bool meshOffer(const V&);
   std::string acceptIdentity(const std::string& id, const std::string& mode, bool roomVote) const;
   std::string acceptFrame(const std::string& id, const std::string& mode) const;
   bool meshCommit(const V&);
-  // Only the hosted Rooms protocol has a lobby revision and an in-room verdict.
+  // Queue grants with a signed match id share the room verdict protocol at the signed revision.
   struct Hosted {
-    std::string compatibility, claim, encoded, matchId, teams;
-    std::string pending, superseded; // Rooms serializes admission commands and replies by action.
+    std::string compatibility, claim, encoded, matchId, teams, grantDigest;
+    std::string queueReport; // resend verbatim after a room restart
+    std::string pending;
+    // At most one outstanding refusal per admission action, in socket order.
+    std::map<std::string,int64_t> superseded;
     std::vector<std::string> seats, playerKeys;
     int64_t revision=-1, reportUntil=0;
     uint64_t deadline=0;
     bool committed=false, retired=false;
   };
   std::optional<Hosted> hosted_;
+  // Only the identity of an interrupted private game survives socket replacement.
+  struct Interrupted {
+    std::string room, self, matchId, claim, encoded, grantDigest;
+    int64_t revision, reportUntil;
+    int machine;
+    int64_t giveUpAt=0;
+  };
+  std::optional<Interrupted> interrupted_;
+  bool roomLobby_=false; // loop only, opt-in for a persistent four-player room
+  void nextLobby();
+  void meshStop();
   bool hostedFrame(const V&, const std::string& kind);
   bool hostedLobby(const V&);
   bool hostedOffer(const V&);
   bool hostedReceipt(const std::string&);
+  bool currentReceipt(const std::string&) const;
   void hostedReport(const std::string& receipt, const char* reason);
   void meshFrame(const V&, const std::string&);
   void meshOpen();
   void meshTick();
-  void meshAbort(bool admission);
+  void meshVote(int peer);
+  void meshAbort(bool admission,bool timeout=false);
+  bool queueMesh() const { return mode_=="queue" && mesh_ && hosted_ && hosted_->committed; }
+  void meshDisconnected();
   void meshEnd();
   bool meshDone(bool closing);
   bool meshClosed(int64_t id);
@@ -229,7 +297,7 @@ private:
   bool withdrawPlacement();
   void endRoom();
   void closeConn(int64_t&);
-  void closeSocket(int64_t id, bool local);
+  void closeSocket(int64_t id, bool local, bool rejoin=false);
   void closeHeld();
   void closeLink();
   void closeDirect(int64_t id, bool local);
@@ -242,7 +310,8 @@ private:
   void failAnswer(const std::string& type,const V& answer); // a refused request: its words, code and wait
   std::string refusal(const std::string& type,const V& answer); // words(answer); logs a request the app doesn't know
   void sweepReceipts(bool ending);
-  void show(const std::string& phase, const std::string& text, const std::string& error = "", const std::string& code = "other", bool opened = false);
+  void show(const std::string& phase, const std::string& text, const std::string& error = "", const std::string& code = "other", bool opened = false,
+            const std::string& roomMode = "", const std::string& reason = "");
   std::string matchEquiv(const V* go = nullptr) const;
   std::string ticketBytes() const;
   Loop& loop_; Platform& platform_; MatchConfig config_, active_; Send write_; Channel channelOpen_;
@@ -271,10 +340,16 @@ private:
   std::string signedTicket_; // raw placement bytes, independent of room access and its renewals
   std::string equiv_; // OMC_EQUIV: the site's signed equivalence group for this match, "" = none
   bool framed_=false;  // a queue matched/go frame named this room: its equiv (or none) is the only one
-  std::string sessionSeed_, identity_, voucher_;
+  std::string sessionSeed_, identity_, voucher_, resultKey_, lastResultKey_;
   std::string playerName_, playerId_, playerScope_;
   std::string peerName_; // the room's name for the opponent: the matched status's "opponent"
   std::string opponent_;  // peerName_ as the match started, under snapshot_: take() runs on the game's thread
+  struct PairRequest {
+    int64_t until=0;
+    std::string id;
+    std::atomic<bool> done{false};
+  };
+  std::shared_ptr<PairRequest> pairRequest_; // snapshot_ guards polling and invalidation
   std::string nextPairSeed_, submittedPairSeed_; // under snapshot_: reserved, then bound to requestedFind_
   std::string findSeed_; // a queue Find's session key seed: its public key went on the ticket (omc_session), so the seat signs with it
   std::shared_ptr<MatchChannel> channel_;
@@ -284,6 +359,8 @@ private:
   mutable std::mutex snapshot_;
   void clearSnapshot(bool newFind); // snapshot_ held
   uint64_t requestedFind_ = 0, runningFind_ = 0;
+  bool lobbyTeams_=false; // snapshot_, team commands only
+  std::string lobbyStatus_, startError_, roomError_, pairStatus_; // snapshot_
   std::string roomStatus_, openAlias_; // the site-confirmed long and short codes, under snapshot_
   std::string openRoom_; // friendRoom_ in lower case, for the calling thread (snapshot_ held)
   std::string matchedStatus(const char* error = nullptr) const;
@@ -292,6 +369,8 @@ private:
   std::string status_ = "{\"phase\":\"idle\",\"text\":\"\",\"queued\":false}", output_;
   int retryAfter_ = 0; // seconds the site asked for, only while its refusal is being shown
   bool roomCarries_ = false; // this room's welcome offered its own relay
+  bool newerVersion_=false; // snapshot_, about this copy and not about a search
+  int64_t otherVersion_=0; // snapshot_, waiting on this queue socket only
   bool queued_ = false; // protected by snapshot_, true only after the queue socket opens
   bool failed_ = false, handed_ = false, receiptSeen_ = false, taken_ = false;
   std::string shownPhase_ = "idle", text_; // snapshot includes proposed while the socket remains in queue

@@ -137,7 +137,25 @@ struct Match::Mesh {
 bool Match::meshOffer(const V& f) {
   const auto* o=f.get("omc1");
   if (!o || !o->integer("major",1,1)) return false;
-  const auto bytes=raw(*o,"offer");
+  meshStop(); // A replacement proposal never inherits another room's verdict fields.
+  auto bytes=str(*o,"offer");
+  if (!bytes.empty() && bytes.front()!='{') bytes=decode(bytes);
+  if (!bytes.empty() && bytes.front()=='{') {
+    // Validate the object but hash its original bytes, including whitespace.
+    const auto offer=json::parse(bytes);
+    if (!offer) return false;
+    if (mode_=="queue" && offer->get("matchId")) {
+      offerMatchId_=str(*offer,"matchId");
+      if (offerMatchId_.size()!=36 || offerMatchId_.find_first_not_of("0123456789abcdefABCDEF-")!=std::string::npos ||
+          str(*offer,"room").empty()) return false;
+      for (size_t i=0;i<36;++i)
+        if ((offerMatchId_[i]=='-')!=(i==8 || i==13 || i==18 || i==23)) return false;
+      offerRoom_=str(*offer,"room");
+      offerRevision_=offer->integer("revision",1,9007199254740991LL).value_or(0);
+      if (!offerRevision_) return false;
+    }
+  }
+  if (randomTeams() && offerMatchId_.empty()) return false;
   offerRoster_=raw(*o,"roster"); offerPolicy_=raw(*o,"policy");
   omc_roster_v4 r{};
   const auto* peers=o->get("peers");
@@ -254,8 +272,19 @@ bool Match::meshCommit(const V& f) {
   m->prefix=id.substr(0,8); m->digest=matchHex(omcSha256(m->ticket)); m->minor=active_.maxMinor;
   m->silent=active_.peerFault==MatchConfig::PeerFault::Silent;
   for (int i=0;i<r.n_peers;i++) m->routes[i].connection=offerPeers_[i];
+  if (!hosted_ && !offerMatchId_.empty()) {
+    if (str(f,"matchId")!=offerMatchId_ || str(f,"room")!=offerRoom_ ||
+        !o->integer("revision",offerRevision_,offerRevision_) || !o->integer("machine",*slot,*slot)) return false;
+    auto& h=hosted_.emplace();
+    h.revision=offerRevision_; h.matchId=offerMatchId_; h.committed=true;
+  }
   player_=int(*slot); mesh_=std::move(m);
   return true;
+}
+
+void Match::meshDisconnected() {
+  for (auto& route:mesh_->routes) if (route.relay) omc_rr_socket(route.relay,0);
+  rejoin();
 }
 
 void Match::meshFrame(const V& f,const std::string& kind) {
@@ -265,6 +294,8 @@ void Match::meshFrame(const V& f,const std::string& kind) {
     roomRelay_=Object().str("t","welcome").raw("room",f.get("room")?dump(*f.get("room")):"{}").text();
   }
   if (hostedFrame(f,kind)) return;
+  // Once a report is in flight, only the room verdict or its deadline ends the wait.
+  if (mode_=="queue" && reportingRoom()) return;
   if (kind=="proposal" && phase_=="room" && !mesh_ && accepted_.empty()) {
     auto id=str(f,"id");
     if (decode(id).size()!=16 || !meshOffer(f)) return meshAbort(true);
@@ -272,7 +303,7 @@ void Match::meshFrame(const V& f,const std::string& kind) {
     return send(conn_,acceptFrame(id,active_.selected.id));
   }
   if (kind=="cancelled" && !mesh_ && str(f,"proposal")==accepted_) {
-    accepted_.clear(); offerDigest_.clear(); return;
+    accepted_.clear(); meshStop(); return;
   }
   if (kind=="go" && phase_=="room" && !mesh_) {
     if (accepted_.empty() || accepted_!=str(f,"proposal") || !meshCommit(f)) return meshAbort(true);
@@ -288,6 +319,9 @@ void Match::meshFrame(const V& f,const std::string& kind) {
   auto& m=*mesh_;
   const int n=m.config.roster.n_peers;
   if (kind=="welcome" && me_!=m.routes[player_].connection) return meshAbort(true);
+  if (kind=="welcome" && queueMesh() && m.opened) {
+    for (auto& route:m.routes) if (route.relay) omc_rr_frame(route.relay,roomRelay_.data(),roomRelay_.size());
+  }
   const bool grant=kind=="go" || kind=="start" || kind=="omc1-commit";
   if (const auto* players=grant && roomPlayers_.type==V::Type::Array?&roomPlayers_:f.get("players")) {
     std::set<std::string> live;
@@ -297,7 +331,14 @@ void Match::meshFrame(const V& f,const std::string& kind) {
       if (pos==offerPeers_.end() || !live.insert(id).second ||
           (p.get("peerId") && p.integer("peerId",0,n-1)!=pos-offerPeers_.begin())) return meshAbort(true);
     }
+    if (queueMesh() && m.opened && (kind=="welcome" || kind=="back" || kind=="join") &&
+        loop_.now()-linkAt_<=27000) {
+      for (int i=0;i<n;i++) if (i!=player_ && m.routes[i].mine>=0 && live.count(m.routes[i].connection))
+        meshVote(i);
+    }
     if (int(live.size())!=n) {
+      // After an empty restart a returning seat can be the first one back.
+      if (queueMesh() && (kind=="welcome" || kind=="join" || kind=="back")) return;
       if (m.opened || kind=="leave") return meshAbort(false);
       return;
     }
@@ -383,6 +424,13 @@ void Match::meshOpen() {
   });
 }
 
+void Match::meshVote(int peer) {
+  const auto& r=mesh_->routes[peer];
+  auto link=Object().str("k","link").str("v",r.mine?"yes":"no").num("major",1)
+                    .num("minor",active_.maxMinor).str("ticket",mesh_->digest);
+  send(conn_,Object().str("t","msg").str("to",r.connection).raw("d",link.text()).text());
+}
+
 void Match::meshTick() {
   if (!mesh_ || !mesh_->opened) return;
   auto& m=*mesh_;
@@ -397,7 +445,7 @@ void Match::meshTick() {
     return;
   }
   const auto elapsed=loop_.now()-linkAt_;
-  if (elapsed>27000) return meshAbort(false);
+  if (elapsed>27000) return meshAbort(false,true);
   bool all=true;
   for (int i=0;i<n;i++) {
     if (i==player_) continue;
@@ -407,9 +455,7 @@ void Match::meshTick() {
       // Lower peer offers first. A higher peer answers only that pair's offer.
       if ((i>player_ || r.theirs>=0) && (state!=MatchChannel::Connecting || elapsed>=22000)) {
         r.mine=state==MatchChannel::Up;
-        auto link=Object().str("k","link").str("v",r.mine?"yes":"no").num("major",1)
-                          .num("minor",active_.maxMinor).str("ticket",m.digest);
-        send(conn_,Object().str("t","msg").str("to",r.connection).raw("d",link.text()).text());
+        meshVote(i);
       }
     }
     // Only two yes answers commit this pair to direct. A close may arrive
@@ -446,23 +492,37 @@ bool Match::meshClosed(int64_t id) {
   }
   return false;
 }
-void Match::meshAbort(bool admission) {
+void Match::meshAbort(bool admission,bool timeout) {
+  if (!admission && !timeout && (roomLobby_ || queueMesh()) && hosted_ && hosted_->committed && phase_=="matched" && conn_) {
+    // A peer can close its link before the room broadcasts the verdict.
+    // hostedReport preserves an existing report and its deadline.
+    hostedReport({},"drop");
+    return;
+  }
   const std::string why=admission?"update_required":"void_all";
-  if (hosted_) hostedReport({},admission?"admission":"drop");
+  if (hosted_) hostedReport({},admission?"admission":timeout && mode_=="queue"?"timeout":"drop");
   else if (conn_ && phase_!="queue" && !offerDigest_.empty()) {
     auto failure=Object().str("k","failed").str("v",why).str("commit_digest",matchHex(offerDigest_));
     send(conn_,Object().str("t","msg").raw("d",failure.text()).text());
   }
+  if (mode_=="queue" && phase_=="room" && !room_.empty() && mesh_)
+    return failMatch("Couldn't start the group match.",true,"peer_no");
   if (phase_=="queue" && !accepted_.empty())
     send(conn_,Object().str("type","didnt-start").str("proposal",accepted_).str("reason",why).text());
-  if (phase_=="matched" || phase_=="queue") tellMatchFailed(why,why.c_str());
-  fail(why,why.c_str());
+  const std::string message=mode_!="queue"?why:admission?"Update your game to play this mode.":"The group match ended.";
+  if (phase_=="matched" || phase_=="queue") tellMatchFailed(message,why.c_str());
+  fail(message,why.c_str());
 }
 void Match::meshEnd() {
   if (hosted_) {
     hostedReport({},"drop"); // Explicit cancel or shutdown after commitment.
     hosted_.reset();
   }
+  meshStop();
+  roomRelay_.clear(); roomPlayers_=V{};
+}
+void Match::meshStop() {
+  opening_=false;
   if (mesh_) {
     mesh_->stopped=true;
     for (auto& route:mesh_->routes) {
@@ -471,7 +531,8 @@ void Match::meshEnd() {
     }
     mesh_.reset();
   }
-  offerDigest_.clear(); offerRoster_.clear(); offerPolicy_.clear(); offerPeers_.clear(); roomRelay_.clear(); roomPlayers_=V{};
+  offerMatchId_.clear(); offerRoom_.clear(); offerRevision_=0;
+  offerDigest_.clear(); offerRoster_.clear(); offerPolicy_.clear(); offerPeers_.clear();
 }
 bool Match::meshDone(bool closing) {
   if (!mesh_ || !mesh_->finished) return false;
@@ -487,12 +548,45 @@ bool Match::meshDone(bool closing) {
   return false;
 }
 
+bool Match::currentReceipt(const std::string& bytes) const {
+  // The uploader verifies results. Here we only associate a driver's
+  // asynchronous callback or file with this launch.
+  Ticket receipt{bytes};
+  const auto part=receipt.field(1);
+  if (part.empty()) return false;
+  if (!signedTicket_.empty()) {
+    receipt.field(2);
+    while (!receipt.field(3).empty()) {}
+    const auto placement=receipt.field(4);
+    if (!placement.empty()) return placement==signedTicket_;
+  }
+  if (resultKey_.size()!=32 || (player_!=0 && player_!=1)) return false;
+  Ticket roster{part};
+  if (roster.field(1)!=std::string(1,1)) return false;
+  for (int k=2;k<5;++k) if (roster.field(k).empty()) return false;
+  const auto host=roster.field(5), guest=roster.field(6);
+  if (host.size()!=32 || guest.size()!=32) return false;
+  if ((player_?guest:host)==resultKey_) return true;
+  // A driver can play with its own key if the seat proof was unavailable.
+  // Exclude a known late result even when the previous seat was on the other side.
+  return lastResultKey_.empty() || (host!=lastResultKey_ && guest!=lastResultKey_);
+}
+
 bool Match::hostedReceipt(const std::string& bytes) {
   if (!mesh_ || !hosted_->committed || hosted_->reportUntil) return false;
   // A late driver callback or a file from another match cannot end this room.
-  // Rooms verifies the signatures and result. Here only correlate the embedded T.
+  // Rooms verifies signatures and placements. Check the ticket and FFA port rows here.
   Ticket proof{bytes};
-  if (proof.field(1).empty() || proof.field(2).empty()) return false;
+  const auto part=proof.field(1), result=proof.field(2);
+  if (part.empty() || result.empty()) return false;
+  if (active_.freeForAll()) {
+    Ticket participation{part};
+    if (participation.field(1).empty() || participation.field(2)!=mesh_->profile ||
+        participation.field(3)!=mesh_->mode || participation.field(4)!=offerRoster_ ||
+        result.size()!=53+4*10 || result[52]!=4) return false;
+    for (int port=0;port<4;port++)
+      if (result.compare(53+10*port,4,offerRoster_,6+4*port,4)!=0) return false;
+  }
   for (int i=0;i<mesh_->config.roster.n_ports;i++)
     if (proof.field(3).size()!=73) return false;
   if (proof.field(4)!=mesh_->ticket) return false;

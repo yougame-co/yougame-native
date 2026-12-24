@@ -12,6 +12,9 @@
 #include "platform.hpp"
 
 namespace ygonline {
+inline bool queueMeshRecoverable(int64_t code) {
+  return code==1001 || code==1006 || code==1011 || code==1012;
+}
 // A hint for constructing a public Entry. Rooms verifies the signed ticket.
 std::string poolProgram(const std::string& ticket);
 // The JSON Rooms hashes for a seat's Declaration (empty if the ticket lacks a field), and the expiry in Unix seconds.
@@ -23,6 +26,7 @@ struct Answer {
   std::string result = "{}", code, error, field;
   int retryAfter = 0;  // seconds, when the site named a wait with a refusal
   bool retryBusy = false;  // 503 busy while a private room recovers
+  std::string roomMode{}; // optional hint from a refused short-code join
   static Answer good(std::string value) { return {true, std::move(value), {}, {}, {}, 0}; }
   static Answer bad(std::string why, std::string sentence) { return {false, "{}", std::move(why), std::move(sentence), {}, 0}; }
 };

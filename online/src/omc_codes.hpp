@@ -16,6 +16,9 @@ inline bool shortRoom(const std::string& code) {
 inline bool externalRoom(const std::string& code) {
   return code.size()==4 && code.find_first_not_of("BCDFGHJKLMNPQRSTVWXZ")==std::string::npos;
 }
+inline bool cupCode(const std::string& code) {
+  return code.size()>=6 && code.size()<=12 && code.find_first_not_of("BCDFGHJKLMNPQRSTVWXZ")==std::string::npos;
+}
 inline bool connectCode(const std::string& code) {
   const auto hash=code.find('#');
   return hash>=1 && hash<=4 && code.size()<=8 && code.size()>hash+1 && code.size()<=hash+5 &&

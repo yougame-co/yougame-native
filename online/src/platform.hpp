@@ -108,11 +108,16 @@ public:
   // with different YOUGAME_DATA values overriding the same replay path.
   virtual ReplayJournalFile replayWatch(const std::string& key) { return replayJournal(key); }
   virtual std::string programSha256() = 0;  // lower-case hex of the running program's file
+  // The same without holding up the loop: a big program takes a moment to read.
+  virtual void hashProgram(std::function<void(std::string)> done) { done(programSha256()); }
   // The link engine (the app's yougame-links, inside this process). One engine and one section per
   // call; `line` gets each answer and event. False: this computer can't run it.
   virtual bool startLinks(Handles* game, Handles* engine, std::function<void(std::string)> line) = 0;
   virtual void links(const std::string& command) = 0;  // one JSON object
   virtual void log(const std::string& text) = 0;       // never a token, code, ticket or address
+  // Only Windows restores focus when the game accepts a recent, player-initiated match.
+  virtual bool gameInFront() const { return false; }
+  virtual void bringToFront() {}
   // Files a match driver leaves for the library (its Receipts folder); UTF-8 paths. Defaults use
   // std::filesystem (match.cpp). listFiles: regular files ending in `suffix`, oldest name first.
   virtual std::vector<std::string> listFiles(const std::string& dir, const std::string& suffix);

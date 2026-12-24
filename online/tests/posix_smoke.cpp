@@ -172,6 +172,9 @@ int main() {
   held.reset();
   check("lock held by one at a time", !second && b.platform->lock("smoke"));
   check("program hash", a.platform->programSha256().size() == 64);
+  std::string later;
+  a.platform->hashProgram([&](std::string sha) { later = sha; });
+  check("program hash beside the loop", until(loop, 10, [&] { return !later.empty(); }) && later == a.platform->programSha256());
   check("random", a.platform->random(16) != a.platform->random(16));
 
   for (Player* p : {&a, &b}) {

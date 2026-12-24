@@ -14,6 +14,15 @@
 #include <deque>
 #include <map>
 using namespace ygonline;
+namespace ygonline {
+struct MatchTest {
+  // The mesh suite exercises the real handoff. Here inject the saved grant
+  // before a real broker welcome to observe the socket and actual writes.
+  static void interrupted(Match& m) {
+    m.interrupted_=Match::Interrupted{m.friendRoom_,"a","game","claim","offer","digest",1,0,0};
+  }
+};
+}
 #define CHECK(x) do { if (!(x)) { std::printf("FAILED line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 namespace {
 using V=json::Value;
@@ -110,10 +119,17 @@ struct Site:Platform {
   std::vector<std::string> logs;
   explicit Site(Clock& l):loop(l){}
   int uploads=0; bool holdOpen=false;
+  std::deque<std::function<void(HttpReply)>> pairReplies;
   int posts() const {int n=0;for(const auto& r:requests)if(r.url.find("/api/omc/queue")!=std::string::npos)++n;return n;}
   const HttpRequest& post(int i) const {int n=0;for(const auto& r:requests)if(r.url.find("/api/omc/queue")!=std::string::npos&&n++==i)return r;CHECK(false);return requests[0];}
   void http(HttpRequest r,std::function<void(HttpReply)> done) override {
     requests.push_back(r); HttpReply a; a.status=200;
+    if (r.url=="https://staging.yougame.co/api/omc/pair-id") {
+      CHECK(r.method=="GET" && r.body.empty() && r.bearer.empty() && r.replyLimit==512);
+      CHECK(r.headers.size()==1 && header(r.headers,"Cache-Control")=="no-store");
+      pairReplies.push_back(std::move(done));
+      return;
+    }
     if (r.url=="https://staging.yougame.co/.well-known/omc/issuer.json") {
       a.body=R"({"results":"https://staging.yougame.co/api/results"})";
     } else if (r.url=="https://staging.yougame.co/api/results/receipts") {
@@ -125,8 +141,10 @@ struct Site:Platform {
       else a.body=Object().str("socket",socket).str("queue","casual").str("mode","unranked").raw("player",Object().str("id","g-guest").str("name","Guest").text()).text();
     } else if (r.url.find("/api/multiplayer/ticket")!=std::string::npos) {
       auto claims=Object().str("p","u-alice").str("g","game").str("m","unranked").str("q","casual").num("k",2).num("exp",100000);
-      if (const auto code=value(r.body).str("room")) claims.str("c",*code);
-      a.body=Object().str("url","wss://rooms-staging.yougame.co/branch").str("ticket",b64url(claims.text())+".fixture").str("queue","casual").raw("player",Object().str("id","u-alice").text()).raw("room","null").text();
+      // The site names the room a signed-in join asked for.
+      const auto room=value(r.body).str("room");
+      if (room) claims.str("c",*room);
+      a.body=Object().str("url","wss://rooms-staging.yougame.co/branch").str("ticket",b64url(claims.text())+".fixture").str("queue","casual").raw("player",Object().str("id","u-alice").text()).raw("room",room?json::quote(*room):"null").text();
     } else if (r.url.find("/oauth/token")!=std::string::npos) a.body=R"({"access_token":"fixture","refresh_token":"fixture","expires_in":3600})";
     else if (r.url.find("/api/multiplayer/code")!=std::string::npos) a.body=R"({"account":"alice","name":"alice"})";
     else if (r.url.find("/api/native/builds/by-file")!=std::string::npos) a.body=R"({"build_id":"fixture","test_build":true})";
@@ -194,6 +212,7 @@ struct Copy {
       return true;
     },[this](const V&){return channel;});
     match->localSend=local;
+    match->requestPairId=[this](auto done){host->pairId(std::move(done));};
   }
   ~Copy() {match->cancel();loop.pump();host->end();loop.pump();host.reset();}
   void answer(const V& v,Answer a) {Object out;out.num("re",num(v,"id")).flag("ok",a.ok);if(a.ok)out.raw("result",a.result);else out.str("code",a.code).str("error",a.error);match->line("yg "+out.text());}
@@ -322,6 +341,22 @@ const std::string vectorId="00112233445566778899aabbccddeeff";
 const std::string publicA="d2fc2ff87b6d9866d3a7c7d96e34c6c25939b0d7efbaa1049a970a1707d2b471";
 const std::string publicB="f86e006d539fd0382802d516dcd34f585d2a13116aae2178772a90d2fc3a01d6";
 void expiredSearch() {
+  for (int code:{4001,4002}) {
+    Copy c;c.find();
+    c.site.wires.at(0)->on.close(code,code==4001?"declined":"accept_timeout",false);c.pass(5000);
+    CHECK(c.failed() && c.site.posts()==1);
+    CHECK(str(c.status(),"error")== (code==4001?"The match wasn't accepted.":"Time ran out to accept the match."));
+  }
+  for (bool ranked:{false,true}) for (const char* reason:{"unknown",""}) {
+    Copy c;
+    for (int attempt:{1,2}) {
+      const auto socket="wss://rooms-staging.yougame.co/match?ticket="+guestTicket(",\"attempt\":"+std::to_string(attempt))+"&accept=1";
+      c.site.queueReplies.push_back({200,Object().str("socket",socket).str("mode",ranked?"bo3":"unranked").flag("bo3",ranked).text()});
+    }
+    c.find(ranked?R"({"guest":true,"mode":"bo3","pool":"omc-0:pplus-bo3"})":R"({"guest":true})");
+    c.site.wires.at(0)->on.close(4004,reason,false);c.loop.pump();c.pass(5000);
+    CHECK(c.phase()=="queue" && c.site.posts()==2 && c.site.wires.size()==2);
+  }
   for (bool withFrame:{false,true}) {
     Copy c;c.find(R"({"guest":true,"own_mm":"examplegame"})");
     auto first=c.site.wires.at(0);
@@ -344,6 +379,45 @@ void expiredSearch() {
   c.site.wires.at(0)->message(R"({"t":"search-error","code":"search_unavailable"})");c.pass(60000);
   CHECK(c.failed() && c.site.posts()==1);
 }
+void pairIds() {
+  Copy c;
+  char out[33]="previous";
+  auto poll=[&]{return c.match->pairId(out);};
+  auto answer=[&](HttpReply r){
+    CHECK(!c.site.pairReplies.empty());
+    auto done=std::move(c.site.pairReplies.front());c.site.pairReplies.pop_front();
+    done(std::move(r));c.loop.pump();
+  };
+  c.loop.pump();
+  CHECK(c.match->pairId(nullptr)==-1 && c.site.requests.empty());
+  for (const std::string id:{std::string(32,'a'),std::string(32,'b')}) {
+    CHECK(poll()==0 && !out[0]);c.loop.pump();
+    CHECK(poll()==0 && c.site.pairReplies.size()==1);
+    answer({200,Object().str("id",id).text()});
+    CHECK(poll()==1 && std::string(out)==id && out[32]==0);
+  }
+  const auto good=Object().str("id",vectorId).text();
+  for (const auto& r:std::vector<HttpReply>{{404,"{}"},{409,R"({"code":"search_unavailable"})"},
+       {429,R"({"code":"rate","retry_after":60})"},{0,""},{200,"{"},{200,"{}"},{200,good+std::string(513,' ')},
+       {200,Object().str("id",std::string(32,'A')).text()},{200,Object().str("id",std::string(31,'a')).text()}}) {
+    CHECK(poll()==0 && !out[0]);c.loop.pump();answer(r);
+    CHECK(poll()==-1 && !out[0]);c.pass(60001);
+    CHECK(c.site.pairReplies.empty());
+  }
+  for (int stop:{0,1,2}) {
+    CHECK(poll()==0);c.loop.pump();
+    if (!stop) {
+      c.pass(7999);CHECK(poll()==0);c.pass(1);CHECK(poll()==-1 && !out[0]);
+    } else c.match->resetSnapshot(stop==2);
+    CHECK(poll()==0);c.loop.pump();
+    answer({200,good});CHECK(poll()==0 && !out[0]);
+    answer({404,"{}"});CHECK(poll()==-1 && !out[0]);
+  }
+  CHECK(poll()==0);c.match->resetSnapshot();c.loop.pump();
+  CHECK(c.site.pairReplies.empty() && !c.site.posts() && c.site.wires.empty());
+  for (const auto& line:c.site.logs) CHECK(line.find(vectorId)==std::string::npos);
+}
+
 void pairedQueue() {
   const auto first=omcPairBytes(vectorId,publicB), second=omcPairBytes(vectorId,publicA);
   CHECK(first==R"(["omc pair1","00112233445566778899aabbccddeeff","f86e006d539fd0382802d516dcd34f585d2a13116aae2178772a90d2fc3a01d6"])");
@@ -361,6 +435,29 @@ void pairedQueue() {
     c.match->find("queue",target,MatchConfig::read(target,config),request);
     c.pass(1);
   };
+  for (const char* reason:{"teams_generation","digest_mismatch",""}) {
+    Copy c;char key[65]={};CHECK(c.match->pairKey(key));
+    c.site.queueReplies.push_back({200,Object().str("socket",c.site.socket).str("mode","2v2").str("pair",vectorId).text()});
+    search(c,vectorId,publicB);
+    c.site.wires.at(0)->on.close(4004,reason,false);c.loop.pump();c.pass(6000);
+    CHECK(c.failed() && c.site.posts()==1);
+  }
+  // Pair timeout. A 4004 here must not renew the search.
+  for (const std::string reason:{"partner_missing","no_opponents","unknown",""}) {
+    Copy c;char key[65]={};CHECK(c.match->pairKey(key));
+    c.site.queueReplies.push_back({200,Object().str("socket",c.site.socket).str("mode","2v2").str("pair",vectorId).text()});
+    search(c,vectorId,publicB);c.pass(180001);
+    CHECK(c.phase()=="queue" && c.site.posts()==1);
+    auto w=c.site.wires.at(0);
+    if (!reason.empty()) w->message(Object().str(reason=="partner_missing"?"t":"type","search-error").str("code","pair_timeout")
+        .str("reason",reason).str("error","The team search timed out.").text());
+    w->on.close(4004,"pair_timeout",false);c.pass(6000);
+    const auto status=c.status();
+    CHECK(c.failed() && c.site.posts()==1 && str(status,"code")=="pair_timeout");
+    if (!reason.empty()) CHECK(str(status,"error")=="The team search timed out.");
+    if (reason=="partner_missing" || reason=="no_opponents") CHECK(str(status,"reason")==reason);
+    else CHECK(!status.get("reason"));
+  }
   for (const std::string scenario:{"ok","missing","wrong","mode","cancel","other","self","id","partner","none"}) {
     Copy c;char key[65]={},again[65]={};
     if (scenario!="none") {
@@ -377,6 +474,7 @@ void pairedQueue() {
       CHECK(c.site.posts()==1);
       const auto& r=c.site.post(0);const auto session=checkSigned(r.headers,r.url,r.body);
       const auto body=value(r.body);const auto* part=body.get("omc_pair");
+      CHECK(body.integer("omc_link",1,1));
       CHECK(part && part->object.size()==3 && str(*part,"id")==vectorId && str(*part,"partner")==publicB);
       CHECK(hexOf(session)==key && verifies(omcDecodeBase64(str(*part,"sig")),session,first));
       CHECK(!body.get("omc_seed") && !body.get("pair") && !body.get("room"));
@@ -397,6 +495,11 @@ void ranked() {
   CHECK(second==R"(["omc set1","00112233445566778899aabbccddeeff",[1,0,1]])");
   CHECK(verifies(omcDecodeBase64("hi85zsppKjXfm7ybxrBrUVQhjv+/NxJRmzsO7MsjhMMGaXUbWUpfdDETzHezyPQvyc3bgTnqHN8YIHGodfOiDg=="),publicBytes(publicA),first));
   CHECK(verifies(omcDecodeBase64("dYgxAH6TpHuBZfYgvMiV0gcn8fBND8ytSAh1fac6cg23oHtiEyukagD6GtiCVmBUDxpgzXM3KDSYwKlFyyzmAg=="),publicBytes(publicB),second));
+  for (auto target:{R"({"guest":true,"mode":"bo3","pool":"omc-0:pplus-bo3","channel":"test"})",
+                    R"({"guest":true,"mode":"unranked","pool":"omc-0:pplus","channel":"test"})"}) {
+    Copy c;c.find(target);
+    CHECK(c.failed() && !c.site.posts() && c.site.wires.empty());
+  }
   for (const std::string mode:{"unranked","bo3",""}) {
     Copy c;
     auto response=Object().str("socket",c.site.socket).str("mode",mode);
@@ -405,6 +508,7 @@ void ranked() {
     c.find(R"({"guest":true,"mode":"bo3","pool":"omc-0:pplus-bo3"})");
     CHECK(c.failed() && c.site.wires.empty() && !c.askedType("netOpen"));
     CHECK(str(c.status(),"error")=="Ranked isn't available right now");
+    CHECK(!value(c.site.post(0).body).get("pool")->get("channel"));
   }
   for (const auto& id:std::vector<std::string>{"","bad id",std::string(65,'a')}) {
     Copy c;
@@ -806,6 +910,116 @@ void drop(Copy& c) {
   w->on.close(1006,"lost",true);
   c.loop.pump();
 }
+void guestLobby() {
+  for (const std::string mode:{"ffa","2v2"}) {
+    Copy c;
+    MatchConfig cfg;cfg.slug="game";cfg.profile="toy@0";cfg.fingerprint=std::string(64,'a');cfg.staging=true;
+    cfg.issuerName="pool.example";cfg.issuerKey=std::string(32,'x');
+    cfg.modes={{mode,"omc-1:pplus-"+mode,4,4,1}};
+    c.match->configure(cfg);
+    const std::string other=mode=="2v2"?"ffa":"2v2";
+    c.site.queueReplies.push_back({409,Object().str("code","room_mode").str("mode",other).str("error","Other mode.").text()});
+    c.join(Object().flag("guest",true).flag("room_lobby",true).str("mode",mode).str("room","KFQB").text());
+    CHECK(c.failed() && c.site.posts()==1 && c.site.wires.empty() && str(c.status(),"room_mode")==other);
+  }
+  for (const std::string scenario:{"confirmed","unclaimed","guest","stalled"}) {
+    const bool host=scenario!="guest";
+    Copy c;
+    MatchConfig cfg;cfg.slug="game";cfg.profile="toy@0";cfg.fingerprint=std::string(64,'a');cfg.staging=true;
+    cfg.issuerName="pool.example";cfg.issuerKey=std::string(32,'x');
+    cfg.modes={{"2v2","omc-1:pplus-2v2",4,4,1}};
+    c.match->configure(cfg);
+    auto reply=Object().str("socket",roomSocket(1)).str("room","abc123").str("room_code","KFQB")
+                       .str("mode","2v2").str("queue","private").flag("create_room",host);
+    c.site.queueReplies.push_back({200,reply.text()});
+    auto options=Object().flag("guest",true).flag("room_lobby",true).str("mode","2v2")
+                         .str("own_mm","examplegame").str("player_name","Blue").str(host?"room_code":"room","KFQB");
+    c.match->find(host?"create_room":"room",options.text());c.pass(1);
+    CHECK(c.site.wires.size()==1 && c.phase()=="room");
+    const auto& post=c.site.post(0);
+    const auto body=value(post.body);
+    CHECK(!body.get("omc_link"));
+    CHECK(str(body,"queue")=="private" && str(body,"own_mm")=="examplegame" && str(body,"name")=="Blue");
+    const auto session=hexOf(checkSigned(post.headers,post.url,post.body));
+    auto wire=c.site.wires.front();
+    auto lobby=Object().str("t","welcome").str("me",host?"a":"b").str("host","a").num("revision",1)
+      .raw("room",R"({"mode":"2v2","queue":"private","code":"abc123","size":4,"lobby":{"minPlayers":4,"maxLocalPlayers":1,"compatibility":"omc-1:pplus-2v2:b0123456789abcdef:t:yg"}})")
+      .raw("players",R"([{"id":"a"},{"id":"b","name":"Red"}])").raw("ready",R"(["b"])")
+      .raw("participants",R"([{"id":"a","connectionId":"a","localIndex":0,"slot":0,"port":0,"team":0,"name":"Blue","own_mm":true},{"id":"b","connectionId":"b","localIndex":0,"slot":1,"port":1,"team":0}])");
+    wire->message(lobby.text()); c.pass(1);
+    auto state=c.status();const auto* view=state.get("lobby");
+    CHECK(view && num(*view,"revision")==1 && view->str("host")=="a" && view->str("self")==(host?"a":"b"));
+    const auto& rows=view->get("participants")->array;
+    CHECK(rows.size()==2 && rows[0].str("name")=="Blue" && rows[0].flag("own_mm")==true &&
+          rows[1].str("name")=="Red" && rows[1].flag("ready")==true && rows[1].flag("own_mm")==false);
+    CHECK(!c.match->roomCommand("start",1,0,nullptr));
+    CHECK(c.status().str("room_error")== (host?"room_not_full":"host_only") && c.phase()=="room");
+    CHECK(!c.match->roomCommand("team",0,1,"b") && c.status().str("room_error")=="stale_revision");
+    CHECK(!c.match->roomCommand("team",1,2,"b"));
+    CHECK(c.match->roomCommand("team",1,1,"b"));c.pass(1);
+    CHECK(value(wire->sent.back()).str("t")=="team" && num(value(wire->sent.back()),"revision")==1);
+    for(const auto* code:{"team_full","stale_revision","host_fixed"}) {
+      wire->message(Object().str("t","command-error").str("action","team").str("code",code).text());c.pass(1);
+      CHECK(c.status().str("room_error")==code && c.phase()=="room");
+    }
+    CHECK(c.match->roomCommand("kick",1,0,"b")==host);c.pass(1);
+    if(host) CHECK(wire->sent.back()==R"({"t":"kick","id":"b"})");
+    // Returning hosts reopen the short code with their original session.
+    // A guest joining by that code renews only the long room id.
+    auto returned=Object().str("socket",roomSocket(2)).str("room","abc123").str("mode","2v2").str("queue","private");
+    if (scenario=="confirmed") returned.str("room_code","KFQB");
+    c.site.queueReplies.push_back({200,returned.text()});
+    wire->open=false;wire->on.close(1006,"lost",true);c.pass(1);
+    CHECK(c.site.posts()==2 && c.site.wires.size()==2);
+    const auto& renewal=c.site.post(1);
+    const auto renewed=value(renewal.body);
+    CHECK(hexOf(checkSigned(renewal.headers,renewal.url,renewal.body))==session);
+    CHECK(renewed.str("room")=="abc123" && !renewed.get("create_room"));
+    CHECK(host ? renewed.str("room_code")=="KFQB" : !renewed.get("room_code"));
+    wire=c.site.wires.back();
+    if (scenario=="stalled") {
+      MatchTest::interrupted(*c.match);
+      std::string participants="[";
+      for (int i=0;i<4;i++) {
+        const std::string id(1,char('a'+i));
+        if (i) participants+=',';
+        participants+=Object().str("id",id).str("connectionId",id).num("port",i).num("slot",i)
+            .num("team",i/2).num("localIndex",0).text();
+      }
+      auto playing=Object().str("t","welcome").str("me","a").str("host","a").num("revision",1)
+          .flag("playing",true).str("matchId","game").raw("room",dump(*value(lobby.text()).get("room")))
+          .raw("players",R"([{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}])").raw("participants",participants+"]");
+      wire->message(playing.text());c.pass(1);
+      c.pass(5000);c.pass(14999);
+      CHECK(wire->open && c.site.posts()==2 && c.phase()=="room");
+      for (const auto& frame:wire->sent) CHECK(value(frame).str("t")!="leave");
+      c.pass(1);
+      CHECK(!wire->open && c.failed() && c.status().str("code")=="unreachable");
+      continue;
+    }
+    wire->message(lobby.text());c.pass(1);
+    CHECK(c.status().get("lobby") && c.status().str("room")=="abc123");
+    if (scenario=="unclaimed") CHECK(!c.status().get("room_code") && !c.match->sameRoom("room",R"({"room":"KFQB"})"));
+    if (scenario=="confirmed") {
+      CHECK(c.status().str("room_code")=="KFQB");
+      wire->message(R"({"t":"room-code","create_room":true,"expired":true})");c.pass(1);
+      CHECK(!c.status().get("room_code") && c.status().get("lobby"));
+    }
+    CHECK(c.match->roomCommand("find-pair",1,0,nullptr)==host);c.pass(1);
+    if(host) CHECK(wire->sent.back()==R"({"t":"find-pair"})");
+    const auto pair=Object().str("id",vectorId).str("partner",publicB);
+    auto message=pair;
+    wire->message(message.str("t","pair").text());c.pass(1);
+    CHECK(!wire->open && c.status().get("pair") && c.status().get("pair")->str("id")==vectorId);
+    c.site.queueReplies.push_back({200,Object().str("socket",c.site.socket).str("mode","2v2").str("pair",vectorId).text()});
+    auto target=Object().flag("guest",true).str("mode","2v2").raw("pair",pair.text()).text();
+    const auto request=c.match->resetSnapshot(true,true);
+    c.match->find("queue",target,MatchConfig::read(target,cfg),request); c.pass(1);
+    CHECK(!c.status().get("pair") && c.phase()=="queue" && c.site.posts()==3);
+    const auto& next=c.site.post(2);
+    CHECK(hexOf(checkSigned(next.headers,next.url,next.body))==session && !value(next.body).get("queue"));
+  }
+}
 void guestCodes() {
   const char* direct=R"({"guest":true,"direct":"name#123","connect_code":"ME#1"})";
   const char* create=R"({"guest":true,"room_code":"KFQB"})";
@@ -829,6 +1043,7 @@ void guestCodes() {
       {"direct",R"({"guest":true,"direct":"A#1","connect_code":"B#2","room_code":"KFQB"})"},
       {"create_room",R"({"guest":true})"},{"create_room",R"({"guest":true,"room_code":"YKFB"})"},{"create_room",R"({"guest":true,"room":"abc123"})"},
       {"create_room",R"({"guest":true,"room_code":"KFQ1"})"},{"create_room",R"({"guest":true,"pair":{}})"},
+      {"room",R"({"guest":true,"room":"YKFB","room_code":"KFQB"})"},{"room",R"({"guest":true,"room":"abc123","room_code":"KFQB"})"},
       {"room",R"({"guest":true,"room":"YKFB","create_room":true})"},{"room",R"({"guest":true,"room":"YKFB","direct":"A#1"})"}}) {
     Copy c;c.match->find(mode,target);c.pass(1);
     CHECK(c.failed() && c.site.posts()==0 && c.site.wires.empty());
@@ -845,6 +1060,15 @@ void guestCodes() {
       c.site.queueReplies.push_back({status,old.text()});
       c.match->find(mode,target);c.pass(1);
       CHECK(c.failed() && str(c.status(),"code")=="unsupported" && c.site.wires.empty() && !c.askedType("netOpen"));
+      if (mode!="direct") CHECK(str(c.status(),"error")=="The room couldn't be opened. Try again later.");
+    }
+    if (mode=="create_room") {
+      for (const auto* partial:{R"("create_room":true)",R"("room_code":"KFQB")"}) {
+        Copy host;host.site.queueReplies.push_back(opened(partial));
+        host.match->find(mode,target);host.pass(1);
+        CHECK(host.failed() && host.site.posts()==1 && !host.askedType("netOpen"));
+        CHECK(str(host.status(),"error")=="The room couldn't be opened. Try again later.");
+      }
     }
     Copy c;
     c.site.queueReplies.push_back(opened(R"("direct":true,"room_code":"ZZZZ","create_room":true)"));
@@ -878,6 +1102,106 @@ void guestCodes() {
     for (const auto& log:c.site.logs) CHECK(log.find("NAME#123")==std::string::npos && log.find("ME#1")==std::string::npos);
     c.quiet();
   }
+  for (const std::string how:{"both","close","cancel","expire"}) {
+    Copy c;
+    c.site.queueReplies.push_back(opened(R"("direct_code":true)"));
+    c.site.queueReplies.push_back(opened(R"("direct_code":true)"));
+    c.match->find("direct",direct);c.loop.pump();
+    auto first=c.site.wires.at(0);
+    if (how!="close") first->message(R"({"t":"search-error","code":"direct_retry"})");
+    first->on.close(4409,"direct_retry",false);c.loop.pump();
+    CHECK(c.phase()=="waiting" && !c.status().get("room") && !c.failed());
+    if (how=="cancel") {c.match->leave(true);c.pass(2000);CHECK(c.phase()=="idle" && c.site.posts()==1);continue;}
+    if (how=="expire") {c.pass(600000);CHECK(c.failed() && c.site.posts()==1);continue;}
+    c.pass(1499);CHECK(c.site.posts()==1);c.pass(256);
+    CHECK(c.phase()=="room" && c.site.posts()==2 && c.site.wires.size()==2);
+    const auto& a=c.site.post(0);const auto& b=c.site.post(1);
+    CHECK(checkSigned(a.headers,a.url,a.body)!=checkSigned(b.headers,b.url,b.body));
+    CHECK(header(a.headers,"omc-nonce")!=header(b.headers,"omc-nonce"));
+    const auto body=value(b.body);
+    CHECK(str(body,"direct")=="NAME#123" && str(body,"connect_code")=="ME#1" && !body.get("room"));
+    c.quiet();
+  }
+  {
+    Copy c;
+    for (int i=0;i<5;i++) c.site.queueReplies.push_back(opened(R"("direct_code":true)"));
+    c.match->find("direct",direct);c.loop.pump();
+    const auto start=c.loop.at;
+    for (int delay:{1500,3000,5000,8000}) {
+      const int n=c.site.posts();
+      auto w=c.site.wires.back();
+      if (delay==8000) w->message(R"({"t":"search-error","code":"direct_retry","retryAfter":8})");
+      w->on.close(4409,"direct_retry",false);c.loop.pump();
+      c.pass(delay-1);CHECK(c.phase()=="waiting" && c.site.posts()==n);
+      c.pass(256);CHECK(c.phase()=="room" && c.site.posts()==n+1);
+    }
+    c.pass(start+600000-c.loop.at-500);
+    c.site.wires.back()->on.close(4409,"direct_retry",false);c.loop.pump();
+    c.pass(500);CHECK(c.failed() && c.site.posts()==5);
+    c.quiet();
+  }
+  {
+    Copy c;c.site.queueReplies.push_back(opened(R"("direct_code":true)"));
+    c.match->find("direct",direct);c.loop.pump();
+    c.site.wires.at(0)->on.close(4409,"group_too_big",false);c.pass(2000);
+    CHECK(c.phase()!="waiting");
+    if (c.site.posts()>1) CHECK(!value(c.site.post(1).body).get("direct"));
+  }
+  for (bool left:{false,true}) {
+    Copy c;
+    if (left) c.site.queueReplies.push_back(opened(R"("direct_code":true)"));
+    else {
+      c.site.queueReplies.push_back({202,R"({"direct_code":true,"code":"waiting"})"});
+      c.site.queueReplies.push_back({404,R"({"code":"no_room"})"});
+    }
+    c.site.queueReplies.push_back(opened(R"("direct_code":true)"));
+    c.match->find("direct",direct);c.loop.pump();
+    if (left) {
+      auto w=c.site.wires.at(0);
+      w->message(welcome);c.loop.pump();
+      CHECK(c.phase()=="room" && c.askedType("directOpen"));
+      w->message(R"({"t":"leave","players":[{"id":"g-seat"}]})");
+      w->message(R"({"t":"roomClosed","reason":"host_left"})");w->on.close(4012,"host_left",false);c.loop.pump();
+    } else c.pass(5000);
+    CHECK(c.phase()=="waiting" && !c.failed());
+    const int n=c.site.posts();
+    c.pass(1499);CHECK(c.site.posts()==n);c.pass(256);
+    CHECK(c.phase()=="room" && c.site.posts()==n+1);
+    const auto& r=c.site.post(n);
+    CHECK(str(value(r.body),"direct")=="NAME#123" && !value(r.body).get("room"));
+    CHECK(header(r.headers,"omc-session")!=header(c.site.post(0).headers,"omc-session"));
+  }
+  {
+    Copy c;
+    const std::string why="One of you needs to sign in to YouGame to play by code.";
+    c.site.queueReplies.push_back({409,Object().str("code","direct_sign_in").str("error",why).text()});
+    c.match->find("direct",direct);c.pass(60000);
+    CHECK(c.failed() && str(c.status(),"error")==why && str(c.status(),"code")=="direct_sign_in");
+    CHECK(c.site.posts()==1 && c.site.wires.empty());
+  }
+  for (bool returns:{false,true}) {
+    Copy c;c.site.queueReplies.push_back(opened(R"("direct_code":true)"));
+    c.match->find("direct",direct);c.loop.pump();drop(c);
+    if (returns) {
+      c.pass(1);
+      c.site.wires.back()->message(R"({"t":"welcome","me":"g-seat","players":[{"id":"g-seat"}]})");
+      c.pass(45000);
+    } else c.pass(20001);
+    CHECK(c.phase()=="waiting" && !c.failed());
+    c.site.queueReplies.push_back(opened(R"("direct_code":true)"));
+    c.pass(1756);CHECK(c.phase()=="room" && str(value(c.site.post(c.site.posts()-1).body),"direct")=="NAME#123");
+  }
+  for (bool joining:{false,true}) {
+    Copy c;c.site.queueReplies.push_back({500,""});
+    c.match->find(joining?"room":"create_room",joining?join:create);c.loop.pump();c.pass(6000);
+    CHECK(c.failed() && c.site.posts()==1 && c.site.wires.empty());
+  }
+  for (int status:{500,502,504}) {
+    Copy c;c.site.queueReplies.push_back({status,""});
+    c.site.queueReplies.push_back(opened(R"("direct_code":true)"));
+    c.match->find("direct",direct);c.loop.pump();c.pass(4999);
+    CHECK(c.phase()=="waiting" && c.site.posts()==1);c.pass(1);CHECK(c.phase()=="room");
+  }
   for (bool limited:{false,true}) {
     Copy c;
     c.site.queueReplies.push_back({202,limited?R"({"direct_code":true,"code":"waiting"})":
@@ -902,6 +1226,27 @@ void guestCodes() {
     }
     CHECK(c.site.posts()==1 && c.site.wires.empty());
   }
+  for (const std::string mode:{"ffa","2v2","unknown"}) {
+    Copy c;
+    const auto error="This is a "+mode+" room.";
+    const auto reply=Object().str("code","room_mode").str("mode",mode).str("error",error).text();
+    c.site.queueReplies.push_back({409,reply});c.join(join);c.pass(30000);
+    CHECK(c.failed() && c.site.posts()==1 && c.site.wires.empty() && str(c.status(),"code")=="room_mode");
+    if (mode=="unknown") CHECK(!c.status().get("room_mode"));
+    else {
+      CHECK(str(c.status(),"room_mode")==mode && str(c.status(),"error")==error);
+      c.site.queueReplies.push_back({409,reply});
+      c.join(Object().flag("guest",true).str("room","YKFB").str("mode",mode).text());
+      CHECK(c.failed() && !c.status().get("room_mode") && c.site.posts()==2 && c.site.wires.empty());
+      CHECK(str(c.status(),"error")=="This room isn't available right now.");
+    }
+  }
+  {
+    Copy c;c.site.queueReplies.push_back(opened(R"("create_room":true,"room_code":"KFQB","code_shared":true)"));
+    c.match->find("create_room",create);c.loop.pump();
+    CHECK(c.phase()=="room" && c.status().flag("code_shared")==true);
+    c.match->leave(true);CHECK(!c.status().get("code_shared"));
+  }
   for (bool joining:{false,true}) {
     Copy c;
     const std::string alias=joining?"YKFB":"KFQB";
@@ -912,7 +1257,14 @@ void guestCodes() {
     const auto body=value(r.body);
     CHECK((body.flag("create_room")==true)==!joining && str(body,"room_code")==(!joining?alias:""));
     CHECK(str(body,"room")==(joining?alias:"") && !body.get("direct") && !body.get("connect_code"));
-    auto w=c.site.wires.at(0);CHECK(w->url==roomSocket(1));c.match->leave(true);c.loop.pump();
+    auto w=c.site.wires.at(0);CHECK(w->url==roomSocket(1));
+    if (!joining) {
+      w->message(R"({"t":"room-code","room_code":"KFQB","until":1800003575000})");c.loop.pump();
+      CHECK(!c.status().get("code_shared") && c.phase()=="room");
+      w->message(R"({"t":"room-code","room_code":"KFQB","create_room":true,"code_shared":true})");c.loop.pump();
+      CHECK(c.status().flag("code_shared")==true && c.phase()=="room");
+    }
+    c.match->leave(true);c.loop.pump();
     CHECK(!w->open && !c.status().get("room_code") && !c.status().get("room") && c.phase()=="idle");
     for(const auto& line:c.site.logs) CHECK(line.find(alias)==std::string::npos && line.find("abc123")==std::string::npos);
   }
@@ -1237,6 +1589,7 @@ void roomRefusals() {
       {roomReply(roomSocket(1)+"&accept=1"),"badAnswer"}}) {
     Copy c; c.site.queueReplies.push_back(answer); c.join(); c.pass(30000);
     CHECK(c.failed() && str(c.status(),"code")==code && c.site.posts()==1 && c.site.wires.empty());
+    if (code=="unsupported") CHECK(str(c.status(),"error")=="The room couldn't be opened. Try again later.");
     checkRoomRequests(c);
   }
   for (bool upgrade:{false,true}) {
@@ -1389,7 +1742,9 @@ void hostOnly() {
 int main() {
   ranked();
   expiredSearch();
+  pairIds();
   pairedQueue();
+  guestLobby();
   guestCodes();
   roomPlay();
   roomRematch();

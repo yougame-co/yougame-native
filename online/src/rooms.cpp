@@ -575,7 +575,8 @@ struct Rooms::Impl {
       e->info = info;
       e->origin = host;
       e->first = firstPath(info);
-      e->forgetAt = *info.num("exp") * 1000 + 900000;
+      // Rooms checks Unix expiry. The local clock may be far from server time.
+      e->forgetAt = loop.now() + 10800000;
       e->ice = v.get("ice") ? dump(*v.get("ice")) : "null";
       const auto *player = v.get("player");
       e->account = obj(player) ? player->str("user") : std::nullopt;
@@ -608,7 +609,7 @@ struct Rooms::Impl {
       const auto info = ticketInfo(token);
       if (info && !refused(*info) && searchKey(*info) == m.key &&
           info->num("rn") == c.entry->info.num("exp") &&
-          firstPath(*info) == "/match" && *info->num("exp") * 1000 > loop.now()) {
+          firstPath(*info) == "/match") {
         m.ticket = token;
         m.exp = *info->num("exp");
       }
@@ -679,7 +680,9 @@ struct Rooms::Impl {
       conns.erase(c->id);
       if (direct) {
         auto links = direct;
-        links->closeRoom(c->id, code == 1006 && wasOpen);
+        const bool teams = c->entry->first == "/match" && c->path.rfind("/room/", 0) == 0 &&
+                           c->entry->info.str("findPool") == "omc-1:pplus-2v2";
+        links->closeRoom(c->id, wasOpen && (code == 1006 || (teams && queueMeshRecoverable(code))));
       }
       if (!*life) return;
       if (failed) {
@@ -695,6 +698,8 @@ struct Rooms::Impl {
       }
       if (!*life) return;
       auto event = Object().str("type", "net").num("conn", c->id).str("event", "close").num("code", code).str("reason", reason);
+      // The HTTP status alone. A set's room answers 404 once it is over, and 401 once its ticket is.
+      if (!wasOpen && c->refusedStatus) event.num("refused", c->refusedStatus);
       // A room can fill or the host can remove a player between the POST and the upgrade.
       // An expired ticket has no refusal code and follows the normal reconnect path.
       if (!wasOpen && c->signedSocket() && c->path != "/match" && c->refusedStatus) {
@@ -774,7 +779,10 @@ struct Rooms::Impl {
       --opens;
       std::string token = entry->ticket;
       const auto *m = entry->first == "/match" && v.get("room") ? match(*entry, str(v, "room")) : nullptr;
-      if (m && !m->ticket.empty() && m->exp > *entry->info.num("exp") && m->exp * 1000 > now)
+      // A renewal minted in the same second may have the original expiry.
+      if (m && !m->ticket.empty() &&
+          (m->exp > *entry->info.num("exp") ||
+           (m->exp == *entry->info.num("exp") && str(v, "ticket") == m->ticket)))
         token = m->ticket;
       else if (str(v, "ticket") != entry->ticket)
         return bad("The match room ticket has expired."); // never downgrade an explicit renewal
@@ -848,7 +856,7 @@ struct Rooms::Impl {
             });
       };
       const bool signedSocket = c->signedSocket();
-      if (signedSocket)
+      if (signedSocket || c->path.rfind("/room/", 0) == 0)
         handlers.refused = [weak, weakConn, life](int status, std::string body) {
           if (!*life) return;
           if (auto self = weak.lock())
@@ -983,7 +991,13 @@ struct Rooms::Impl {
         links->closeRoom(c->id);
       }
       if (!*life) return Answer::good("null");
-      leave(c);
+      // Rotating a Ranked report socket is a transport drop. A leave
+      // before the server verifies the signed report would void the set.
+      const bool rejoin = *code == 1000 && str(v, "reason") == "rejoin" &&
+                          c->entry->first == "/match" && c->path.rfind("/room/", 0) == 0 &&
+                          (c->entry->info.str("findPool") == "omc-0:pplus-bo3" ||
+                           c->entry->info.str("findPool") == "omc-0:pplus-cup");
+      if (!rejoin) leave(c);
       c->state = Conn::Closing;
       try {
         if (c->ws) c->ws->close(static_cast<int>(*code), str(v, "reason"));

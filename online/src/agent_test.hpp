@@ -63,6 +63,7 @@ public:
   ReplayJournalFile replayJournal(const std::string& key) override { return p_->replayJournal(key); }
   ReplayJournalFile replayWatch(const std::string& key) override { return p_->replayWatch(key); }
   std::string programSha256() override { return p_->programSha256(); }
+  void hashProgram(std::function<void(std::string)> done) override { p_->hashProgram(std::move(done)); }
   bool startLinks(Handles* g, Handles* e, std::function<void(std::string)> line) override { return p_->startLinks(g, e, std::move(line)); }
   void links(const std::string& command) override { p_->links(command); }
   void log(const std::string& text) override { p_->log(text); }

@@ -33,10 +33,12 @@ public:
   // Internal pool client only. Not a general game-controlled HTTP call.
   void poolCall(const std::string& game, const json::Value& request,
                 std::shared_ptr<const OmcSession> guest, Answered done, bool standalone = false);
+  void pairId(std::function<void(std::string)> done);
   void matchOver() { replays_.matchOver(); }
   void archive(std::string packet, int attempt = 0);
   bool replayResult(const std::string& bytes);
   std::function<int64_t()> playing;  // currently playing match connection, if any
+  std::function<void(bool)> newer;  // the site said whether a newer version of this copy is out
   bool agentTest = false;  // YOUGAME_AGENT_TEST=1 (agent_test.hpp): tickets say so, so production can refuse the seat
   std::function<int64_t()> wallClock;  // Unix seconds, for the guest queue's signatures; empty: this computer's clock
 
@@ -112,6 +114,9 @@ private:
   void spend(int tries);
   void refreshed(const Answer& a);
   void build(Ready done);  // which published build this program is
+  void byFile(std::function<void(HttpReply)> done);  // asks the site about programSha_
+  void checkVersion();  // a guest search: only tells newer(), never holds the search up
+  int64_t versionNext_ = 0;
   static const char* hostSystem();
   static std::string copyVersion(const std::string& v);
   void who(std::function<void()> done);

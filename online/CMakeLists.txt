@@ -54,7 +54,7 @@ set_target_properties(ygonline_omc PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT
 
 if(WIN32)
   set(online_platform src/win.cpp)
-  set(online_system winhttp bcrypt advapi32 shell32 ole32 ws2_32 iphlpapi)
+  set(online_system winhttp bcrypt advapi32 user32 shell32 ole32 ws2_32 iphlpapi)
 else()
   # libcurl is the player's own, found when the game runs. Building needs its headers alone.
   find_path(CURL_INCLUDE_DIR curl/curl.h REQUIRED)
@@ -108,7 +108,9 @@ if(MINGW)
   target_link_options(yougame_online PRIVATE -Wl,--exclude-all-symbols)
 elseif(UNIX AND NOT APPLE)
   # Hidden visibility leaves the C++ library's own templates exported, where they could mix with the game's.
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/online.map" "{ global: yougame_online_host; yougame_online_match; yougame_online_pool; yougame_online_replay_root; yougame_online_archive; yougame_online_archive_vote; yougame_online_staging; local: *; };\n")
+  file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/online.map" CONTENT
+    "{ global: yougame_online_host; yougame_online_match; yougame_online_pool; yougame_online_replay_root; yougame_online_archive; yougame_online_archive_vote; yougame_online_staging; yougame_online_pair_key; yougame_online_pair_id; yougame_online_guest_direct; yougame_online_room_command; local: *; };\n")
+  set_property(TARGET yougame_online APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/online.map")
   target_link_options(yougame_online PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/online.map")
 endif()
 
@@ -147,10 +149,18 @@ if(NOT WIN32 AND YGONLINE_POSIX_SMOKE)
   target_link_libraries(posix_smoke PRIVATE ygonline_juice ygonline_monocypher ygonline_omc Threads::Threads ${online_system})
 endif()
 
-option(YGONLINE_OFFLINE_TESTS "Build the Windows offline library suites" OFF)
+option(YGONLINE_OFFLINE_TESTS "Build offline library tests on Windows or Linux" OFF)
 if(WIN32 AND YGONLINE_OFFLINE_TESTS)
   enable_testing()
   add_subdirectory(tests)
+elseif(YGONLINE_OFFLINE_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  enable_testing()
+  add_executable(online_exports tests/exports_test.cpp)
+  target_compile_features(online_exports PRIVATE cxx_std_17)
+  target_link_libraries(online_exports PRIVATE ${CMAKE_DL_LIBS})
+  add_dependencies(online_exports yougame_online)
+  add_test(NAME online_exports COMMAND online_exports "$<TARGET_FILE:yougame_online>"
+    "${CMAKE_CURRENT_SOURCE_DIR}/yougame_online.h")
 endif()
 
 # Optional offline peer for the Rust launcher's real cross-process store test.

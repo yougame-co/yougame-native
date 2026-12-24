@@ -1054,7 +1054,7 @@ void competingReceipts() {
   }
   a.end(); a.sent(0);
   assert(a.site.removes == 0 && pending(a.site).empty() && fs::exists(a.site.dir / "Replays" / "other.slp"));
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
   a.file("ours.slp"); a.end(); a.sent();
   assert(a.site.asked.back().headers.front().second == "ours.slp" && a.site.removes == 1);
   a.replays.shutdown();
@@ -1201,7 +1201,7 @@ void firstAfterSignIn() {
   fs::remove(r.site.dir / "Replays");
   r.replays.session("toy", "");
   r.start();
-  std::this_thread::sleep_for(std::chrono::milliseconds(5)); // distinct birth time after activation
+  std::this_thread::sleep_for(std::chrono::milliseconds(50)); // distinct birth time after activation
   fs::create_directory(r.site.dir / "Replays");
   r.file(); r.end(); r.sent();
 }

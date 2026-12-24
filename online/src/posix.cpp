@@ -884,7 +884,13 @@ public:
     const auto root = replayDataDir("");
     return root.empty() ? ReplayJournalFile{} : openReplayJournal(root + "/.yougame-online", key);
   }
-  std::string programSha256() override {
+  void hashProgram(std::function<void(std::string)> done) override {
+    start([dispatch = dispatch_, done = std::move(done)] {
+      dispatch->post([done, sha = programHash()] { done(sha); });
+    });
+  }
+  std::string programSha256() override { return programHash(); }
+  static std::string programHash() {
 #ifdef __APPLE__
     char path[4096];
     uint32_t length = sizeof path;

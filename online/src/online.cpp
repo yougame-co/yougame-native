@@ -192,6 +192,8 @@ struct Session {
     }, (launched && *launched) || relayUp());
     host->playing=[this] { return match ? match->playing() : 0; };
     host->agentTest=active.agentTest;
+    if (match) match->newerVersion(false); // another game or site: not known yet
+    host->newer=[this,run](bool newer) { if (match && run==hostRun) match->newerVersion(newer); };
   }
   void learn(const json::Value& game,const char* slug) {
     if (config.slug.empty()) routed.slug=config.slug=game.str(slug).value_or("");
@@ -201,7 +203,9 @@ struct Session {
   void route(const MatchConfig& active) {
     bool gameOpen; { std::lock_guard lock(sinks); gameOpen=gameSay!=nullptr; }
     if (active.staging!=routed.staging || (!gameOpen && (active.slug!=routed.slug || active.version!=routed.version))) {
-      match->cancel(); match->disconnected(); outgoing.clear();
+      match->retireBroker(); match->cancel(); match->disconnected();
+      if (relayed) drainReports(true);
+      else outgoing.clear();
       if (client) { yg_shutdown(); client=false; }
       ++hostRun; own=privateOwn=false; connected=false;
       { std::lock_guard lock(sinks); innerSay=nullptr; }
@@ -248,7 +252,7 @@ struct Session {
     const auto text="yg "+dump(request);
     return relayOut && relayOut(relayTo,text.data(),text.size())==0;
   }
-  bool drainReports() {
+  bool drainReports(bool retiring=false) {
     bool sent=false;
     // No more pump turns. Journal raw results locally and give only the room's
     // terminal frames to the same broker that owns the connection.
@@ -258,7 +262,7 @@ struct Session {
       auto v=json::parseLoose(line.substr(at));
       if (!v) continue;
       if (v->str("type")=="matchReceipt") localLine(line);
-      else if (roomReport(*v)) {
+      else if (roomReport(*v) || (retiring && v->str("type")=="netClose")) {
         if (relayed) {
           std::lock_guard lock(relayLock);
           if (relayRequest(*v)) sent=true;
@@ -372,6 +376,11 @@ std::shared_ptr<Session> ensure(int staging=-1,const std::string& options="") {
     p->outgoing.push_back(text);
     return true;
   });
+  s->match->requestPairId=[weak=std::weak_ptr<Session>(s)](auto done) {
+    if (auto session=weak.lock(); session && !session->closing)
+      session->host->pairId(std::move(done));
+    else done({});
+  };
   s->match->localSend=[p=s.get()](const std::string& text){ p->localLine(text); return true; };
   // Journal notices on the loop itself. The SDK's outgoing queue may not get
   // another pump between a driver's final receipt and an orderly close.
@@ -709,6 +718,18 @@ const yg_match_api MATCH={find,cancel,take,link,status,receipt,matchOver,next,ho
 #else
 #define YG_EXPORT __attribute__((visibility("default")))
 #endif
+extern "C" YG_EXPORT int yougame_online_room_command(const char* command,int64_t revision,int team,const char* id) {
+  try { auto s=get(); return s && !s->closing && s->match->roomCommand(command,revision,team,id); }
+  catch (...) { return 0; }
+}
+extern "C" YG_EXPORT int yougame_online_pair_id(char out[33]) {
+  if (!out) return -1;
+  out[0]=0;
+  try {
+    auto s=ensure();
+    return s && !s->closing ? s->match->pairId(out) : -1;
+  } catch (...) { return -1; }
+}
 extern "C" YG_EXPORT int yougame_online_pair_key(char out[65]) {
   if (!out) return 0;
   out[0]=0;

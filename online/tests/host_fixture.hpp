@@ -5,7 +5,8 @@ namespace ygonline {
 struct Clock : Loop {
   int64_t at = 1000;
   int64_t now() const override { return at; }
-  int64_t wall() const override { return 1'800'000'000'000 + at; }
+  int64_t skew = 0;  // how far this PC's own clock is off
+  int64_t wall() const override { return 1'800'000'000'000 + at + skew; }
   void pass(int64_t ms) {
     for (turn(); ms > 0; ms -= 500) { at += 500; turn(); }
   }

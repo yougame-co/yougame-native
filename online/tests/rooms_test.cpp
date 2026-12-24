@@ -95,14 +95,16 @@ V welcome(const std::string &me = "alice", const std::string &patch = "{}") {
   return v;
 }
 struct TestLoop : Loop {
-  int64_t clock = 1000000;
+  int64_t clock = 1000000, epoch = 1000000;
   int64_t now() const override { return clock; }
+  int64_t wall() const override { return epoch; }
   void pump() {
     for (int i = 0; i < 24; ++i)
       turn();
   }
   void advance(int64_t ms) {
     clock += ms;
+    epoch += ms;
     pump();
   }
 };
@@ -441,6 +443,49 @@ void watchAndWorlds() {
   assert(send(relay, c, "x").code == "rate_messages");
 }
 void matchingAndRegistry() {
+  for (int minutes : {-30, -10, 10, 30}) {
+    Fixture f;
+    f.loop.epoch += minutes * 60000;
+    f.open("alice", true);
+    f.loop.advance(61000);
+    f.remember("other"); // cache pruning cannot depend on the player's clock
+    assert(f.ask("netOpen", value(Object().str("ticket", ticket("alice", true)).text())).ok);
+    auto queue = f.platform.sockets.front();
+    const auto grant = ticket("alice", true, R"({"exp":1361,"rn":1300})");
+    const auto room = value(Object().str("ticket", grant).str("room", "abcdef").text());
+    queue->message(value(Object().str("type", "go").str("room", "abcdef").str("ticket", grant).text()));
+    f.loop.pump();
+    assert(f.ask("netOpen", room).ok);
+    assert(f.wire()->url.find("/room/abcdef?ticket=" + grant) != std::string::npos);
+  }
+  for (const int code : {1001, 1006, 1011, 1012, 4004}) {
+    Fixture mesh;
+    const auto patch = R"("m":"2v2","k":4,"findPool":"omc-1:pplus-2v2","exp":1300)";
+    mesh.open("alice", true, std::string("{") + patch + "}");
+    const auto grant = ticket("alice", true, std::string("{") + patch + R"(,"rn":1300})");
+    mesh.wire()->message(value(Object().str("type", "go").str("room", "abcdef").str("ticket", grant).text()));
+    mesh.loop.pump();
+    const auto open = value(Object().str("ticket", grant).str("room", "abcdef").text());
+    assert(mesh.ask("netOpen", open).ok);
+    assert(mesh.wire()->url.find("/room/abcdef?ticket=" + grant) != std::string::npos);
+    mesh.welcomeRoom();
+    assert(mesh.ask("directAttach").ok);
+    assert(mesh.ask("directOpen", value(R"({"conn":2,"peer":"bob"})")).ok);
+    mesh.up();
+    assert(mesh.events("direct", "up").size() == 1);
+    mesh.wire()->on.close(code, "restart", false);
+    mesh.loop.pump();
+    if (code == 4004) {
+      assert(mesh.events("direct", "close").size() == 1);
+      continue;
+    }
+    assert(mesh.events("direct", "close").empty());
+    assert(mesh.ask("netOpen", open).ok);
+    mesh.welcomeRoom();
+    mesh.healthy(20001);
+    assert(mesh.events("direct", "close").empty());
+    assert(mesh.ask("directOpen", value(R"({"conn":3,"peer":"bob"})")).code == "exists");
+  }
   Fixture f;
   const auto t = f.remember("alice", true, "{\"exp\":1100}");
   assert(f.ask("netOpen", value(Object().str("ticket", t).text())).ok);
@@ -477,6 +522,7 @@ void matchingAndRegistry() {
   assert(!cap.ask("netOpen", value(Object().str("ticket", first).text())).ok);
   Fixture expiry;
   const auto old = expiry.remember("old", false, "{\"exp\":1}");
+  expiry.loop.advance(10800001);
   expiry.remember("new");
   assert(!expiry.ask("netOpen", value(Object().str("ticket", old).text())).ok);
   Fixture longMatch;

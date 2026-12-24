@@ -260,8 +260,13 @@ Find. `cancel()` and `match_over()` both leave the search/room.
 ### Best of three on one connection
 
 Check both version 5 calls before searching for `"mode":"bo3"`. Older libraries return NULL
-for both. Only the guest queue in `omc-0:pplus-bo3` uses these set rules. It needs the site to
-echo the mode, `bo3:true` and a set in the room placement. Read `set` (id, bestOf, winsRequired, expires in
+for both. Use the shared pool `omc-0:pplus-bo3` with the game's declared profile and fingerprint.
+Explicit guest searches use the guest queue. A signed-in search requires a verified build and
+a delegated player seat before requesting its ticket. An app must advertise numeric
+`omcNativeRanked: 1` in hello. An older app returns `app_update_required` before any seat
+or ticket request. A refusal ends the search. Both paths
+require the site to echo the mode and `bo3:true` and the room to supply a set.
+Read `set` (id, bestOf, winsRequired, expires in
 Unix milliseconds) from `status()`. Before releasing the link, call `set_report` with that id
 and the winning slot of each counted game in order. The last game must clinch the set.
 A return of 1 accepts a copy for delivery now or on rejoin. Repeating it unchanged is safe.
@@ -269,21 +274,65 @@ A return of 0 means invalid input or no such active set. Use `set_abort` for a d
 
 The match room delivers `set_result` (id, status, optional winner and games). A pending report
 is sent again on rejoin with the room access ticket from go. While the peer link holds, the
-library retries room admission until the set expires. A waiting search that receives
+library retries room admission until Rooms says the set is over, or for three hours after its
+last welcome. The PC's own clock never ends a set. A waiting search that receives
 `search_expired` requests a new ticket after five seconds with the same choices.
 
 Call `set_report` first, then release the link. Releasing it before reporting leaves the
 room and can void the set. An explicit cancel or `match_over` before a report aborts the
-set. A socket loss alone does not. After link release the loop waits up to five seconds for
-confirmed or void without blocking the game. The last result remains visible until the next Find.
+set. A socket loss alone does not. After link release the loop keeps a pending report
+until confirmation, a void, or the same end of retries. Find and Cancel proceed immediately.
+The signed report continues in the background while the library stays open.
+Pending set reports live only in memory. Closing the game stops retries, and reopening it cannot restore them.
+The last result remains visible until the next Find.
+
+### Tournament matches
+
+With `YG_MATCH_CUP`, call `find("queue", ...)` with `"mode":"cup"`, `"pool":"omc-0:pplus-cup"`,
+`"account":"auto"`, the usual fingerprint and the player's personal 6-to-12-letter `cup` code.
+Never log the code. Add `"guest":true` to allow guest play when signed out. A signed-in
+player uses their account even with that option. The app must advertise `omcCup: 1`
+for an account search. A missing Cup ticket echo ends the search.
+
+While waiting, `status().cup` gives the match id, opponent, bestOf and until (Unix ms).
+After pairing, read `set` as above for best of three or five. Read `cup.names` in slot
+order, `cup.games` for the winners so far and optional `cup.live` for the feed URL.
+Optional `cup.now` is YouGame's time (Unix ms) at pairing. For a countdown, take `set.expires` minus
+`cup.now` and count from there. The player's own clock can be off.
+Slot 0 always hosts. After a lost link, search again with the same code. Include the
+previous games in the final report. Call `set_abort` only for a deliberate withdrawal.
+A lost connection never sends a Cup abort. The result can be `pending`, `confirmed`
+or `organizer`. For any organizer decision, show “The organizer will decide this match.”
+Call `set_report` for a finished set even after `organizer`. The library sends that report
+once, also after a lost connection, so the organizer can see it. The status stays `organizer`.
+The code `cup_over` means the match has ended. Show its text, which can say how: “You won this match.”
+It also comes when the match ended while the player was offline, in place of a `set_result`.
+
+### Public team searches
+
+For a signed-in casual 2v2 search, declare the four-player mode in
+`omc-1:pplus-2v2` with one local player. The app must advertise numeric
+`omcNativeTeams: 1` in hello. A missing capability ends the search with
+`app_update_required` before the library asks for a seat or ticket.
+The answer must identify the casual 2v2 queue and echo any requested pair ID.
+An explicit guest search uses the guest queue and needs no app.
 
 ### Search as a pair
 
+Outside a room, the host checks `YG_MATCH_PAIR_ID` and calls
+`yg_online_pair_id(char out_hex[33])` when the player presses Find. Poll while it
+returns 0. On 1, share the returned 32 lowercase hex digits with the friend.
+On -1, stop and tell the player that searching with a friend is unavailable.
+The library asks `GET /api/omc/pair-id` once and waits at most eight seconds.
+The server starts the 180-second window when it makes the ID. Use a fresh ID
+for every search. A room handoff already provides its own ID in `status().pair`.
+
 With version 4 group play enabled, call `yg_online_pair_key(char out_hex[65])` before a
-guest 2v2 search in `omc-1:pplus-2v2`. Check `YG_MATCH_PAIR` first. A return of 0 means
+2v2 search in `omc-1:pplus-2v2`. Check `YG_MATCH_PAIR` first. A return of 0 means
 stop. An older library could otherwise ignore the partner and queue alone. Exchange the
-two public keys, then each player calls `find("queue", ...)` with `"mode":"2v2"`, `"guest":true`
+two public keys, then each player calls `find("queue", ...)` with `"mode":"2v2"`
 and `"pair":{"id":"<same 32 lowercase hex digits>","partner":"<their 64 hex digits>"}`.
+Choose the account explicitly with `"guest":true` or `"guest":false`.
 The reservation is consumed once or discarded at cancel. The library signs the pair with
 that session and checks the site's pair id before joining. Exchange fresh keys for the next search.
 
@@ -302,10 +351,34 @@ m->find("room", "{\"guest\":true,\"room\":\"YKFB\"}");
 Direct uses one to four letters, # and 1–9999, at most eight characters in all. The host
 supplies its own four-letter room_code. Read room_code to share and room to rejoin
 from status(). A waiting response gives phase "waiting" and retries with a new nonce
-every five seconds or after a longer server wait.
+every five seconds or after a longer server wait. If the other Direct seat never fills
+and the server requests a new search, the library retries with a fresh key after about
+1.5, 3, then 5 seconds with a small random delay, respecting longer server waits.
 Cancel stops retries and leaves any open room. The waiting limit is ten minutes for Direct
 and thirty minutes for rooms. The site must acknowledge the requested search before a socket
 opens. The peer-to-peer transport flag alone never acknowledges a Direct search.
+
+### Four-player room commands
+
+Set `"room_lobby":true` on Find for a private 2v2 or free-for-all room.
+Read `status().lobby` for the current revision, host, self and participants.
+A participant with `away:true` still holds that port while reconnecting.
+Call `yg_online_room_command(command, revision, team, id)` with that revision.
+
+| Command | Team | ID | Who can use it |
+|---|---|---|---|
+| `"start"` | 0 | NULL | Host, once per game in either mode |
+| `"kick"` | 0 | Participant ID | Host in either mode |
+| `"team"` | 0 or 1 | NULL for self, participant ID for another player | Anyone for self, host for others in 2v2 |
+| `"find-pair"` | 0 | NULL | Host with one teammate and two open seats in 2v2 |
+
+A full lobby waits for the host to call `yg_online_room_command("start", revision, 0, NULL)`.
+After a verdict, wait for a new lobby revision and start again on the same Find.
+A return of 1 means queued locally. Check `status().room_error` for refusals even
+after a 1. A refused start keeps the room open. Use the host's seat for `host_only`,
+refresh the revision for `stale_revision`, wait for four connected players for
+`room_not_full`, and check for two players per team for `unbalanced_teams`.
+Check game compatibility for `update_required`. An offer is already pending for `starting`.
 
 ### Join a friend by code without an account
 
@@ -337,6 +410,7 @@ home listing. A missing or rejected name appears as “Game Title player” or �
 | `room_closed` | The host left or closed the room before the match. |
 | `replaced` | The same guest seat was opened in another copy of the game. |
 | `unsupported` | The site returned a search answer. The library opens no socket. |
+| `clock` | Signed in, and this computer's clock is hours off. The text asks the player to check it. |
 
 Other guest search refusals carry the site's words and code too. During a restart the library
 retries a 503 `busy` up to five times, normally three seconds apart. If `retry_after` would
@@ -374,7 +448,9 @@ A search keeps the account it started with through retries and reconnects. A sig
 search. While it runs, `status()` has `"identity"`: `app`, `library` or `guest`.
 
 If the app says the player is signed in but can't carry the game yet, the search waits up to the same eight seconds, then
-fails with code `app_not_ready`. It never turns a signed-in player into a guest by itself: a guest seat doesn't follow
+asks the site once why, and fails. An old copy gets one of the three codes under
+[This version is out of date](#this-version-is-out-of-date), anything else `app_not_ready`.
+It never turns a signed-in player into a guest by itself: a guest seat doesn't follow
 the player's own settings, such as who may watch. A game that offers guest play instead says so and searches again with
 `"guest":true`. A game the YouGame app started always plays through the app.
 
@@ -427,6 +503,20 @@ or `signedOut`) or a library reason (`unreachable`, `app_closed`, `bad_options`,
 seconds (1–86400): search again no sooner. Show the words in `error` to the player.
 `status()` stays current even when `next()` has nothing new. After `YG_MATCH_FAILED` the code
 remains available until the next `find()`.
+
+#### This version is out of date
+
+Show this line, with the address of the game's own YouGame page:
+
+> This version is out of date. Get the new one at \<the game's YouGame page>.
+
+- **The search failed with `update_required`, `old_build` or `build_replaced`.** This copy can't play online. End the
+  search, show the line and go back to the menu. Don't search again by yourself: the answer stays the same until the
+  player has the new version. Codes that start with `app_` are about the YouGame app, not about your game.
+- **`status()` has `"newer_version":true`.** A newer version is out and this copy still plays. Show the line once per
+  start and let the player go on. Never end or hold back a search for it. The field can arrive during a search or a
+  match and doesn't count as a change for `next()`, so read `status()` while you show the menu or the search. It is
+  absent when this copy is current or the site didn't answer. Guests get it too.
 
 Call `link` before `take_match`; the ticket stays pending until the link has been handed over.
 
@@ -710,8 +800,9 @@ behavior sanitizers. They cover both copies, fake app and standalone answers, th
 the C entry/loader (including an absent library), and receipt bytes. These are library checks, not
 a real two-machine game/app playthrough.
 
-For the Windows offline suites, run these commands from the library directory with MSVC and
-the pinned libjuice sources available to CMake.
+Run these commands from the library directory with the pinned libjuice sources available to CMake.
+On Windows they run the offline suites with MSVC. On Linux they load the CMake-built shared library
+and check every entry point the public header looks up.
 
 ```text
 cmake -S . -B build -DYGONLINE_OFFLINE_TESTS=ON

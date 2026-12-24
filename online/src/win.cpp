@@ -833,7 +833,16 @@ public:
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, state))) return {};
     return openReplayJournal((std::filesystem::path(state) / L"yougame-online").u8string(), key);
   }
-  std::string programSha256() override {
+  void hashProgram(std::function<void(std::string)> done) override {
+    auto dispatch = dispatch_;
+    std::thread([dispatch, done = std::move(done)]() mutable {
+      std::string sha;
+      quiet([&] { sha = programHash(); });
+      dispatch->post([done = std::move(done), sha = std::move(sha)]() mutable { done(std::move(sha)); });
+    }).detach();
+  }
+  std::string programSha256() override { return programHash(); }
+  static std::string programHash() {
     std::wstring path(512, L'\0');
     for (;;) {
       const DWORD count = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
@@ -922,6 +931,41 @@ public:
   void log(const std::string& text) override {
     quiet([&] {
       dispatch_->post([callback = log_, text] { if (callback) callback(text); });
+    });
+  }
+  bool gameInFront() const override {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+  }
+  void bringToFront() override {
+    quiet([&] {
+      // This process's largest visible top-level window that no other window owns: the game's, not a dialog.
+      // A window the app has taken inside its own is no longer top-level, so then there is none.
+      struct Find { DWORD pid; HWND best; LONGLONG area; } find{GetCurrentProcessId(), nullptr, 0};
+      EnumWindows([](HWND w, LPARAM p) -> BOOL {
+        auto& f = *reinterpret_cast<Find*>(p);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        RECT r{};
+        if (pid != f.pid || !IsWindowVisible(w) || GetWindow(w, GW_OWNER) ||
+            (GetWindowLongPtrW(w, GWL_STYLE) & WS_CHILD) ||
+            (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) || !GetWindowRect(w, &r)) return TRUE;
+        const LONGLONG area = static_cast<LONGLONG>(r.right - r.left) * (r.bottom - r.top);
+        if (area > f.area) { f.area = area; f.best = w; }
+        return TRUE;
+      }, reinterpret_cast<LPARAM>(&find));
+      if (!find.best) return;
+      if (gameInFront()) return;
+      if (IsIconic(find.best)) ShowWindowAsync(find.best, SW_RESTORE);
+      if (SetForegroundWindow(find.best)) {
+        log("window: brought to the front for the match");
+        return;
+      }
+      // Windows keeps the player's current window in front: flash the game's taskbar button until they open it.
+      FLASHWINFO flash{sizeof flash, find.best, FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0};
+      FlashWindowEx(&flash);
+      log("window: behind another, taskbar button flashing");
     });
   }
 private:

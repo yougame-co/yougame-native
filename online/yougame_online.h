@@ -49,6 +49,9 @@
  * and deletes them (data dir: "omc_data_dir" in yougame-native.json, else $OMC_DATA_DIR). */
 /* find()'s modes. Anything else fails at once (FAILED, and the log names the mode), with no sign-in.
  *   QUEUE  "{}" (or {"mode":"ranked"|"unranked","ranked":true|false}): matchmaking;
+ *          While waiting, status().other_version counts players on other versions when reported.
+ *          The field is absent for zero or when the search ends.
+ *          status().newer_version is true once a newer version of this copy is out. Show it once, play on.
  *          {"ask_sign_in":false} returns signed-out failures without opening a browser.
  *          {"guest":true} (or "guest": true in yougame-native.json): a guest search of the shared pool, no YouGame
  *          account and no sign-in: POST /api/omc/queue signed by the search's session key, then the same queue,
@@ -62,7 +65,9 @@
  *   "direct" is the friend's typed code and "connect_code" is the player's own.
  *   Show room codes to the player. Never write them to a log.
  *   Never pass these options to the open queue. A waiting search retries until
- *   cancelled or timed out. status() gives "room_code" to share and "room" to rejoin. */
+ *   cancelled or timed out. status() gives "room_code" to share and "room" to rejoin.
+ *   "code_shared":true means another host has the same code. A "room_mode" error
+ *   can include "room_mode":"2v2" or "ffa". Retry once with that mode and pool. */
 #define YG_MATCH_GUEST_DIRECT 1
 #define YG_MATCH_MODE_DIRECT "direct"
 #define YG_MATCH_MODE_CREATE_ROOM "create_room"
@@ -88,6 +93,16 @@ typedef struct yg_match_event {
 } yg_match_event;
 
 #define YG_MATCH_SETS 1
+/* Cup uses the version 5 set calls. Pass the player's own 6-to-12-letter code
+ * to find("queue", ...) with mode "cup", pool "omc-0:pplus-cup", field "cup".
+ * Never log the code. While waiting, status().cup has match, bestOf (3 or 5),
+ * opponent and until (Unix ms). After go, read status().set as usual and
+ * status().cup for match, names, games (winning slots so far, in order)
+ * and, when known, live (the feed URL) and now (YouGame's Unix ms at pairing).
+ * Slot 0 hosts. On a drop search again with the same code. Include the
+ * resumed games in set_report. Only call set_abort for a deliberate leave.
+ * set_result.status is pending, confirmed or organizer. */
+#define YG_MATCH_CUP 1
 typedef struct yg_match_api {
   void (*find)(const char *mode, const char *target_json);
   void (*cancel)(void);
@@ -224,7 +239,46 @@ static inline void *yg_online_symbol(const char *name) {
 #endif
   { void *symbol = NULL; memcpy(&symbol, &entry, sizeof symbol); return symbol; }
 }
-/* Reserve the session public key for the next guest 2v2 queue search.
+/* Guest group rooms: opt in with "room_lobby":true on Find. Before take_omc1,
+ * status().lobby has revision, host, self and participants (id, port, team,
+ * name, ready, away, own_mm). Free-for-all shows teams 0..3 here only. Its signed
+ * roster uses 255 on every port. The host starts each game, including a
+ * rematch on the next revision, with yg_online_room_command("start", revision, 0, NULL).
+ * All four players must be present and compatible, with two per team in 2v2.
+ * Start refusals include host_only, stale_revision, room_not_full,
+ * unbalanced_teams, update_required and starting. The room stays open.
+ * The host can "kick" by id in either mode. In 2v2 use "team" (0 or 1, id
+ * optional) or "find-pair" (host only). Use the current revision, 0 for an unused team,
+ * NULL for an unused id. 1 = queued locally, 0 = invalid or unavailable.
+ * See status().room_error for refusals, status().pair for {id,partner}.
+ * A refused short join with code "room_mode" includes status().room_mode
+ * ("2v2" or "ffa"). Retry once with the matching four-player pool. */
+#define YG_MATCH_ROOM_LOBBY 1
+static inline int yg_online_room_command(const char *command, int64_t revision, int team, const char *id) {
+  typedef int (*room_fn)(const char *, int64_t, int, const char *);
+  room_fn call;
+  void *entry = yg_online_symbol("yougame_online_room_command");
+  if (!entry) return 0;
+  memcpy(&call, &entry, sizeof call);
+  return call(command, revision, team, id);
+}
+/* For two friends outside a room, only the host calls this on pressing Find.
+ * Poll until 1 (share the 32 lowercase hex digits with the other player)
+ * or -1 (unavailable, including an older library). 0 means pending.
+ * The ID is consumed on success. Each new search needs a fresh one. */
+#define YG_MATCH_PAIR_ID 1
+static inline int yg_online_pair_id(char out_hex[33]) {
+  typedef int (*pair_id_fn)(char *);
+  pair_id_fn get_id;
+  void *entry;
+  if (!out_hex) return -1;
+  out_hex[0] = 0;
+  entry = yg_online_symbol("yougame_online_pair_id");
+  if (!entry) return -1;
+  memcpy(&get_id, &entry, sizeof get_id);
+  return get_id(out_hex);
+}
+/* Reserve the session public key for the next guest or signed-in 2v2 queue search.
  * Share only these 64 lowercase hex digits and use {"pair":{"id":...,"partner":...}}
  * in that Find. Cancel or another Find invalidates the reservation. If the
  * library is old, missing or unable to reserve a key, return 0 and do not search. */

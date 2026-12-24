@@ -284,13 +284,36 @@ int main() {
       host.line("yg " + bad);
       CHECK(has("\"code\":\"badRequest\"") && site.asked.size() == asks);
     }
+    const auto casual = Object().num("id", 33).str("type", "mpTicket").num("players", 4)
+        .str("mode", "2v2").str("queue", "casual").flag("ranked", false).num("omc_link", 1).num("local_players", 1)
+        .str("omc_fingerprint", tag).str("omc_session", session).str("omc_player", player)
+        .raw("lobby", lobby.text());
+    said.clear();
+    host.line("yg " + Object(casual).str("room", "abcdef").text());
+    CHECK(has("\"code\":\"badRequest\"") && site.asked.size() == asks);
+    auto wrong = casual.text();
+    wrong.replace(wrong.find(player), player.size(), std::string(63, 'b'));
+    said.clear();
+    host.line("yg " + wrong);
+    CHECK(has("\"code\":\"badRequest\"") && site.asked.size() == asks);
     // Only the site knows the listing's open engines. Preserve its refusal, with no second search.
     const auto accepted = site.replies["/api/multiplayer/ticket"];
     site.replies["/api/multiplayer/ticket"] = reply(400, R"({"code":"bad_omc1","error":"No single game version matches this invite."})");
     said.clear();
     host.line("yg " + invite);
     CHECK(has("No single game version matches this invite.") && site.asked.size() == asks + 1);
+    said.clear();
     site.replies["/api/multiplayer/ticket"] = accepted;
+    host.line("yg " + casual.text());
+    CHECK(has("\"code\":\"search_unavailable\""));
+    site.replies["/api/multiplayer/ticket"] = reply(200, R"({"mode":"2v2","ticket":"fixture","queue":"casual","player":{"id":"alice"}})");
+    said.clear();
+    host.line("yg " + casual.text());
+    CHECK(has("\"mode\":\"2v2\"") && has("\"ok\":true"));
+    site.replies["/api/multiplayer/ticket"] = accepted;
+    const auto team = json::parse(site.asked.back().body);
+    CHECK(team && team->integer("omc_link", 1, 1) && team->str("queue") == "casual" && team->str("omc_player") == player && !team->get("room"));
+    CHECK(!team->get("omc_seats") && !team->get("omc_major") && !team->get("omc_minor") && !team->get("party"));
     host.line(TICKET);
     // For the pool's build-pair record: this program's hash always, the game's omc HELLO name when the find gave one.
     CHECK(site.asked.back().body.find(R"("copy_sha256":")" + std::string(64, 'a') + "\"") != std::string::npos);
