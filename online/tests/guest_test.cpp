@@ -312,6 +312,114 @@ void couchClock() {
   cb.done(cb.ctx);
   std::puts("guest: clock retry through OMC1 acceptance and launch ok");
 }
+// Fixed public test keys.
+std::string publicBytes(const std::string& hex) {
+  std::string out;
+  for (size_t i=0;i<hex.size();i+=2) out+=char(std::stoi(hex.substr(i,2),nullptr,16));
+  return out;
+}
+const std::string vectorId="00112233445566778899aabbccddeeff";
+const std::string publicA="d2fc2ff87b6d9866d3a7c7d96e34c6c25939b0d7efbaa1049a970a1707d2b471";
+const std::string publicB="f86e006d539fd0382802d516dcd34f585d2a13116aae2178772a90d2fc3a01d6";
+void expiredSearch() {
+  for (bool withFrame:{false,true}) {
+    Copy c;c.find(R"({"guest":true,"own_mm":"examplegame"})");
+    auto first=c.site.wires.at(0);
+    if (withFrame) first->message(R"({"t":"search-error","code":"search_expired"})");
+    first->on.close(4004,"search_expired",false);c.loop.pump();
+    CHECK(c.phase()=="queue" && !c.failed() && !c.status().flag("queued").value_or(true));
+    c.site.socket="wss://rooms-staging.yougame.co/match?ticket="+guestTicket(",\"attempt\":2")+"&accept=1";
+    c.pass(4999);CHECK(c.site.posts()==1);c.pass(1);
+    CHECK(c.site.posts()==2 && c.site.wires.size()==2 && c.site.wires.back()->url==c.site.socket);
+    const auto& a=c.site.post(0);const auto& b=c.site.post(1);
+    CHECK(header(a.headers,"omc-nonce")!=header(b.headers,"omc-nonce"));
+    CHECK(checkSigned(a.headers,a.url,a.body)==checkSigned(b.headers,b.url,b.body));
+    CHECK(str(value(b.body),"own_mm")=="examplegame" && !value(b.body).get("party"));
+    auto q=c.site.wires.back();
+    q->message(Object().str("type","proposal").str("id",vectorId).text());c.loop.pump();
+    q->message(Object().str("type","go").str("proposal",vectorId).str("room","abcdef").num("slot",0).text());c.loop.pump();
+    CHECK(c.phase()=="room" && c.site.wires.size()==3);
+  }
+  Copy c;c.find();
+  c.site.wires.at(0)->message(R"({"t":"search-error","code":"search_unavailable"})");c.pass(60000);
+  CHECK(c.failed() && c.site.posts()==1);
+}
+void pairedQueue() {
+  const auto first=omcPairBytes(vectorId,publicB), second=omcPairBytes(vectorId,publicA);
+  CHECK(first==R"(["omc pair1","00112233445566778899aabbccddeeff","f86e006d539fd0382802d516dcd34f585d2a13116aae2178772a90d2fc3a01d6"])");
+  CHECK(second==R"(["omc pair1","00112233445566778899aabbccddeeff","d2fc2ff87b6d9866d3a7c7d96e34c6c25939b0d7efbaa1049a970a1707d2b471"])");
+  CHECK(verifies(omcDecodeBase64("hhV+XddoR2vlzc+ijQ2LuAAJJT66iXtAL4GHSHlyAa3nd/wjFLTlcShTtvyQ3RXaiT4+iaufg0OypvbCGPmqDw=="),publicBytes(publicA),first));
+  CHECK(verifies(omcDecodeBase64("qLrFPJEbbqTbdfEAqali8fyWgK2f5/7fREQfdgekM6saUToHUZq51uQjBB61WsMpgn9CXeZjoNO89l5/Hpg2CQ=="),publicBytes(publicB),second));
+  const auto search=[](Copy& c,const std::string& id,const std::string& partner) {
+    MatchConfig config;
+    config.slug="game";config.profile="toy@0";config.fingerprint=std::string(64,'a');config.staging=true;
+    config.issuerName="pool.example";config.issuerKey=std::string(32,'x');
+    config.modes={{"2v2","omc-1:pplus-2v2",4,4,1}};
+    auto target=Object().flag("guest",true).str("mode","2v2")
+      .raw("pair",Object().str("id",id).str("partner",partner).text()).text();
+    const auto request=c.match->resetSnapshot(true,true);
+    c.match->find("queue",target,MatchConfig::read(target,config),request);
+    c.pass(1);
+  };
+  for (const std::string scenario:{"ok","missing","wrong","mode","cancel","other","self","id","partner","none"}) {
+    Copy c;char key[65]={},again[65]={};
+    if (scenario!="none") {
+      CHECK(c.match->pairKey(key) && std::strlen(key)==64 && std::strspn(key,"0123456789abcdef")==64);
+      CHECK(c.match->pairKey(again) && !std::strcmp(key,again) && c.site.posts()==0);
+    }
+    if (scenario=="cancel") { c.match->resetSnapshot();c.match->leave(true); }
+    if (scenario=="other") c.match->resetSnapshot(true,false);
+    auto response=Object().str("socket",c.site.socket).str("mode",scenario=="mode"?"unranked":"2v2");
+    if (scenario!="missing") response.str("pair",scenario=="wrong"?std::string(32,'f'):vectorId);
+    c.site.queueReplies.push_back({200,response.text()});
+    search(c,scenario=="id"?"bad":vectorId,scenario=="self"?key:scenario=="partner"?"bad":publicB);
+    if (scenario=="ok" || scenario=="missing" || scenario=="wrong" || scenario=="mode") {
+      CHECK(c.site.posts()==1);
+      const auto& r=c.site.post(0);const auto session=checkSigned(r.headers,r.url,r.body);
+      const auto body=value(r.body);const auto* part=body.get("omc_pair");
+      CHECK(part && part->object.size()==3 && str(*part,"id")==vectorId && str(*part,"partner")==publicB);
+      CHECK(hexOf(session)==key && verifies(omcDecodeBase64(str(*part,"sig")),session,first));
+      CHECK(!body.get("omc_seed") && !body.get("pair") && !body.get("room"));
+      if (scenario=="ok") {
+        CHECK(c.phase()=="queue" && c.site.wires.size()==1);
+        c.match->resetSnapshot();c.match->leave(true);c.loop.pump();
+        search(c,vectorId,publicB);CHECK(c.failed() && c.site.posts()==1);
+      } else CHECK(c.failed() && c.site.wires.empty() && !c.askedType("netOpen"));
+    } else CHECK(c.failed() && !c.site.posts() && c.site.wires.empty());
+    CHECK(c.match->pairKey(again) && std::strcmp(key,again));
+    c.quiet();
+  }
+  std::puts("guest: pair vectors, search key lifetime, signed partner and response echo ok");
+}
+void ranked() {
+  const auto first=omcSetBytes(vectorId,"[0,1,0]"), second=omcSetBytes(vectorId,"[1,0,1]");
+  CHECK(first==R"(["omc set1","00112233445566778899aabbccddeeff",[0,1,0]])");
+  CHECK(second==R"(["omc set1","00112233445566778899aabbccddeeff",[1,0,1]])");
+  CHECK(verifies(omcDecodeBase64("hi85zsppKjXfm7ybxrBrUVQhjv+/NxJRmzsO7MsjhMMGaXUbWUpfdDETzHezyPQvyc3bgTnqHN8YIHGodfOiDg=="),publicBytes(publicA),first));
+  CHECK(verifies(omcDecodeBase64("dYgxAH6TpHuBZfYgvMiV0gcn8fBND8ytSAh1fac6cg23oHtiEyukagD6GtiCVmBUDxpgzXM3KDSYwKlFyyzmAg=="),publicBytes(publicB),second));
+  for (const std::string mode:{"unranked","bo3",""}) {
+    Copy c;
+    auto response=Object().str("socket",c.site.socket).str("mode",mode);
+    if (mode!="bo3") response.flag("bo3",true);
+    c.site.queueReplies.push_back({200,response.text()});
+    c.find(R"({"guest":true,"mode":"bo3","pool":"omc-0:pplus-bo3"})");
+    CHECK(c.failed() && c.site.wires.empty() && !c.askedType("netOpen"));
+    CHECK(str(c.status(),"error")=="Ranked isn't available right now");
+  }
+  for (const auto& id:std::vector<std::string>{"","bad id",std::string(65,'a')}) {
+    Copy c;
+    c.site.queueReplies.push_back({200,Object().str("socket",c.site.socket).str("mode","bo3").flag("bo3",true).text()});
+    c.find(R"({"guest":true,"mode":"bo3","pool":"omc-0:pplus-bo3"})");
+    CHECK(c.site.wires.size()==1);
+    const auto q=c.site.wires[0];
+    q->message(Object().str("type","proposal").str("id",vectorId).text());c.loop.pump();
+    auto go=Object().str("type","go").str("proposal",vectorId).str("room","abcdef").num("slot",0);
+    if (!id.empty()) go.str("ticket","renewed.fixture").raw("set",Object().str("id",id).num("bestOf",3).num("winsRequired",2).num("expires",1800005400000LL).text());
+    q->message(go.text());c.pass(1);
+    CHECK(c.failed() && !q->open && c.site.wires.size()==1 && !c.status().get("set"));
+  }
+  std::puts("guest: ranked server vectors, mode, bo3 and set gates ok");
+}
 void flow() {
   Copy c;c.find(R"({"guest":true,"own_mm":"bo-mm","omc_engine_release":"0.9.47-RC"})");
   CHECK(c.askedType("omcQueue") && !c.askedType("mpTicket"));
@@ -697,6 +805,127 @@ void drop(Copy& c) {
   w->open=false;
   w->on.close(1006,"lost",true);
   c.loop.pump();
+}
+void guestCodes() {
+  const char* direct=R"({"guest":true,"direct":"name#123","connect_code":"ME#1"})";
+  const char* create=R"({"guest":true,"room_code":"KFQB"})";
+  const char* join=R"({"guest":true,"room":"ykfb"})";
+  const auto opened=[](const std::string& fields) {
+    auto answer=roomReply(roomSocket(1));
+    answer.body.pop_back(); answer.body+=","+fields+"}";
+    return answer;
+  };
+  for (const auto* field:{"direct","connect_code","create_room","room_code","pair"}) {
+    Copy c;c.find(Object().flag("guest",true).raw(field,"null").text().c_str());
+    CHECK(c.failed() && str(c.status(),"code")=="bad_options" && !c.site.posts() && c.site.wires.empty());
+  }
+  {
+    Copy c;c.find(R"({"guest":true,"unknown_legacy_option":true})");
+    CHECK(c.site.posts()==1 && c.site.wires.size()==1 && c.phase()=="queue");
+  }
+  for (const auto& [mode,target]:std::vector<std::pair<std::string,std::string>>{
+      {"direct",R"({"guest":true,"direct":"A#1"})"},{"direct",R"({"direct":"A#1","connect_code":"B#2"})"},
+      {"direct",R"({"guest":true,"direct":"A#1","connect_code":"B#2","room":"YKFB"})"},
+      {"direct",R"({"guest":true,"direct":"A#1","connect_code":"B#2","room_code":"KFQB"})"},
+      {"create_room",R"({"guest":true})"},{"create_room",R"({"guest":true,"room_code":"YKFB"})"},{"create_room",R"({"guest":true,"room":"abc123"})"},
+      {"create_room",R"({"guest":true,"room_code":"KFQ1"})"},{"create_room",R"({"guest":true,"pair":{}})"},
+      {"room",R"({"guest":true,"room":"YKFB","create_room":true})"},{"room",R"({"guest":true,"room":"YKFB","direct":"A#1"})"}}) {
+    Copy c;c.match->find(mode,target);c.pass(1);
+    CHECK(c.failed() && c.site.posts()==0 && c.site.wires.empty());
+  }
+  for (const auto* code:{"A#0","ABC#012","ABCD#1234","A#10000","1#1","A1","A#1#","ME#1"}) {
+    Copy c;c.match->find("direct",Object().flag("guest",true).str("direct",code).str("connect_code","ME#1").text());
+    c.pass(1);CHECK(c.failed() && !c.site.posts() && str(c.status(),"code")==(!std::strcmp(code,"ME#1")?"own_code":"bad_code"));
+  }
+  for (const auto& [mode,target]:std::vector<std::pair<std::string,std::string>>{
+      {"direct",direct},{"create_room",create},{"room",join}}) {
+    for (int status:{200,202}) {
+      Copy c;
+      auto old=Object().str("socket",c.site.socket).flag("direct",true).str("code","waiting");
+      c.site.queueReplies.push_back({status,old.text()});
+      c.match->find(mode,target);c.pass(1);
+      CHECK(c.failed() && str(c.status(),"code")=="unsupported" && c.site.wires.empty() && !c.askedType("netOpen"));
+    }
+    Copy c;
+    c.site.queueReplies.push_back(opened(R"("direct":true,"room_code":"ZZZZ","create_room":true)"));
+    c.match->find(mode,target);c.pass(1);
+    CHECK(c.failed() && c.site.wires.empty()); // a wrong code or the transport flag alone
+  }
+  {
+    Copy c;
+    c.site.queueReplies.push_back({202,R"({"direct_code":true,"code":"waiting"})",8});
+    c.site.queueReplies.push_back({202,R"({"direct_code":true,"code":"waiting","retry_after":0})"});
+    c.site.queueReplies.push_back(opened(R"("direct_code":true,"direct":false)"));
+    c.match->find("direct",direct);c.loop.pump();
+    CHECK(c.phase()=="waiting" && !c.status().get("error") && !c.status().flag("queued").value_or(true));
+    c.pass(7999);CHECK(c.site.posts()==1);c.pass(1);CHECK(c.site.posts()==2 && c.phase()=="waiting");
+    c.pass(4999);CHECK(c.site.posts()==2 && c.site.wires.empty());c.pass(1);
+    CHECK(c.site.posts()==3 && c.phase()=="room" && str(c.status(),"room")=="abc123");
+    std::set<std::string> nonces;
+    for(int i=0;i<3;++i) {
+      const auto& r=c.site.post(i);
+      checkSigned(r.headers,r.url,r.body);
+      const auto body=value(r.body);
+      CHECK(str(body,"direct")=="NAME#123" && str(body,"connect_code")=="ME#1");
+      CHECK(!body.get("room") && !body.get("create_room") && !body.get("room_code"));
+      CHECK(nonces.insert(header(r.headers,"omc-nonce")).second);
+    }
+    CHECK(c.site.wires.size()==1 && c.site.wires[0]->url==roomSocket(1));
+    drop(c);c.pass(1);
+    const auto next=value(c.site.post(3).body);
+    CHECK(str(next,"room")=="abc123" && !next.get("direct") && !next.get("connect_code"));
+    CHECK(c.site.wires.back()->url==roomSocket(4));
+    for (const auto& log:c.site.logs) CHECK(log.find("NAME#123")==std::string::npos && log.find("ME#1")==std::string::npos);
+    c.quiet();
+  }
+  for (bool limited:{false,true}) {
+    Copy c;
+    c.site.queueReplies.push_back({202,limited?R"({"direct_code":true,"code":"waiting"})":
+                                              R"({"room_code":"YKFB","room":"abc123","code":"waiting"})"});
+    if (limited) c.site.queueReplies.push_back({429,R"({"code":"rate_limited","retry_after":8})"});
+    else c.site.queueReplies.push_back({0,""}); // HTTP timeout
+    c.site.queueReplies.push_back(opened(limited?R"("direct_code":true)":R"("room_code":"YKFB")"));
+    c.match->find(limited?"direct":"room",limited?direct:join);c.loop.pump();
+    c.pass(5000);CHECK(c.phase()=="waiting" && !c.status().get("error") && c.site.posts()==2);
+    c.pass(limited?7999:4999);CHECK(c.site.posts()==2 && c.site.wires.empty());
+    c.pass(1);CHECK(c.site.posts()==3 && c.phase()=="room" && c.site.wires.size()==1);
+  }
+  for (const auto& action:{"cancel","expire","room"}) {
+    Copy c;const bool room=!std::strcmp(action,"room");
+    c.site.queueReplies.push_back({202,room?R"({"code":"waiting","room_code":"YKFB","room":"abc123"})":
+                                              R"({"code":"waiting","direct_code":true})",3600});
+    c.match->find(room?"room":"direct",room?join:direct);c.loop.pump();CHECK(c.phase()=="waiting");
+    if (!std::strcmp(action,"cancel")) { c.match->leave(true);c.pass(3600000);CHECK(!c.failed() && c.phase()=="idle"); }
+    else {
+      c.pass((room?30:10)*60000-1);CHECK(c.phase()=="waiting");
+      c.pass(1);CHECK(c.failed() && str(c.status(),"code")=="timeout");
+    }
+    CHECK(c.site.posts()==1 && c.site.wires.empty());
+  }
+  for (bool joining:{false,true}) {
+    Copy c;
+    const std::string alias=joining?"YKFB":"KFQB";
+    c.site.queueReplies.push_back(opened((joining?"":std::string("\"create_room\":true,"))+"\"room_code\":\""+alias+"\""));
+    c.match->find(joining?"room":"create_room",joining?join:create);c.loop.pump();
+    CHECK(c.phase()=="room" && str(c.status(),"room")=="abc123" && str(c.status(),"room_code")==alias);
+    const auto& r=c.site.post(0); checkSigned(r.headers,r.url,r.body);
+    const auto body=value(r.body);
+    CHECK((body.flag("create_room")==true)==!joining && str(body,"room_code")==(!joining?alias:""));
+    CHECK(str(body,"room")==(joining?alias:"") && !body.get("direct") && !body.get("connect_code"));
+    auto w=c.site.wires.at(0);CHECK(w->url==roomSocket(1));c.match->leave(true);c.loop.pump();
+    CHECK(!w->open && !c.status().get("room_code") && !c.status().get("room") && c.phase()=="idle");
+    for(const auto& line:c.site.logs) CHECK(line.find(alias)==std::string::npos && line.find("abc123")==std::string::npos);
+  }
+  {
+    Copy c;c.site.queueReplies.push_back({404,R"({"code":"no_room","error":"This room isn't available."})"});
+    c.join(join);CHECK(str(c.status(),"error")=="Room not found.");
+  }
+  {
+    Copy c;c.site.queueReplies.push_back({200,Object().str("socket",c.site.socket).flag("direct_code",true).str("room","abc123").text()});
+    c.match->find("direct",R"({"guest":true,"direct":"ABC#9999","connect_code":"ME#1"})");c.pass(1);
+    CHECK(c.site.posts()==1 && c.failed() && !c.askedType("netOpen"));
+  }
+  std::puts("guest: private codes, echoes, retries, rejoin, expiry and cancellation ok");
 }
 void checkRoomRequests(const Copy& c) {
   std::set<std::string> nonces;
@@ -1158,6 +1387,10 @@ void hostOnly() {
 }
 }  // namespace
 int main() {
+  ranked();
+  expiredSearch();
+  pairedQueue();
+  guestCodes();
   roomPlay();
   roomRematch();
   roomEnds();

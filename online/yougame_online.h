@@ -54,7 +54,18 @@
  *          account and no sign-in: POST /api/omc/queue signed by the search's session key, then the same queue,
  *          proposal, accept and go. Needs omc_fingerprint; takes "channel" and "own_mm". A refusal is FAILED at once.
  *   FRIEND {"name":"Ada"}: both players name each other;  ROOM {"room":"abcdef"}: join that room;
- *   INVITE "{}": the app's friend picker (needs the YouGame app). */
+ *   INVITE "{}": the app's friend picker (needs the YouGame app).
+ *   Guest codes (check yg_online_guest_direct() before showing the button):
+ *     find("direct", {"guest":true,"direct":"NAME#123","connect_code":"ME#1"})
+ *     find("create_room", {"guest":true,"room_code":"KFQB"}) (the host's own code)
+ *     find("room", {"guest":true,"room":"YKFB"}) (or the long code to rejoin).
+ *   "direct" is the friend's typed code and "connect_code" is the player's own.
+ *   Show room codes to the player. Never write them to a log.
+ *   Never pass these options to the open queue. A waiting search retries until
+ *   cancelled or timed out. status() gives "room_code" to share and "room" to rejoin. */
+#define YG_MATCH_GUEST_DIRECT 1
+#define YG_MATCH_MODE_DIRECT "direct"
+#define YG_MATCH_MODE_CREATE_ROOM "create_room"
 #define YG_MATCH_MODE_QUEUE "queue"
 #define YG_MATCH_MODE_FRIEND "friend"
 #define YG_MATCH_MODE_ROOM "room"
@@ -70,12 +81,13 @@
 enum { YG_MATCH_NOTHING = 0, YG_MATCH_STATUS = 1, YG_MATCH_READY = 2, YG_MATCH_FAILED = 3 };
 typedef struct yg_match_event {
   int kind;
-  char phase[16];   /* idle, signing_in, queue, proposed, room, matched */
+  char phase[16];   /* idle, signing_in, queue, proposed, waiting, room, matched */
   char text[512];   /* UTF-8, NUL-terminated */
   size_t ticket_len;
   char ticket[8192]; /* YG_MATCH_READY: NAME=value lines, not NUL-terminated */
 } yg_match_event;
 
+#define YG_MATCH_SETS 1
 typedef struct yg_match_api {
   void (*find)(const char *mode, const char *target_json);
   void (*cancel)(void);
@@ -98,6 +110,14 @@ typedef struct yg_match_api {
    * minor is the group preflight minimum. libomc negotiates in HELLO. */
   int (*enable_omc1)(const char *issuer, const unsigned char *public_key, unsigned char max_minor);
   int (*take_omc1)(void *config, void *callbacks, unsigned char *minor);
+  /* Version 5. Both NULL with older libraries. status() adds "set" from go
+   * and "set_result" from Rooms. For a complete set, pass each game's
+   * winning slot (0 or 1) in order, before releasing the link. The report
+   * is copied and may be repeated unchanged. Abort only for a real leave.
+   * 1 = taken, sent now or when the room connection is back.
+   * 0 = invalid, wrong set, or the match room is gone for good. */
+  int (*set_report)(const char *id, const int *games, size_t count);
+  int (*set_abort)(const char *id);
 } yg_match_api;
 
 /* Joint pool v1. One handle per physical seat/search. Calls on the poll thread,
@@ -203,6 +223,31 @@ static inline void *yg_online_symbol(const char *name) {
   entry = dlsym(library, name);
 #endif
   { void *symbol = NULL; memcpy(&symbol, &entry, sizeof symbol); return symbol; }
+}
+/* Reserve the session public key for the next guest 2v2 queue search.
+ * Share only these 64 lowercase hex digits and use {"pair":{"id":...,"partner":...}}
+ * in that Find. Cancel or another Find invalidates the reservation. If the
+ * library is old, missing or unable to reserve a key, return 0 and do not search. */
+#define YG_MATCH_PAIR 1
+static inline int yg_online_pair_key(char out_hex[65]) {
+  typedef int (*pair_fn)(char *);
+  pair_fn key;
+  void *entry;
+  if (!out_hex) return 0;
+  out_hex[0] = 0;
+  entry = yg_online_symbol("yougame_online_pair_key");
+  if (!entry) return 0;
+  memcpy(&key, &entry, sizeof key);
+  return key(out_hex);
+}
+/* Local capability only. The site must also acknowledge the requested mode. */
+static inline int yg_online_guest_direct(void) {
+  typedef int (*direct_fn)(void);
+  direct_fn direct;
+  void *entry = yg_online_symbol("yougame_online_guest_direct");
+  if (!entry) return 0;
+  memcpy(&direct, &entry, sizeof direct);
+  return direct();
 }
 /* Optional C export for games linking the library directly. Returns 0 or 1 without
  * starting a session. A negative request inherits the native configuration. */
@@ -330,8 +375,13 @@ static inline const yg_match_api *yg_online_match(void) {
   static int ready;
   const yg_match_api *api;
   memcpy(&call, &entry, sizeof call);
-  api = call(4);
+  api = call(5);
   if (api) return api;
+  api = call(4);
+  if (api) {
+    yg_online_publish_prefix(&older, &ready, api, offsetof(yg_match_api, set_report));
+    return &older;
+  }
   api = call(3);
   if (api) {
     yg_online_publish_prefix(&older, &ready, api, offsetof(yg_match_api, enable_omc1));

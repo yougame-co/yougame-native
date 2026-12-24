@@ -52,7 +52,7 @@ c++ "${flags[@]}" -std=c++17 -Wall -Wextra -fPIC -fvisibility=hidden -I $N/src -
   "${shared[@]}" "$N/src/online.cpp" "$N/tests/api_platform.cpp" "${objects[@]}" -pthread "${dl[@]}" -o "$O/$library"
 cc "${flags[@]}" -std=c99 -Wall -Wextra -Werror -pedantic -I $N -I $N/.. "$N/tests/api_test.c" "${dl[@]}" -pthread -o "$O/api_test"
 c++ "${flags[@]}" -std=c++17 -Wall -Wextra -Werror -I $N -I $N/.. -x c++ -fsyntax-only "$N/tests/api_test.c"
-for version in 1 2 3; do
+for version in 1 2 3 4; do
   mkdir "$O/v$version"
   cp "$O/api_test" "$O/v$version/"
   cc "${flags[@]}" -std=c99 -Wall -Wextra -Werror -fPIC -I $N -I $N/.. -DLEGACY_VERSION=$version \

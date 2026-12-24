@@ -6,6 +6,7 @@
 #include <ctime>
 
 #include "omc_release.hpp"
+#include "omc_codes.hpp"
 #include "omc_sign.hpp"
 
 namespace ygonline {
@@ -1012,6 +1013,10 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
 // the answer's socket opens exactly as written with its upgrade signed by the same key (Rooms::guest). No account.
 struct Host::OmcAsk {
   std::string mode, channel, name, build, om, fingerprint, engineRelease, profile, pub, player, room;
+  std::string direct, ownCode, alias, pairId, partner;
+  bool create = false;
+  bool coded() const { return create || !direct.empty() || shortRoom(room); }
+  bool privateRoom() const { return coded() || !room.empty(); }
   V seat;  // {profile, session}: what PlayerKeys delegates
   std::vector<V> seats;
   int minor = 0;
@@ -1037,8 +1042,23 @@ void Host::omcQueue(const V& m, Answered done, std::shared_ptr<const OmcSession>
   ask->engineRelease = text(m, "omc_engine_release");
   ask->player = text(m, "player_name");
   ask->room = text(m, "room");
-  if (m.get("room") && !Rooms::validCode(ask->room))
-    return done(Answer::bad("bad_options", "Enter a room code of 6 to 12 letters or digits."));
+  ask->create = m.flag("create_room") == true;
+  ask->alias = text(m, "room_code");
+  ask->direct = text(m, "direct");
+  ask->ownCode = text(m, "connect_code");
+  const bool direct = m.get("direct") || m.get("connect_code");
+  if ((direct && (!connectCode(ask->direct) || !connectCode(ask->ownCode) || ask->direct == ask->ownCode)) ||
+      (m.get("create_room") && !ask->create) || (ask->create ? !externalRoom(ask->alias) : m.get("room_code") != nullptr) ||
+      (m.get("room") && !Rooms::validCode(ask->room) && !shortRoom(ask->room)) ||
+      int(direct) + int(ask->create) + int(m.get("room") != nullptr) > 1)
+    return done(Answer::bad("bad_options", "Choose one valid match code."));
+  if (const auto* pair = m.get("omc_pair")) {
+    ask->pairId = text(*pair, "id");
+    ask->partner = text(*pair, "partner");
+    if (ask->privateRoom() || ask->mode != "2v2" || ask->name != "omc-1:pplus-2v2" ||
+        !pairHex(ask->pairId, 32) || !pairHex(ask->partner, 64) || ask->partner == pubHex)
+      return done(Answer::bad("bad_options", "Choose a valid partner for a guest 2v2 search."));
+  }
   if (const auto* seats = m.get("omc_seats")) {
     if (seats->array.empty() || seats->array.size() > 8 || !m.integer("omc_major", 1, 1) || !m.integer("omc_minor", 0, 255))
       return done(Answer::bad("badRequest", "Invalid guest seats."));
@@ -1088,6 +1108,12 @@ void Host::omcSeat(std::shared_ptr<const OmcSession> session, std::shared_ptr<Om
   identity.str("session", omcBase64(pub)).raw("seats", "[" + rows + "]");
   Object body;
   body.str("game", slug_).raw("pool", pool.text()).raw("identities", "[" + identity.text() + "]");
+  if (!ask->pairId.empty()) {
+    const auto sig = session->sign(omcPairBytes(ask->pairId, ask->partner));
+    body.raw("omc_pair", Object().str("id", ask->pairId).str("partner", ask->partner).str("sig", omcBase64(sig)).text());
+  }
+  if (!ask->direct.empty()) body.str("direct", ask->direct).str("connect_code", ask->ownCode);
+  if (ask->create) body.flag("create_room", true).str("room_code", ask->alias);
   if (!ask->room.empty()) body.str("room", ask->room);
   if (!build.empty() && build.size() <= 256) body.str("build", build);
   // The game's own matchmaker (crossplay MATCHMAKER-PROTOCOL.md own_mm), signed into the ticket as `om`.
@@ -1120,23 +1146,51 @@ void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<Om
   r.headers = sign(r.url, body);
   http(r, [this, session, ask, again, done, clock, skew, sign](HttpReply reply) {
     const V v = parsed(reply.body);
-    if (reply.status == 200) {
+    const auto room = text(v, "room"), alias = text(v, "room_code");
+    if (reply.status == 200 || reply.status == 202) {
+      if (!ask->pairId.empty() && (text(v, "pair") != ask->pairId || text(v, "mode") != ask->mode))
+        return done(Answer::bad("unsupported", "Pair searches aren't available here yet."));
+      // "direct" is a transport flag. Only direct_code acknowledges the search.
+      if (!ask->direct.empty() && v.flag("direct_code") != true)
+        return done(Answer::bad("unsupported", "Direct matches aren't available here yet."));
+      if ((ask->create && (v.flag("create_room") != true || !shortRoom(alias) ||
+                           ask->alias != alias)) ||
+          (shortRoom(ask->room) && ask->room != alias))
+        return done(Answer::bad("unsupported", "Room codes aren't available here yet."));
+      if (reply.status == 202) {
+        if (!ask->coded() || text(v, "code") != "waiting" ||
+            (ask->direct.empty() && !Rooms::validCode(room)))
+          return done(Answer::bad("badAnswer", "This search is unavailable."));
+        int delay = reply.retryAfter;
+        for (const char* key : {"retryAfter", "retry_after"})
+          if (auto n = v.integer(key, 0, 86400)) delay = std::max(delay, int(*n));
+        auto waiting = Object().flag("waiting", true).num("retryAfter", std::clamp(delay, 5, 86400));
+        if (Rooms::validCode(room)) {
+          waiting.str("room", room);
+          if (shortRoom(alias)) waiting.str("room_code", alias);
+        }
+        return done(Answer::good(waiting.text()));
+      }
       const std::string socket = text(v, "socket");
-      if (!ask->room.empty()) {
+      if (ask->privateRoom()) {
         const std::string origin = site_ == "https://yougame.co" ? "wss://rooms.yougame.co" : "wss://rooms-staging.yougame.co";
-        if (text(v, "room").empty() || socket.rfind(origin + "/match?", 0) == 0)
+        if (room.empty() || socket.rfind(origin + "/match?", 0) == 0)
           return done(Answer::bad("unsupported", "This version of YouGame doesn't support joining rooms as a guest."));
-        if (text(v, "room") != ask->room || socket.rfind(origin + "/", 0) != 0)
+        if (!Rooms::validCode(room) || (!ask->coded() && room != ask->room) || socket.rfind(origin + "/", 0) != 0)
           return done(Answer::bad("badAnswer", "YouGame didn't answer with the requested room."));
       }
       const std::string ticket = rooms_.guest(socket, [sign, skew, clock](const std::string& url, std::optional<int64_t> server) {
         if (server) *skew = *server - clock();
         return sign(url, "");
-      }, ask->room);
+      }, ask->privateRoom() ? room : "");
       if (ticket.empty()) return done(Answer::bad("badAnswer", "YouGame's queue answered a socket this game can't open."));
       Object out;
       out.str("ticket", ticket).str("queue", text(v, "queue")).str("mode", text(v, "mode"));
-      if (!ask->room.empty()) out.str("room", ask->room);
+      if (v.flag("bo3") == true) out.flag("bo3", true);
+      if (ask->privateRoom()) {
+        out.str("room", room);
+        if (shortRoom(alias)) out.str("room_code", alias);
+      }
       if (!ask->seats.empty()) {
         V seats;
         seats.type = V::Type::Array;
@@ -1156,7 +1210,7 @@ void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<Om
         return omcSeat(session, ask, true, done);
       }
     Answer why = refusal(reply, v);
-    if (!ask->room.empty() && !text(v, "code").empty()) {
+    if (ask->privateRoom() && !text(v, "code").empty()) {
       why.code = text(v, "code");
       why.retryBusy = reply.status == 503 && why.code == "busy";
     }
@@ -1164,7 +1218,19 @@ void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<Om
     why.retryAfter = int(std::clamp(reply.retryAfter, 0, 86400));
     for (const char* key : {"retryAfter", "retry_after"})
       if (const auto n = v.integer(key, 1, 86400)) why.retryAfter = static_cast<int>(*n);
-    if (ask->room.empty()) platform_.log("guest queue refused: " + std::to_string(reply.status) + " " + why.code);
+    if (ask->coded()) {
+      if (reply.status == 429) why.code = "rate";
+      if (why.code == "bad_code") why.error = "That isn't a connect code (like ABCD#123)";
+      if (why.code == "own_code") why.error = "That's your own code. Enter your opponent's.";
+      if (why.code == "no_room") why.error = "Room not found.";
+      if (why.code == "room_full") why.error = "Room is full.";
+      if (why.code == "build_mismatch") why.error = "Your game version differs from the host's.";
+      if (why.code == "removed") why.error = "The host removed you from this room.";
+      if (why.code == "rate") why.error = "Too many tries. Try again in a minute.";
+      if (why.code == "search_unavailable") why.error = "This search is unavailable.";
+      if (why.code == "busy") why.error = "Busy. Try again.";
+    }
+    if (!ask->privateRoom()) platform_.log("guest queue refused: " + std::to_string(reply.status) + " " + why.code);
     done(why);
   });
 }

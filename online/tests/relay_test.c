@@ -1,6 +1,7 @@
 /* Started by the app over stdio: the online library's Find goes to the app through the game's own
  * stdin/stdout (yg_host relay), with ids from 0x100000000000, and its answers never reach the game. */
 #define YOUGAME_IMPLEMENTATION
+#include "yougame.h" /* Linux needs its feature macros before any system header. */
 #include "yougame_online.h"
 #include <assert.h>
 #include <poll.h>

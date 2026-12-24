@@ -222,8 +222,8 @@ an open app, or the existing host when no app answers. Its answers and connectio
 reach the game's callbacks. It never takes the game's stdin/stdout channel.
 
 The additional exported C entry is `const yg_match_api *yougame_online_match(int version)`;
-versions 1 through 4 are supported, other versions return NULL. `yg_online_match()` asks for
-version 4, then 3, then 2, then 1. It copies only the older table's prefix. Check for NULL before using
+versions 1 through 5 are supported, other versions return NULL. `yg_online_match()` asks for
+version 5, then 4, then 3, then 2, then 1. It copies only the older table's prefix. Check for NULL before using
 `hold` (absent in versions 1 and 2) or `next` (absent in version 1). The complete C table is:
 
 ```c
@@ -239,13 +239,15 @@ typedef struct yg_match_api {
   void (*hold)(int paused);                       /* version 3 */
   int (*enable_omc1)(const char *issuer, const unsigned char *public_key, unsigned char max_minor);
   int (*take_omc1)(void *config, void *callbacks, unsigned char *minor);
+  int (*set_report)(const char *id, const int *games, size_t count); /* version 5 */
+  int (*set_abort)(const char *id);
 } yg_match_api;
 ```
 
 Without the app there is no YouGame menu or `openLobby` request. Open your friends lobby from
 your game's own UI and use the library's friend or room entry mode.
 
-Entry modes (`YG_MATCH_MODE_QUEUE`, `_FRIEND`, `_ROOM`, `_INVITE` in `yougame_online.h`; any other mode fails at once, with no sign-in, and the log names it): `find("queue", "{}")`; `find("friend", "{\"name\":\"Ada\"}")` (both
+Entry modes (`YG_MATCH_MODE_QUEUE`, `_FRIEND`, `_ROOM`, `_INVITE`, `_DIRECT`, `_CREATE_ROOM` in `yougame_online.h`; any other mode fails at once, with no sign-in, and the log names it): `find("queue", "{}")`; `find("friend", "{\"name\":\"Ada\"}")` (both
 players name each other); `find("room", "{\"room\":\"abcdef\"}")`; or
 `find("invite", "{}")` for the app's friend picker. The picker requires an app that supports
 `mpFriend`; without one, status contains the host's existing refusal. Named-friend matching and
@@ -254,6 +256,56 @@ sign-in and resumes automatically. To search silently, pass `"ask_sign_in":false
 A signed-out refusal then ends the search without opening a browser. With the match API enabled,
 the library handles the app's launch room once and explicit `join` pushes even before the first
 Find. `cancel()` and `match_over()` both leave the search/room.
+
+### Best of three on one connection
+
+Check both version 5 calls before searching for `"mode":"bo3"`. Older libraries return NULL
+for both. Only the guest queue in `omc-0:pplus-bo3` uses these set rules. It needs the site to
+echo the mode, `bo3:true` and a set in the room placement. Read `set` (id, bestOf, winsRequired, expires in
+Unix milliseconds) from `status()`. Before releasing the link, call `set_report` with that id
+and the winning slot of each counted game in order. The last game must clinch the set.
+A return of 1 accepts a copy for delivery now or on rejoin. Repeating it unchanged is safe.
+A return of 0 means invalid input or no such active set. Use `set_abort` for a deliberate void.
+
+The match room delivers `set_result` (id, status, optional winner and games). A pending report
+is sent again on rejoin with the room access ticket from go. While the peer link holds, the
+library retries room admission until the set expires. A waiting search that receives
+`search_expired` requests a new ticket after five seconds with the same choices.
+
+Call `set_report` first, then release the link. Releasing it before reporting leaves the
+room and can void the set. An explicit cancel or `match_over` before a report aborts the
+set. A socket loss alone does not. After link release the loop waits up to five seconds for
+confirmed or void without blocking the game. The last result remains visible until the next Find.
+
+### Search as a pair
+
+With version 4 group play enabled, call `yg_online_pair_key(char out_hex[65])` before a
+guest 2v2 search in `omc-1:pplus-2v2`. Check `YG_MATCH_PAIR` first. A return of 0 means
+stop. An older library could otherwise ignore the partner and queue alone. Exchange the
+two public keys, then each player calls `find("queue", ...)` with `"mode":"2v2"`, `"guest":true`
+and `"pair":{"id":"<same 32 lowercase hex digits>","partner":"<their 64 hex digits>"}`.
+The reservation is consumed once or discarded at cancel. The library signs the pair with
+that session and checks the site's pair id before joining. Exchange fresh keys for the next search.
+
+### Direct and four-letter rooms
+
+Check YG_MATCH_GUEST_DIRECT at compile time and yg_online_guest_direct() at runtime
+before offering these searches. Use a guest configuration with a profile and fingerprint.
+Older libraries reject unknown modes. Never send these fields through the open queue.
+
+```c
+m->find("direct", "{\"guest\":true,\"direct\":\"NAME#123\",\"connect_code\":\"ME#1\"}");
+m->find("create_room", "{\"guest\":true,\"room_code\":\"KFQB\"}");
+m->find("room", "{\"guest\":true,\"room\":\"YKFB\"}");
+```
+
+Direct uses one to four letters, # and 1–9999, at most eight characters in all. The host
+supplies its own four-letter room_code. Read room_code to share and room to rejoin
+from status(). A waiting response gives phase "waiting" and retries with a new nonce
+every five seconds or after a longer server wait.
+Cancel stops retries and leaves any open room. The waiting limit is ten minutes for Direct
+and thirty minutes for rooms. The site must acknowledge the requested search before a socket
+opens. The peer-to-peer transport flag alone never acknowledges a Direct search.
 
 ### Join a friend by code without an account
 
@@ -265,7 +317,7 @@ slug, OMC profile and `omc_fingerprint`, as for a guest search.
 m->find("room", "{\"room\":\"abc123\",\"guest\":true,\"player_name\":\"Blue\"}");
 ```
 
-Codes are 6–12 ASCII letters or digits. The library converts letters to lowercase and signs
+Long codes are 6–12 ASCII letters or digits. The library converts letters to lowercase and signs
 the code with the request. This call never opens a browser or enters matchmaking. The room
 chooses the mode. While waiting, `status()` reports `"phase":"room"`, `"queued":false` and
 `"identity":"guest"`. Once matched, read `opponent` and take the link and ticket as usual.

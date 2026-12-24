@@ -80,7 +80,8 @@ public:
   Match(Loop&, Platform&, MatchConfig, Send, Channel = MatchChannel::open);
   ~Match();
   void configure(MatchConfig defaults) { config_ = std::move(defaults); } // loop thread, before find
-  uint64_t resetSnapshot(bool newFind = false); // calling thread, before posting find/cancel
+  int pairKey(char* out);
+  uint64_t resetSnapshot(bool newFind = false, bool paired = false); // calling thread, before posting find/cancel
   void leavingRoom() { std::lock_guard lock(snapshot_); openRoom_.clear(); } // calling thread, before posting over
   bool sameRoom(const std::string& mode, const std::string& target) const; // calling thread: already in that room
   std::shared_ptr<const PoolFind> poolFind() const {
@@ -98,6 +99,9 @@ public:
   void find(const std::string& mode, const std::string& target);
   void find(const std::string& mode, const std::string& target, MatchConfig active, uint64_t request = 0);
   void cancel();
+  void leave(bool cancelSearch); // explicit game action, distinct from a driver or socket ending
+  int setReport(const char* id, const int* games, size_t count);
+  int setAbort(const char* id);
   // The dual queue (yougame_online.h hold): pause or resume this queue's ticket.
   void hold(bool paused);
   void over(bool closing = false);
@@ -136,7 +140,10 @@ private:
   int64_t lastRoomAt_ = 0;
   int rematchTries_ = -1; // -1: not a rematch by the same code
   int busyRetries_ = 0, busySeconds_ = 0;
-  int64_t busyAt_ = 0;
+  int64_t busyAt_ = 0, waitUntil_ = 0;
+  bool directSearch_ = false;
+  bool waitingExpired();
+  void showRoomCodes(const V&);
   bool automatic_ = false, allowGuest_ = false, localAccount_ = false, mismatchLogged_ = false;
   void readPlayer(const V& hello);
   void forgetPlayer();
@@ -156,10 +163,29 @@ private:
   };
   std::vector<Delegation> localSeats_;
   int64_t guestSkew_ = 0; // seconds ahead of the local clock for this Find
-  void findKey();
+  void findKey(bool paired = false);
   void connect(const std::string& room);
   void frame(const V&, bool held = false);
   void players(const V&);
+  // Only Loop changes the lifetime of the set. The game copies its decision
+  // under snapshot_. Signing, sending and the bounded wait all run on Loop.
+  struct Set {
+    std::string id, info, games;
+    int bestOf, wins;
+    int64_t expires;
+    bool abort=false, sent=false, final=false;
+  };
+  std::optional<Set> set_;
+  std::string setResult_;
+  int64_t setUntil_=0, welcomeUntil_=0;
+  bool setWelcomed_=false;
+  std::function<void()> afterSet_;
+  bool rankedSet() const {
+    return guest() && mode_=="queue" && active_.selected.id=="bo3" && active_.selected.pool=="omc-0:pplus-bo3";
+  }
+  bool beginSet(const V&);
+  void setResult(const V&);
+  bool flushSet(bool leaving=false);
   struct Mesh;
   std::shared_ptr<Mesh> mesh_, readyMesh_;
   std::string offerDigest_, offerRoster_, offerPolicy_, roomRelay_;
@@ -210,6 +236,7 @@ private:
   void tellMatchFailed(const std::string& text, const char* reason);
   void failMatch(const std::string&, bool ours = false, const char* reason = nullptr);
   void searchAgain();
+  void searchExpired();
   void rejoin();
   void fail(const std::string&, const char* reason = nullptr, std::string code = "other");
   void failAnswer(const std::string& type,const V& answer); // a refused request: its words, code and wait
@@ -248,6 +275,7 @@ private:
   std::string playerName_, playerId_, playerScope_;
   std::string peerName_; // the room's name for the opponent: the matched status's "opponent"
   std::string opponent_;  // peerName_ as the match started, under snapshot_: take() runs on the game's thread
+  std::string nextPairSeed_, submittedPairSeed_; // under snapshot_: reserved, then bound to requestedFind_
   std::string findSeed_; // a queue Find's session key seed: its public key went on the ticket (omc_session), so the seat signs with it
   std::shared_ptr<MatchChannel> channel_;
   std::string channelHandles_;
@@ -256,6 +284,7 @@ private:
   mutable std::mutex snapshot_;
   void clearSnapshot(bool newFind); // snapshot_ held
   uint64_t requestedFind_ = 0, runningFind_ = 0;
+  std::string roomStatus_, openAlias_; // the site-confirmed long and short codes, under snapshot_
   std::string openRoom_; // friendRoom_ in lower case, for the calling thread (snapshot_ held)
   std::string matchedStatus(const char* error = nullptr) const;
   bool matchedGuestRoom_ = false;

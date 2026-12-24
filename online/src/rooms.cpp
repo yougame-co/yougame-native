@@ -776,6 +776,8 @@ struct Rooms::Impl {
       const auto *m = entry->first == "/match" && v.get("room") ? match(*entry, str(v, "room")) : nullptr;
       if (m && !m->ticket.empty() && m->exp > *entry->info.num("exp") && m->exp * 1000 > now)
         token = m->ticket;
+      else if (str(v, "ticket") != entry->ticket)
+        return bad("The match room ticket has expired."); // never downgrade an explicit renewal
       const bool signedSocket = entry->sign && path == entry->first;
       const bool accept = v.flag("accept") == true || v.integer("accept", 1, 1) == 1; // older callers sent 1
       if (signedSocket && path == "/match" && !accept) return bad("A guest queue search opens with accept=1.");

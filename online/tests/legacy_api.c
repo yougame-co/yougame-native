@@ -24,7 +24,14 @@ EXPORT const yg_host *yougame_online_host(int version) {
   static const yg_host host = {NULL, NULL, NULL, close_host, NULL, connects, NULL};
   return version == (LEGACY_VERSION == 1 ? 1 : 2) ? &host : NULL;
 }
+static int take(void *config, void *callbacks, unsigned char *minor) {
+  (void)config; (void)callbacks; (void)minor; return 4;
+}
+static int report(const char *id, const int *games, size_t count) {
+  (void)id; (void)games; (void)count; return 1;
+}
+static int stop(const char *id) { (void)id; return 1; }
 EXPORT const yg_match_api *yougame_online_match(int version) {
-  static const yg_match_api api = {NULL, cancel, NULL, NULL, NULL, NULL, NULL, next, hold, NULL, NULL};
+  static const yg_match_api api = {NULL, cancel, NULL, NULL, NULL, NULL, NULL, next, hold, NULL, take, report, stop};
   return version == LEGACY_VERSION ? &api : NULL;
 }

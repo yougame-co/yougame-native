@@ -78,6 +78,13 @@ inline std::string omcDelegationBytes(const std::string& profile, const std::str
   for (int i = 7; i >= 0; --i) m += char(notAfter >> (i * 8));
   return m;
 }
+// Compact JSON.stringify, with the validated ASCII id and counted slots.
+inline std::string omcSetBytes(const std::string& id, const std::string& games) {
+  return "[\"omc set1\",\""+id+"\","+games+"]";
+}
+inline std::string omcPairBytes(const std::string& id, const std::string& partner) {
+  return "[\"omc pair1\",\""+id+"\",\""+partner+"\"]";
+}
 // What the session key signs for a queue request, or a queue socket's upgrade (an empty body):
 // "omc queue1" ‖ url ‖ 0 ‖ time ‖ 0 ‖ nonce ‖ 0 ‖ SHA-256(body). `url` exactly as sent or answered, byte for byte.
 inline std::string omcQueueBytes(const std::string& url, const std::string& time, const std::string& nonce, const std::string& body) {

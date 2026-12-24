@@ -66,7 +66,8 @@ bool roomReport(const json::Value& request) {
   const auto data=request.str("data");
   if (!data) return false;
   const auto frame=json::parse(*data);
-  return frame && (frame->str("type")=="matchVoid" || frame->str("type")=="matchReceipt");
+  return frame && (frame->str("type")=="matchVoid" || frame->str("type")=="matchReceipt" ||
+                   frame->str("t")=="set-report" || frame->str("t")=="set-abort");
 }
 
 bool appSaysStaging() {
@@ -77,6 +78,7 @@ bool appSaysStaging() {
 struct Session {
   Loop loop;
   std::unique_ptr<Platform> platform;
+  std::mutex pairKeyLock; // keep the platform alive through a caller-thread random draw
   bool agentRefused=false;
   std::unique_ptr<Host> host;
   std::vector<std::unique_ptr<Host>> retired; // async token answers may still be keeping a refresh safely
@@ -387,7 +389,7 @@ std::shared_ptr<Session> ensure(int staging=-1,const std::string& options="") {
     // A concurrent snapshot caller may still own the Session and Match.
     s->retired.clear();
     s->host.reset();
-    s->platform.reset();
+    { std::lock_guard lock(s->pairKeyLock); s->platform.reset(); }
     {
       std::lock_guard lock(sessions);
       if (*current == s) current->reset(); // unexpected loop failure before close
@@ -557,27 +559,34 @@ int relay(void*,int staging,ToApp toApp,void* to) {
   return 1;
 }
 bool knownMode(const std::string& m) {
-  return m==YG_MATCH_MODE_QUEUE || m==YG_MATCH_MODE_FRIEND || m==YG_MATCH_MODE_ROOM || m==YG_MATCH_MODE_INVITE;
+  return m==YG_MATCH_MODE_QUEUE || m==YG_MATCH_MODE_FRIEND || m==YG_MATCH_MODE_ROOM || m==YG_MATCH_MODE_INVITE ||
+         m==YG_MATCH_MODE_DIRECT || m==YG_MATCH_MODE_CREATE_ROOM;
 }
 void find(const char* mode,const char* target) {
   try { const std::string options=target?target:"{}"; auto s=ensure(-1,options); if (!s || s->closing) return;
     if (s->match->sameRoom(mode?mode:"",options)) return; // a second press of Join
-    const auto request=s->match->resetSnapshot(true);
+    const auto request=s->match->resetSnapshot(true,json::parse(options).value_or(json::Value{}).get("pair")!=nullptr);
     // An unknown mode is the game's own mistake: refuse it here, before any sign-in or connection
     // starts. Match::find then reports FAILED and logs the mode's name.
     const std::string m=mode?mode:"";
     const bool known=knownMode(m);
     s->loop.post([s,mode=m,options,known,request]{
       auto active=s->readConfig(options);
-      if (known && !active.validationError()) s->initClient(active,(mode=="queue" || mode=="room") && active.guest &&
+      if (known && !active.validationError()) s->initClient(active,(mode=="queue" || mode=="room" || mode=="direct" || mode=="create_room") && active.guest &&
           json::parseLoose(options).value_or(json::Value{}).str("account")!="auto");
       s->match->find(mode,options,std::move(active),request);
     });
   } catch (...) {}
 }
-void cancel() { try { auto s=get(); if (s && !s->closing) { s->match->resetSnapshot(); s->loop.post([s]{s->match->cancel();}); } } catch (...) {} }
+void cancel() { try { auto s=get(); if (s && !s->closing) { s->match->resetSnapshot(); s->loop.post([s]{s->match->leave(true);}); } } catch (...) {} }
 void hold(int paused) { try { auto s=get(); if (s && !s->closing) s->loop.post([s,paused]{s->match->hold(paused!=0);}); } catch (...) {} }
-void matchOver() { try { auto s=get(); if (s && !s->closing) s->match->leavingRoom(), s->loop.post([s]{s->match->over(s->closing);}); } catch (...) {} }
+void matchOver() { try { auto s=get(); if (s && !s->closing) s->match->leavingRoom(), s->loop.post([s]{if (s->closing) s->match->over(true); else s->match->leave(false);}); } catch (...) {} }
+int setReport(const char* id,const int* games,size_t count) {
+  try { auto s=get(); return s && !s->closing && s->match->setReport(id,games,count); } catch (...) { return 0; }
+}
+int setAbort(const char* id) {
+  try { auto s=get(); return s && !s->closing && s->match->setAbort(id); } catch (...) { return 0; }
+}
 int take(void* buf,size_t cap) { try { auto s=get(); return s?s->match->take(buf,cap):0; } catch (...) { return -1; } }
 int link(void* out) { try { auto s=get(); return s?s->match->link(out):0; } catch (...) { return 0; } }
 int status(char* buf,size_t cap) {
@@ -693,13 +702,24 @@ int poolRegistered(yg_pool* p,int status,const char* response,char* error) {
 }
 const yg_pool_api POOL={poolOpen,poolSubmit,poolRead,[](yg_pool* p){delete p;},poolRegistered,poolOpenSeat};
 const yg_host HOST={nullptr,open,write,close,heard,connects,relay};
-const yg_match_api MATCH={find,cancel,take,link,status,receipt,matchOver,next,hold,enableOmc1,takeOmc1};
+const yg_match_api MATCH={find,cancel,take,link,status,receipt,matchOver,next,hold,enableOmc1,takeOmc1,setReport,setAbort};
 }
 #ifdef _WIN32
 #define YG_EXPORT __declspec(dllexport)
 #else
 #define YG_EXPORT __attribute__((visibility("default")))
 #endif
+extern "C" YG_EXPORT int yougame_online_pair_key(char out[65]) {
+  if (!out) return 0;
+  out[0]=0;
+  try {
+    auto s=ensure();
+    if (!s) return 0;
+    std::lock_guard lock(s->pairKeyLock);
+    return !s->closing && s->platform && s->match->pairKey(out);
+  } catch (...) { return 0; }
+}
+extern "C" YG_EXPORT int yougame_online_guest_direct(void) { return 1; }
 extern "C" YG_EXPORT int yougame_online_staging(int requested) {
   if (appSaysStaging()) return 1;
   if (requested>=0) return requested!=0;
@@ -740,6 +760,6 @@ extern "C" YG_EXPORT void yougame_online_replay_root(const char* path) {
 extern "C" YG_EXPORT const yg_host* yougame_online_host(int version) { return version>=1 && version<=3?&HOST:nullptr; }
 // A shared library's marker that Find waits for the app to name the game (match.cpp logs the same token).
 extern "C" YG_EXPORT const char yougame_online_find_waits_for_app[]="yougame_online_find_waits_for_app";
-extern "C" YG_EXPORT const yg_match_api* yougame_online_match(int version) { if (version<1 || version>4) return nullptr; apiEnabled=true; return &MATCH; }
+extern "C" YG_EXPORT const yg_match_api* yougame_online_match(int version) { if (version<1 || version>5) return nullptr; apiEnabled=true; return &MATCH; }
 
 extern "C" YG_EXPORT const yg_pool_api* yougame_online_pool(int version) { return version==1 || version==2 ? &POOL : nullptr; }
