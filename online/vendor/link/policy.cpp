@@ -89,7 +89,7 @@ AddressClass classify(const Ipv4& ip) {
   if (a == 0 || a >= 224 || (a == 169 && b == 254) || (a == 192 && b == 0 && (c == 0 || c == 2)) ||
       (a == 192 && b == 88 && c == 99) || (a == 198 && (b == 18 || b == 19)) || (a == 198 && b == 51 && c == 100) ||
       (a == 203 && b == 0 && c == 113) || ip[3] == 255)
-    return AddressClass::Reserved;  // also x.x.x.255 (P1's broadcast filter, kept in step)
+    return AddressClass::Reserved;  // also x.x.x.255 (the app's broadcast filter, kept in step)
   return AddressClass::Public;
 }
 

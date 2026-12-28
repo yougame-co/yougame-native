@@ -4,10 +4,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <utility>
 
 #include "omc_release.hpp"
 #include "omc_codes.hpp"
 #include "omc_sign.hpp"
+#include "dev_site.hpp"
 
 namespace ygonline {
 namespace {
@@ -16,6 +18,7 @@ using V = json::Value;
 constexpr int64_t TOKEN_MARGIN_MS = 60'000;
 constexpr int LINE_MAX_BYTES = 200 * 1024;  // yougame.h YG__LOCAL_LINE_MAX
 
+const Answer SIGN_OUT_FAILED = Answer::bad("signOutFailed", "Couldn't sign out on this PC. Try again.");
 const Answer OFFLINE = Answer::bad("unreachable", "Couldn't reach YouGame. Check your connection.");
 const Answer BUSY = Answer::bad("busy", "YouGame is busy. Try again in a moment.");
 constexpr const char* ROOM_UNAVAILABLE = "The room couldn't be opened. Try again later.";
@@ -94,6 +97,18 @@ bool validPublicRequest(const V& m,bool teams) {
     if (key.size()!=64 || key.find_first_not_of("0123456789abcdef")!=std::string::npos) return false;
   }
   return true;
+}
+
+// A search or room by code in a shared pool is always private. Match also marks the way back into such a room.
+bool codeRequest(const V& m) {
+  const auto* lobby = m.get("lobby");
+  const bool shared = lobby && text(*lobby, "compatibility").rfind("omc-", 0) == 0;
+  const bool privateQueue = m.str("queue") == "private";
+  // A returning two-player client can send just the private queue and long id.
+  const bool rejoin = privateQueue && m.integer("players", 2, 2) && m.flag("ranked") != true &&
+                      Rooms::validCode(text(m, "room"));
+  return m.flag("create_room") == true || shortRoom(text(m, "room")) || rejoin ||
+         (shared && m.get("direct")) || (privateQueue && (m.str("visibility") == "invite" || connectCode(text(m, "direct"))));
 }
 
 // A named OMC1 invite must never turn into a public search when a field is missing.
@@ -176,6 +191,64 @@ std::string siteReason(const Answer& failure, int status) {
   return "YouGame couldn’t complete the request. Try again in a moment.";
 }
 
+// Only stable codes and fixed player-facing text leave the standalone social routes.
+Answer socialRefusal(int status, const V& v, bool messageSend) {
+  const auto code = text(v, "code"), error = text(v, "error");
+  if (!status) return OFFLINE;
+  if (status == 429) return Answer::bad("limit", "Too many requests. Wait a moment and try again.");
+  if (error == "Session identity mismatch") return Answer::bad("session_changed", "Start the game again to update your activity.");
+  if (error == "Game not found") return Answer::bad("not_found", "Game not found. Open its page on YouGame.");
+  if (code == "age_denied") return Answer::bad("age_denied", "Check your age settings on YouGame.");
+  if (code == "age_unavailable") return Answer::bad("age_unavailable", "Couldn’t check your account. Try again.");
+  if (status >= 500 || error == "This isn't available right now.") return BUSY;
+  if (code == "sign_in") return Answer::bad("signedOut", "Sign in to YouGame.");
+  if (code == "on_yougame") return Answer::bad("on_yougame", "Manage friends on the YouGame friends page.");
+  if (code == "not_approved") return Answer::bad("not_approved", "Confirm this action and try again.");
+  if (code == "no_request" || error == "No request to accept.")
+    return Answer::bad("no_request", "That request is gone. Refresh your friends list.");
+  if (error.rfind("That’s you.", 0) == 0) return Answer::bad("self", "Choose someone other than yourself.");
+  if (code == "sign_in_again" || error == "Sign in to YouGame again from this game to let it use your messages.")
+    return Answer::bad("sign_in_again", "Sign in to YouGame again to use messages.");
+  if (error == "Write something first.") return Answer::bad("empty_message", "Write a message first.");
+  if (error.rfind("Keep it under ", 0) == 0) return Answer::bad("long_message", "Shorten your message and try again.");
+  if (code == "filtered" || (messageSend && status == 400 && error != "Bad request" && !error.empty()))
+    return Answer::bad("filtered", "Edit your message and try again.");
+  if (code == "friends_only" || code == "not_friends" || error.rfind("Add @", 0) == 0)
+    return Answer::bad("not_friends", "Add this player as a friend first.");
+  if (code == "friends_held") return Answer::bad(code, "Friends play is unavailable. Choose another game.");
+  if (code == "match_room" || error == "You can’t invite into this room.")
+    return Answer::bad("match_room", "Invite from your own lobby.");
+  if (code == "gone") return Answer::bad(code, "This lobby ended. Start another to invite.");
+  if (code == "not_tester") return Answer::bad(code, "Send this player a tester link first.");
+  if (code == "test_build") return Answer::bad(code, "This test ended. Open the latest build on YouGame.");
+  if (code == "orca_channel") return Answer::bad(code, "Choose the same release channel in both accounts.");
+  if (code == "agent_wall") return Answer::bad(code, "You can’t play together. Choose another player.");
+  if (code == "blocked" || error == "You can’t message this player." || error == "You can’t add this player." || error == "You can’t invite this player.")
+    return Answer::bad("blocked", "Contact is blocked. Choose another player.");
+  if (code == "private" || (status == 403 && code.empty() && !error.empty() &&
+      error != "A YouGame player sign-in does not work here." && error != "This token is not a YouGame player sign-in."))
+    return Answer::bad("private", "Privacy settings prevent this. Choose another player.");
+  const char* reason = status == 400 ? "bad_request" : status == 403 ? "forbidden" :
+                       status == 404 ? "not_found" : status == 409 ? "conflict" : "failed";
+  auto failure = Answer::bad(reason, "");
+  failure.error = siteReason(failure, status);
+  return failure;
+}
+
+
+// Why a room by code can't be joined, in the same words with an account and as a guest. A room of
+// another mode is named, so the game can choose that mode's pool.
+void roomWords(Answer& why, int status, const V& body, const std::string& room, const std::string& mode) {
+  if (status == 409 && shortRoom(room) && why.code == "room_mode") {
+    const auto other = text(body, "mode");
+    if (mode != other && (other == "2v2" || other == "ffa")) why.roomMode = other;
+    else why.error = "This room isn't available right now.";
+  }
+  if (why.code == "no_room") why.error = "Room not found.";
+  if (why.code == "room_full") why.error = "Room is full.";
+  if (why.code == "build_mismatch") why.error = "Your game version differs from the host's.";
+  if (why.code == "removed") why.error = "The host removed you from this room.";
+}
 // The site's own refusal, in its words.
 Answer refusal(const HttpReply& reply, const V& body) {
   if (reply.status == 0) return OFFLINE;
@@ -189,8 +262,15 @@ Answer refusal(const HttpReply& reply, const V& body) {
 const Answer Host::SIGNED_OUT = Answer::bad("signedOut", "Sign in to YouGame to play online.");
 std::string Host::encode(const std::string& value) { return urlEncode(value); }
 
+#ifdef YOUGAME_DEV_SITE
+const char devSite[] = "http://127.0.0.1:3221", devRooms[] = "ws://127.0.0.1:3241";
+static std::string siteAddress(bool) { return devSite; }
+#else
+static std::string siteAddress(bool staging) { return staging ? "https://staging.yougame.co" : "https://yougame.co"; }
+#endif
+
 Host::Host(Loop& loop, Platform& platform, bool staging, std::function<void(const std::string&)> say, bool appStarted)
-    : loop_(loop), platform_(platform), site_(staging ? "https://staging.yougame.co" : "https://yougame.co"),
+    : loop_(loop), platform_(platform), site_(siteAddress(staging)),
       say_(std::move(say)), rooms_(loop, platform, [this](const std::string& object) { push(object); }),
       together_(loop, platform, site_, [this](bool fresh, Answered done) {
         token(fresh, [this, player = player_, done](Answer a) {
@@ -200,6 +280,9 @@ Host::Host(Loop& loop, Platform& platform, bool staging, std::function<void(cons
         });
       }, [this](const std::string& object) { push(object); }), playerKeys_(loop, platform, site_, [this] { return wallClock ? wallClock() : int64_t(std::time(nullptr)); }),
       replays_(loop, platform, site_, [this](bool fresh, std::function<void(std::string)> done) {
+        // Replay uploads must never reopen a refused store, even after the menu cooldown.
+        if (platform_.storeRefused(site_ + "/" + slug_) && (fresh || access_.empty() || loop_.now() >= accessUntil_))
+          return done("");
         token(fresh, [this, player = player_, done](Answer a) { done(a.ok && player == player_ ? access_ : ""); });
       }, [this] { return rooms_.recordRoom(); }, &playerKeys_), appStarted_(appStarted) {
   replays_.importResult = [this](const std::string& bytes) { return queueReceipt(bytes); };
@@ -224,7 +307,7 @@ uint64_t Host::after(int64_t ms, Loop::Task task) {
 }
 
 void Host::pairId(std::function<void(std::string)> done) {
-  if (stopped_ || (agentTest && site_!="https://staging.yougame.co")) return done({});
+  if (stopped_ || (agentTest && site_!=siteAddress(true))) return done({});
   HttpRequest request;
   request.url=site_+"/api/omc/pair-id";
   request.replyLimit=512;
@@ -242,6 +325,8 @@ void Host::end(std::function<void()> done) {
   stopFeeds();
   flushReceipts(2000); // leave time for replay capture and teardown within the 3 s close
   replays_.shutdown();
+  ++runs_;
+  starting_ = {};
   code_ = {};
   rooms_.end();
   together_.end();
@@ -284,6 +369,7 @@ void Host::line(const std::string& line) {
   const std::string type = text(m, "type");
   const auto done = [this, id = *id](const Answer& a) { answer(id, a); };
 
+  if (type == "netOpen" && sets) rooms_.settle(sets());
   if (type.rfind("net", 0) == 0 || type.rfind("direct", 0) == 0) return rooms_.request(type, m, done);
   // The app presents failures. Standalone, acknowledge locally. A drain reply is a FIFO
   // barrier for earlier notices on this loop; end() still owns final journal capture.
@@ -291,7 +377,7 @@ void Host::line(const std::string& line) {
   if (type == "hello") {
     if (slug_.empty()) {
       const auto game = text(m, "game");
-      // Match scores.ts SLUG_RE before using the name for stored sign-in or URL paths.
+      // The site's own rule for a game's address, checked before using the name for stored sign-in or URL paths.
       if (game.empty() || game.size() > 80 || game.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos)
         return done(Answer::bad("badRequest", "Invalid game name. Open the game from its YouGame page."));
       slug_ = game;
@@ -300,7 +386,7 @@ void Host::line(const std::string& line) {
     const bool ready = checkStore();
     done(Answer::good(hello(ready)));
     // A sign-in kept without its player's name (the site was away just then): asked once more.
-    if (!refresh_.empty() && (playerName_.empty() || playerId_.empty()) && !askedName_) {
+    if (ready && !unread_ && !refresh_.empty() && (playerName_.empty() || playerId_.empty()) && !askedName_) {
       askedName_ = true;
       who([this] { if (!playerName_.empty()) push(R"({"type":"netReady"})"); });
     }
@@ -318,7 +404,19 @@ void Host::line(const std::string& line) {
                         needsId ? loop_.now() : 0, player_, m.flag("file")==true);
   }
   if (slug_.empty()) return done(Answer::bad("badRequest", "Say hello first."));
-  if (type == "signIn") return signIn(done);
+  if (type == "signIn") return signIn(done, m.flag("replaceDamaged") == true);
+  if (type == "cancelSignIn") {
+    const bool pending = starting_ || !code_.device.empty();
+    if (pending) {
+      ++runs_;
+      replaceDamaged_.clear();
+      code_ = {};
+      auto opening = std::exchange(starting_, Answered{});
+      if (opening) opening(Answer::bad("declined", "Sign-in cancelled."));
+      else push(R"({"type":"signInCancelled"})");
+    }
+    return done(Answer::good(Object().flag("cancelled", pending).text()));
+  }
   if (type == "signOut") return signOut(done);
   if ((type == "replayList" && m.get("scope")) ||
       (type == "replayRead" && text(m, "replayId").rfind("shared:", 0) == 0))
@@ -329,6 +427,11 @@ void Host::line(const std::string& line) {
     if (replay.empty() || replay.size() > 128)
       return done(Answer::bad("badRequest", "Missing replay ID. Choose a replay from the list."));
     return replayGet(replay, done);
+  }
+  if (type == "repairPlayerKey") {
+    const bool guest = m.flag("guest") == true;
+    if (!guest && (refresh_.empty() || playerId_.size() <= 2)) return done(SIGNED_OUT);
+    return done(playerKeys_.repair(slug_, guest ? "" : playerId_.substr(2), m));
   }
   if (type == "playerSeat") return playerSeat(m, done);
   if (type == "together") {
@@ -396,10 +499,13 @@ void Host::poolCall(const std::string& game, const V& m, std::shared_ptr<const O
 // Keep the same player through token acquisition, the request and at most one 401 retry.
 // No game-supplied origin, no guest fallback on a failed refresh.
 void Host::siteRequest(HttpRequest r, bool fresh, SiteDone done) {
-  auto send = [this, player = player_, r = std::move(r), fresh, done](Answer auth) mutable {
+  auto send = [this, player = player_, r = std::move(r), fresh, done, inbox = inboxGeneration_](Answer auth) mutable {
     if (stopped_) return;
     if (player != player_) return done(SIGNED_OUT, 0);
     if (!auth.ok) return done(auth, 0);
+    // A refresh can finish after loading started or another chat call withdrew consent.
+    if (r.url == "/api/chats/unread" && (inbox != inboxGeneration_ || !inbox_.watching || (matchActive && matchActive())))
+      return done(BUSY, 0);
     HttpRequest wire = r;
     wire.bearer = access_;
     wire.url = site_ + r.url;
@@ -407,14 +513,28 @@ void Host::siteRequest(HttpRequest r, bool fresh, SiteDone done) {
       if (stopped_) return;
       if (player != player_) return done(SIGNED_OUT, 0);
       if (reply.status == 401) {
+        if (r.url == "/api/chats/unread") {
+          // Renew on the next check, without a second unread request in the same minute.
+          accessUntil_ = 0;
+          return done(BUSY, reply.retryAfter);
+        }
         if (!fresh && !refresh_.empty()) return siteRequest(r, true, done);
         return done(SIGNED_OUT, 0);
+      }
+      const bool chats = r.url.rfind("/api/chats/", 0) == 0;
+      if (chats && r.method == "GET" && r.url != "/api/chats/unread" && reply.status == 200) {
+        const auto rows = json::parseLoose(reply.body);
+        if (rows && rows->type == V::Type::Array)
+          return done(Answer::good(Object().raw("messages", dump(*rows)).text()), 0);
+        if (!rows || !rows->str("error")) return done(Answer::bad("badReply", "Refresh the chat and try again."), 0);
       }
       const auto v = parsed(reply.body);
       if (reply.status >= 200 && reply.status < 300 && !v.str("error")) {
         if (v.type != V::Type::Object) return done(Answer::bad("badReply", "Couldn't read the reply. Try again."), 0);
         return done(Answer::good(dump(v)), 0);
       }
+      if (chats || r.url == "/api/presence" || r.url == "/api/friends" || r.url == "/api/multiplayer/invite" || r.url.find("/social?part=friends") != std::string::npos)
+        return done(socialRefusal(reply.status, v, chats && r.method == "POST"), int(v.integer("retryAfter", 1, 86400).value_or(reply.retryAfter)));
       auto failure = refusal(reply, v);
       if (failure.code.empty()) {
         switch (reply.status) {
@@ -467,6 +587,8 @@ void Host::heard(const std::string& said) {
 std::string Host::hello(bool ready) const {
   Object o;
   if (!ready) o.flag("storePending", true);
+  if (!ready && unread_) o.flag("storeUnread", true);
+  if (!ready && !damaged_.empty()) o.flag("storeDamaged", true);
   o.num("v", 1).flag("app", false).flag("signedIn", !refresh_.empty()).num("lineMax", LINE_MAX_BYTES).num("playerSeat", 1).num("matchReceipt", 1).num("omcNativeTeams", 1);
   Object game;
   game.str("slug", slug_);
@@ -477,12 +599,31 @@ std::string Host::hello(bool ready) const {
   else
     o.raw("player", "null");
   if (!refresh_.empty()) o.raw("together", Together::hello());
+#ifdef YOUGAME_DEV_SITE
+  o.str("siteUrl", site_); // so the game knows that it is this one
+#endif
   return o.raw("netBroker", rooms_.hello()).text();
 }
 
 // The sign-in, kept between starts -----------------------------------------------------------------
 
-V Host::kept() { return parsed(platform_.loadSecret(site_ + "/" + slug_)); }
+V Host::kept(bool forRemoval) {
+  damaged_.clear();
+  std::string bytes;
+  if (!platform_.readStored(site_ + "/" + slug_, loop_.now(), bytes)) {
+    unread_ = true;
+    return {};
+  }
+  const V v = parsed(bytes);
+  unread_ = !bytes.empty() && text(v, "refresh").empty();
+  if (unread_) damaged_ = sha256Hex(bytes);
+  // The server has ended this session. Never load it again while deletion is pending.
+  if (!forRemoval && !unread_ && !rejected_.empty()) {
+    if (sha256Hex(text(v, "refresh")) == rejected_) return {};
+    rejected_.clear();
+  }
+  return v;
+}
 void Host::load(const V& v) {
   loaded_ = true;
   refresh_ = text(v, "refresh");
@@ -496,19 +637,32 @@ void Host::load(const V& v) {
 void Host::watchStore() {
 #if !defined(__APPLE__) || defined(YGONLINE_TEST)
   after(2000, [this] {
-    if (stopped_) return;
-    checkStore();
+    // A slow store can leave this check overdue when the game closes. The close never waits for a second read.
+    if (stopped_ || (closing && closing())) return;
+    if (!unread_ && !starting_ && code_.device.empty() && !platform_.storeRefused(site_ + "/" + slug_))
+      checkStore();
     watchStore();
   });
 #endif
 }
 bool Host::checkStore() {
   if (!watching_) { watching_ = true; watchStore(); }
-  if (deviceUntil_ || held_ || starting_ || !code_.device.empty()) return true;
+  if (deviceUntil_ || held_) return true;
+  unread_ = false;
   auto lock = platform_.lock(site_ + "/" + slug_);
-  if (!lock) { loaded_ = true; return false; }
+  if (!lock) {
+    loaded_ = true;
+    // A writer blocks reading or rotating the saved session. It doesn't
+    // prevent this copy from using the access it already has.
+    return hasAccess();
+  }
   if (!waiting_.empty()) return true;
   const V v = kept();
+  // Not read isn't signed out: what this copy knows stays as it is.
+  if (unread_) return hasAccess();
+  // An open device page says nothing about the saved account. Only a confirmed
+  // empty slot permits guest play. Don't swap accounts during approval.
+  if (starting_ || !code_.device.empty()) return text(v, "refresh").empty();
   if (!loaded_) { lock.reset(); load(v); return true; }
   if (retrySave(text(v, "refresh"))) return true;
   if (!refresh_.empty()) {
@@ -534,6 +688,7 @@ bool Host::checkStore() {
 bool Host::adopt() {
   if (deviceUntil_) return true;
   const V v = kept();
+  if (unread_) return false;
   if (retrySave(text(v, "refresh"))) return true;
   const std::string refresh = text(v, "refresh"), id = text(v, "id");
   if (refresh.empty()) return false;
@@ -543,7 +698,7 @@ bool Host::adopt() {
   return true;
 }
 bool Host::save() {
-  return platform_.saveSecret(site_ + "/" + slug_, Object().str("refresh", refresh_).str("client", clientId_)
+  return platform_.writeStored(site_ + "/" + slug_, loop_.now(), Object().str("refresh", refresh_).str("client", clientId_)
                                                 .str("id", playerId_).str("name", playerName_).text());
 }
 // Called under the slot lock. A different record wins over a delayed write.
@@ -560,19 +715,30 @@ bool Host::retrySave(const std::string& stored) {
   return spent;
 }
 
-void Host::signedOut() {
-  rooms_.depart(playing ? playing() : 0);
+// A sign-in can also end by itself: it expired, or another copy signed out or changed the account. Then a set that is
+// being played or reported keeps its own room's ticket. It is never renewed, and Rooms decides how long it counts.
+void Host::signedOut(bool chosen) {
+  rooms_.depart(playing ? playing() : 0, true, sets && !chosen ? sets() : std::vector<Rooms::Seat>{});
   push(R"({"type":"signedOut"})");
   push(R"({"type":"netReady"})");  // older headers refresh their cached hello
+}
+
+// Deletes the kept sign-in if it is this copy's. False: it may still be there.
+bool Host::eraseStored() {
+  if (deviceUntil_) return true;  // never kept
+  const auto stored = text(kept(true), "refresh");
+  if (unread_) return false;
+  if (stored.empty()) return true;
+  if (refresh_.empty()) {
+    if (rejected_.empty() || sha256Hex(stored) != rejected_) return true;
+  } else if (stored != refresh_ && (stale_.empty() || stored != stale_)) return true;
+  return platform_.saveSecret(site_ + "/" + slug_, "");
 }
 
 void Host::forget() {
   stopFeeds();
   replays_.stop();
   together_.end("account");
-  const auto stored = deviceUntil_ ? std::string{} : text(kept(), "refresh");
-  if (!deviceUntil_ && (stored == refresh_ || (!stale_.empty() && stored == stale_)))
-    platform_.saveSecret(site_ + "/" + slug_, "");
   deviceUntil_ = 0;
   stale_.clear();
   owner_.clear();
@@ -604,11 +770,12 @@ bool Host::takeTokens(const std::string& body) {
   return true;
 }
 
-void Host::client(Ready done) {
+void Host::client(Ready done, int64_t signInRun) {
   if (!clientId_.empty()) return done(Answer::good(""));
   HttpRequest r;
   r.url = site_ + "/oauth/game-client?game=" + encode(slug_);
-  http(r, [this, done](HttpReply reply) {
+  http(r, [this, done, signInRun](HttpReply reply) {
+    if (signInRun && signInRun != runs_) return;
     const V v = parsed(reply.body);
     clientId_ = reply.status == 200 ? text(v, "client_id") : "";
     if (!clientId_.empty()) return done(Answer::good(""));
@@ -620,7 +787,10 @@ void Host::client(Ready done) {
 
 // Signing in: YouGame's page in the player's browser -------------------------------------------------
 
-void Host::signIn(Answered done) {
+void Host::signIn(Answered done, bool replaceDamaged) {
+#ifdef YOUGAME_DEV_SITE
+  return done(Answer::bad("unavailable", "This test copy plays without a YouGame account."));
+#endif
   if (!refresh_.empty()) return done(Answer::bad("alreadySignedIn", "You're already signed in to YouGame."));
   if (starting_) return done(Answer::bad("busy", "Your browser is opening."));
   // Asked again while the page waits: the same page, not a second code.
@@ -628,22 +798,31 @@ void Host::signIn(Answered done) {
     platform_.openBrowser(code_.page);
     return done(Answer::good(code_.opened));
   }
-  starting_ = true;
-  client([this, done](const Answer& a) {
-    if (a.ok) return startSignIn(done);
-    starting_ = false;
-    done(a);
-  });
+  // A game can also open the sign-in page automatically. Only an explicit
+  // repair request authorizes replacing the exact damaged entry we reported.
+  if (!damaged_.empty() && !replaceDamaged)
+    return done(Answer::bad("damaged_sign_in", "Your saved sign-in is damaged. Choose Sign in again."));
+  if (replaceDamaged && damaged_.empty())
+    return done(Answer::bad("busy", "Your saved sign-in changed. Try again."));
+  replaceDamaged_ = replaceDamaged ? damaged_ : "";
+  code_ = {};
+  starting_ = std::move(done);
+  const auto run = ++runs_;
+  client([this](const Answer& a) {
+    if (a.ok) return startSignIn();
+    std::exchange(starting_, Answered{})(a);
+  }, run);
 }
 
-void Host::startSignIn(Answered done) {
+void Host::startSignIn() {
   HttpRequest r;
   r.method = "POST";
   r.url = site_ + "/oauth/device_authorization";
   r.type = "application/x-www-form-urlencoded";
   r.body = form({{"client_id", clientId_}, {"scope", "player"}});
-  http(r, [this, done](HttpReply reply) {
-    starting_ = false;
+  http(r, [this, run = runs_](HttpReply reply) {
+    if (run != runs_) return;
+    auto done = std::exchange(starting_, Answered{});
     const V v = parsed(reply.body);
     Code code;
     code.device = text(v, "device_code");
@@ -655,7 +834,7 @@ void Host::startSignIn(Answered done) {
     const int64_t expires = v.integer("expires_in", 30, 3600).value_or(600);
     code.until = loop_.now() + expires * 1000;
     code.interval = v.integer("interval", 1, 120).value_or(5) * 1000;
-    code.run = ++runs_;
+    code.run = run;
     const bool opened = platform_.openBrowser(code.page);
     // The code goes with every answer, as the desktop app's does: a browser that "opened" may never
     // show (no screen, over ssh, Linux without a desktop), and the player can type it on any device.
@@ -717,12 +896,20 @@ void Host::storeDevice() {
   if (stopped_ || deviceUntil_ <= 0) return;
   const auto lock = platform_.lock(site_ + "/" + slug_);
   if (lock) {
-    // Device approval started signed out. Do not overwrite a later login.
+    // Recheck under lock after browser approval. A changed or inaccessible slot wins.
     const auto saved = text(kept(), "refresh");
-    if (!saved.empty() && saved != refresh_) deviceUntil_ = -1;
-    else if (save()) { deviceUntil_ = 0; return; }
+    const bool allowed = replaceDamaged_.empty() ? !unread_ && (saved.empty() || saved == refresh_)
+                                                  : damaged_ == replaceDamaged_;
+    replaceDamaged_.clear();
+    if (allowed && save()) {
+      deviceUntil_ = 0;
+      damaged_.clear();
+      unread_ = false;
+      return;
+    }
   }
-  if (loop_.now() >= deviceUntil_) {
+  // Retry lock contention only. A refusal is final for this device approval.
+  if (lock || loop_.now() >= deviceUntil_) {
     deviceUntil_ = -1;
     platform_.log("signed in for this run only");
     return;
@@ -731,10 +918,18 @@ void Host::storeDevice() {
 }
 
 void Host::signOut(Answered done) {
-  if (refresh_.empty()) return done(Answer::good("{}"));
+  if (refresh_.empty() && rejected_.empty())
+    return done(unread_ ? Answer::bad("busy", STORE_UNREAD) : Answer::good("{}"));
   const auto held = held_ || deviceUntil_ ? held_ : platform_.lock(site_ + "/" + slug_);
   if (!held && !deviceUntil_) return done(BUSY);
-  adopt();
+  if (refresh_.empty()) {  // Retry only the local cleanup of an already rejected session.
+    if (!eraseStored()) return done(SIGN_OUT_FAILED);
+    rejected_.clear();
+    return done(Answer::good("{}"));
+  }
+  if (!adopt() && unread_) return done(Answer::bad("busy", STORE_UNREAD));
+  // A sign-in that stays in the store would be back within seconds. So nothing else ends before it is gone.
+  if (!eraseStored()) return done(SIGN_OUT_FAILED);
   HttpRequest r;
   r.method = "POST";
   r.url = site_ + "/oauth/revoke";
@@ -743,7 +938,7 @@ void Host::signOut(Answered done) {
   forget();
   http(r, [](HttpReply) {});
   done(Answer::good("{}"));
-  signedOut();
+  signedOut(true);
 }
 
 void Host::playerSeat(const V& m, Answered done) {
@@ -857,10 +1052,14 @@ void Host::who(std::function<void()> done) {
   });
 }
 
+bool Host::hasAccess() const {
+  return !refresh_.empty() && !access_.empty() && loop_.now() < accessUntil_;
+}
+
 // Good when access_ works now. One refresh at a time.
 void Host::token(bool fresh, Ready done) {
   if (refresh_.empty()) return done(SIGNED_OUT);
-  if (!fresh && !access_.empty() && loop_.now() < accessUntil_) return done(Answer::good(""));
+  if (!fresh && hasAccess()) return done(Answer::good(""));
   waiting_.push_back(std::move(done));
   if (waiting_.size() == 1) refresh(0);
 }
@@ -877,6 +1076,7 @@ void Host::refresh(int waited) {
       return;
     }
     if (!adopt()) {
+      if (unread_) return refreshed(Answer::bad("busy", STORE_UNREAD));
       forget();
       signedOut();
       return refreshed(SIGNED_OUT);
@@ -900,9 +1100,11 @@ void Host::spend(int tries) {
       return;
     }
     if (reply.status == 400 && text(parsed(reply.body), "error") == "invalid_grant") {
+      const bool erased = eraseStored();
+      if (!erased) rejected_ = sha256Hex(stale_.empty() ? refresh_ : stale_);
       forget();
       signedOut();
-      return refreshed(SIGNED_OUT);
+      return refreshed(erased ? SIGNED_OUT : SIGN_OUT_FAILED);
     }
     refreshed(reply.status == 0 ? OFFLINE : reply.status == 401 ? Answer::bad("notAvailable", "This game isn't on YouGame right now.") : BUSY);
   });
@@ -917,7 +1119,7 @@ void Host::refreshed(const Answer& a) {
 
 // Finding a match ----------------------------------------------------------------------------------
 
-// This machine as the site names a build's system (desktop/src/outside-build.ts hostSystem); null on one it has none for.
+// This machine as the site names a build's system; null on one it has none for.
 const char* Host::hostSystem() {
 #if defined(_WIN32)
 #define YG_OS "windows"
@@ -940,7 +1142,7 @@ const char* Host::hostSystem() {
 #undef YG_CPU
 }
 
-// The game's version as the site may be told it (outside-build.ts copyVersionOf): trimmed, printable ASCII, 1 to 64.
+// The game's version as the site may be told it: trimmed, printable ASCII, 1 to 64.
 std::string Host::copyVersion(const std::string& v) {
   const size_t a = v.find_first_not_of(" \t\r\n"), b = v.find_last_not_of(" \t\r\n");
   if (a == std::string::npos) return "";
@@ -955,7 +1157,7 @@ std::string Host::copyVersion(const std::string& v) {
 void Host::byFile(std::function<void(HttpReply)> done) {
   HttpRequest r;
   r.url = site_ + "/api/native/builds/by-file?slug=" + encode(slug_) + "&sha256=" + programSha_;
-  // As the app's own lookup sends them (desktop/src/outside-build.ts): with the game's version and this machine's
+  // As the app's own lookup sends them: with the game's version and this machine's
   // system the site can name the listing's build for a copy no build row names, so an older copy hears
   // "update to play online" from the ticket route instead of "doesn't recognise this copy".
   if (!version_.empty()) r.url += "&version=" + encode(version_);
@@ -1007,17 +1209,29 @@ void Host::build(Ready done) {
   });
 }
 
+// A signed-in search by connect code. Without "private" the same field names a friend (the friend mode).
+static bool accountDirect(const V& m) { return m.str("queue") == "private" && connectCode(text(m, "direct")); }
+
 void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, int)> done) {
+  if (m.get("opponent_game") && (text(m,"direct").find_first_not_of(" \t\r\n")==std::string::npos ||
+                                 !opponentGameId(text(m,"opponent_game"))))
+    return done(Answer::bad("badRequest", "Choose a game for the opponent's code."),0);
   build([this, m, tries, fresh, done](const Answer& known) {
-    if (!known.ok) return done(known, 0);
-    token(fresh, [this, m, tries, fresh, done](const Answer& ready) {
+    // A cup takes a program the site doesn't know, or only stands a build in for, as one that names no build: its
+    // code is checked against the account, and rooms compares the gameplay files. Not one that is out of date.
+    const bool unnamed = rankedRequest(m) && m.str("mode")=="cup" && !programSha_.empty() && (standIn_ || known.code=="unknown_build");
+    if (!known.ok && !unnamed) return done(known, 0);
+    token(fresh, [this, m, tries, fresh, done, unnamed](const Answer& ready) {
       if (!ready.ok) return done(ready, 0);
-      // The page's own request for a native game (web/src/components/Player.tsx, "mpTicket").
+      // The page's own request for a native game.
       Object o;
-      o.str("slug", slug_).str("native_build", buildId_).str("player_id", anonymousId_).str("name", playerName_.empty() ? "Player" : playerName_);
+      o.str("slug", slug_);
+      if (!unnamed) o.str("native_build", buildId_);
+      o.str("player_id", anonymousId_).str("name", playerName_.empty() ? "Player" : playerName_);
       const bool ranked = rankedRequest(m);
       const bool casualGroup = teamRequest(m);
       const bool hosted = !ranked && !casualGroup && privateInvite(m);
+      const bool direct = !ranked && !casualGroup && !hosted && accountDirect(m);
       if ((m.get("cup") || m.str("mode")=="cup") &&
           (!ranked || m.str("mode")!="cup" || !cupCode(text(m,"cup"))))
         return done(Answer::bad("cup_unknown", "That match code isn't right. Check it and try again."), 0);
@@ -1032,7 +1246,7 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
         if (m.get("local_players")) o.num("local_players",1);
         if (const auto* pair=m.get("omc_pair")) o.raw("omc_pair",dump(*pair));
       } else if (ranked) {
-        if (!validPublicRequest(m,false) || standIn_ || programSha_.size()!=64 ||
+        if (!validPublicRequest(m,false) || (standIn_ && !unnamed) || programSha_.size()!=64 ||
             programSha_.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)
           return done(Answer::bad("search_unavailable", "Ranked isn't available right now"), 0);
         if (m.str("mode")=="cup") o.str("cup",text(m,"cup"));
@@ -1042,8 +1256,22 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
         if (!writeGroupTicket(m, o))
           return done(Answer::bad("badRequest", "Invalid private match details. Reopen the invite."), 0);
       } else {
-        o.str("queue", m.flag("ranked").value_or(false) ? "ranked" : "casual");
-        for (const char* key : {"links_flag", "players", "mode", "lobby", "public", "direct", "room", "local_players", "omc_seats", "omc_major", "omc_minor"})
+        const bool create=m.get("create_room") || m.get("room_code");
+        // No room_code at all: the site makes one. One that is there has to be right.
+        if (create && (m.flag("create_room")!=true || (m.get("room_code") && !externalRoom(text(m,"room_code"))) || m.get("room") || m.get("direct")))
+          return done(Answer::bad("bad_options",ROOM_UNAVAILABLE),0);
+        if ((create || direct || shortRoom(text(m,"room"))) && (!m.integer("players",2,2) || m.flag("ranked")==true))
+          return done(Answer::bad("bad_options",ROOM_UNAVAILABLE),0);
+        if (direct && (create || m.get("room")))
+          return done(Answer::bad("bad_options",ROOM_UNAVAILABLE),0);
+        const bool closed = codeRequest(m);
+        o.str("queue", closed ? "private" : m.flag("ranked").value_or(false) ? "ranked" : "casual");
+        if (closed) {
+          o.flag("public", false).str("visibility", "invite");
+          for (const char* key : {"opponent_game", "create_room", "room_code"})
+            if (const V* value = m.get(key)) o.raw(key, dump(*value));
+        } else if (const V* value = m.get("public")) o.raw("public", dump(*value));
+        for (const char* key : {"links_flag", "players", "mode", "lobby", "direct", "room", "local_players", "omc_seats", "omc_major", "omc_minor"})
           if (const V* value = m.get(key)) o.raw(key, dump(*value));
         if (text(m, "afterMatch") == "stay") o.str("after_match", "stay");
       }
@@ -1058,21 +1286,25 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
       if (const std::string key = text(m, "omc_session");
           key.size() == 64 && key.find_first_not_of("0123456789abcdef") == std::string::npos)
         o.str("omc_session", key);
-      // The game's own matchmaker (Match::find puts it on the request; crossplay MATCHMAKER-PROTOCOL.md own_mm): the site
+      // The game's own matchmaker (Match::find puts it on the request): the site
       // signs it, and rooms never pairs two seats with the same one. Only 1-32 of a-z 0-9 - goes on.
       if (const std::string om = text(m, "own_mm");
-          !hosted && !om.empty() && om.size() <= 32 && om.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
+          !hosted && ownName(om)) {
         o.str("own_mm", om);
-      // The game's own version, as the app's ticket sends it (desktop local-channel.ts copy_version): a copy the site
-      // stood a listed build in for plays in its own version's pool (web lib/native-online-current.ts), never the
+        if (const std::string key = text(m, "own_mm_key");
+            !ranked && !casualGroup && !codeRequest(m) && !m.get("direct") && !m.get("room") &&
+            !m.get("create_room") && m.flag("ranked")!=true && ownName(key)) o.str("own_mm_key", key);
+      }
+      // The game's own version, as the app's ticket sends it: a copy the site
+      // stood a listed build in for plays in its own version's pool, never the
       // listed build's.
-      if (!version_.empty()) o.str("copy_version", version_);
-      // For the pool's build-pair record only, never matching (web lib/pool-build-pairs.ts): the program this seat
+      if (!version_.empty() && !unnamed) o.str("copy_version", version_);
+      // For the pool's build-pair record only, never matching: the program this seat
       // runs, and the name and version the game's omc HELLO gives (Match::find puts it on the request).
-      if (programSha_.size() == 64) o.str("copy_sha256", programSha_);
+      if (programSha_.size() == 64 && !unnamed) o.str("copy_sha256", programSha_);
       if (const std::string name = text(m, "copy_build"); !name.empty() && name.size() <= 256) o.str("copy_build", name);
       // The site stood the live build in for this copy (by-file `by: "listing"`): it pools the copy by its own version.
-      if (standIn_) o.str("copy_by", "listing");
+      if (standIn_ && !unnamed) o.str("copy_by", "listing");
       if (agentTest) o.flag("omc_agent_test", true);  // an agent test seat, signed in or a guest: production refuses it (not agent_test: the online suites' queue-apart mark)
       HttpRequest r;
       r.method = "POST";
@@ -1083,11 +1315,35 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
       http(r, [this, m, tries, fresh, done, requestPlayer = player_](HttpReply reply) {
         if (requestPlayer != player_) return done(SIGNED_OUT, 0);  // signed out while the site answered
         const V v = parsed(reply.body);
+        const bool direct = accountDirect(m);
+        const bool closed = codeRequest(m);
+        // What the site says about a search by code. "direct" is a transport flag, only direct_code acknowledges it.
+        const auto echo = [&v](Object& out) {
+          for (const char* key : {"direct_code", "opponent_code", "opponent_game", "create_room", "room_code", "code_shared"})
+            if (const V* value = v.get(key)) out.raw(key, dump(*value));
+        };
+        if (closed && reply.status == 202) {
+          if (m.get("direct") && v.flag("direct_code") != true)
+            return done(Answer::bad("unsupported", "Direct matches aren't available here yet."), 0);
+          if (text(v, "code") != "waiting") return done(Answer::bad("badAnswer", "This search is unavailable."), 0);
+          int delay = reply.retryAfter;
+          for (const char* key : {"retryAfter", "retry_after"})
+            if (const auto n = v.integer(key, 0, 86400)) delay = std::max(delay, int(*n));
+          // The site holds a search for 15 seconds, so ask again well before that.
+          Object waiting;
+          waiting.flag("waiting", true).str("code", "waiting").num("retryAfter", std::clamp(delay, 5, 86400));
+          echo(waiting);
+          if (!text(v, "room").empty()) waiting.str("room", text(v, "room"));
+          return done(Answer::good(waiting.text()), 0);
+        }
         if (reply.status == 200 && !text(v, "ticket").empty()) {
           Object out;
+          if (closed) echo(out);
           for (const char* key : {"url", "ticket", "room", "queue", "rating", "rank", "ice", "server", "world", "playlist", "reason",
-                                  "bestOf", "winsRequired", "rulesVersion", "direct", "tourney"})
+                                  "bestOf", "winsRequired", "rulesVersion", "direct", "tourney", "account"})
             if (const V* value = v.get(key)) out.raw(key, dump(*value));
+          if (closed && shortRoom(text(m,"room")))
+            if (const V* host = v.get("room_host")) out.raw("room_host", dump(*host));
           if (rankedRequest(m)) {
             const bool cup=m.str("mode")=="cup";
             if (v.str("mode")!=m.str("mode") || (cup ? !v.get("cup") || v.get("cup")->type!=V::Type::Object : v.flag("bo3")!=true) ||
@@ -1121,22 +1377,26 @@ void Host::ticket(const V& m, int tries, bool fresh, std::function<void(Answer, 
         }
         Answer why = refusal(reply, v);
         if (reply.status == 401) why = SIGNED_OUT;
+        if (direct && reply.status == 429) why = Answer::bad("rate", "Too many tries. Try again in a minute.");
+        // A Direct lookup has no room yet. Keep the site's reason for the game.
+        if (m.flag("create_room") == true || shortRoom(text(m, "room")))
+          roomWords(why, reply.status, v, text(m, "room"), text(m, "mode"));
         if (!m.get("cup")) platform_.log("match refused: " + std::to_string(reply.status) + " " + why.code);
         int after = reply.retryAfter;
         for (const char* key : {"retryAfter", "retry_after"})
-          if (const auto n = v.integer(key, 1, 86400)) after = static_cast<int>(*n);
+          if (const auto n = v.integer(key, 1, 86400)) after = std::max(after,static_cast<int>(*n));
         done(why, after);
       });
     });
   });
 }
 
-// A guest's search of a shared pool (crossplay MATCHMAKER-PROTOCOL.md section 3; web app/api/omc/queue/route.ts): the
+// A guest's search of a shared pool: the
 // queue Find's session key (omc_seed, Match::findKey) signs the request, the guest player key delegates the seat, and
 // the answer's socket opens exactly as written with its upgrade signed by the same key (Rooms::guest). No account.
 struct Host::OmcAsk {
-  std::string mode, channel, name, build, om, fingerprint, engineRelease, profile, pub, player, room;
-  std::string direct, ownCode, alias, pairId, partner, cup;
+  std::string mode, channel, name, build, om, omKey, fingerprint, engineRelease, profile, pub, player, room;
+  std::string direct, ownCode, opponentGame, alias, pairId, partner, cup;
   bool create = false, linkVersion = false;
   bool coded() const { return create || !direct.empty() || shortRoom(room); }
   bool privateRoom() const { return coded() || !room.empty(); }
@@ -1160,7 +1420,7 @@ void Host::omcQueue(const V& m, Answered done, std::shared_ptr<const OmcSession>
   // Only the fields the body needs, never `m` itself (its omc_seed).
   auto ask = std::make_shared<OmcAsk>();
   ask->mode = text(m, "mode").empty() ? "unranked" : text(m, "mode");
-  ask->channel = text(m, "channel"), ask->name = text(m, "name"), ask->build = text(m, "copy_build"), ask->om = text(m, "own_mm");
+  ask->channel = text(m, "channel"), ask->name = text(m, "name"), ask->build = text(m, "copy_build"), ask->om = text(m, "own_mm"), ask->omKey = text(m, "own_mm_key");
   ask->fingerprint = fingerprint, ask->profile = profile, ask->pub = pub, ask->seat = seatAsk;
   ask->engineRelease = text(m, "omc_engine_release");
   ask->player = text(m, "player_name");
@@ -1175,6 +1435,9 @@ void Host::omcQueue(const V& m, Answered done, std::shared_ptr<const OmcSession>
   ask->linkVersion = m.integer("omc_link", 1, 1).has_value();
   ask->direct = text(m, "direct");
   ask->ownCode = text(m, "connect_code");
+  ask->opponentGame = text(m, "opponent_game");
+  if (m.get("opponent_game") && (ask->direct.empty() || !opponentGameId(ask->opponentGame)))
+    return done(Answer::bad("bad_options", "Choose a game for the opponent's code."));
   const bool direct = m.get("direct") || m.get("connect_code");
   if ((direct && (!connectCode(ask->direct) || !connectCode(ask->ownCode) || ask->direct == ask->ownCode)) ||
       (m.get("create_room") && !ask->create) ||
@@ -1246,16 +1509,19 @@ void Host::omcSeat(std::shared_ptr<const OmcSession> session, std::shared_ptr<Om
     body.raw("omc_pair", Object().str("id", ask->pairId).str("partner", ask->partner).str("sig", omcBase64(sig)).text());
   }
   if (!ask->direct.empty()) body.str("direct", ask->direct).str("connect_code", ask->ownCode);
+  if (!ask->direct.empty() && !ask->opponentGame.empty()) body.str("opponent_game", ask->opponentGame);
   if (!ask->cup.empty()) body.str("cup",ask->cup);
   if (ask->create) body.flag("create_room", true);
   if (!ask->alias.empty()) body.str("room_code", ask->alias);
   if (!ask->room.empty()) body.str("room", ask->room);
   if (ask->privateRoom() && !ask->seats.empty()) body.str("queue", "private");
   if (!build.empty() && build.size() <= 256) body.str("build", build);
-  // The game's own matchmaker (crossplay MATCHMAKER-PROTOCOL.md own_mm), signed into the ticket as `om`.
-  if (!om.empty() && om.size() <= 32 && om.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos)
+  // The game's own matchmaker, signed into the ticket as `om`.
+  if (ownName(om)) {
     body.str("own_mm", om);
-  // An agent's test copy (web lib/agent-test-mark.ts): production answers it and seats nothing. Its run's pool tag goes
+    if (!ask->privateRoom() && !ask->linkVersion && ask->cup.empty() && ask->mode!="bo3" && ownName(ask->omKey)) body.str("own_mm_key", ask->omKey);
+  }
+  // An agent's test copy: production answers it and seats nothing. Its run's pool tag goes
   // in the user agent (agent_test.hpp onlineUserAgent), which the route reads on staging.
   if (agentTest) body.flag("omc_agent_test", true);
   // What the game calls its player, for others to read. The site screens it and may change it; it names nobody.
@@ -1314,7 +1580,11 @@ void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<Om
       }
       const std::string socket = text(v, "socket");
       if (ask->privateRoom()) {
+#ifdef YOUGAME_DEV_SITE
+        const std::string origin = devRooms;
+#else
         const std::string origin = site_ == "https://yougame.co" ? "wss://rooms.yougame.co" : "wss://rooms-staging.yougame.co";
+#endif
         if (room.empty() || socket.rfind(origin + "/match?", 0) == 0)
           return done(Answer::bad("unsupported", ROOM_UNAVAILABLE));
         if (!Rooms::validCode(room) || (!ask->coded() && room != ask->room) || socket.rfind(origin + "/", 0) != 0)
@@ -1327,12 +1597,14 @@ void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<Om
       if (ticket.empty()) return done(Answer::bad("badAnswer", "YouGame's queue answered a socket this game can't open."));
       Object out;
       out.str("ticket", ticket).str("queue", text(v, "queue")).str("mode", text(v, "mode"));
+      if (const std::string account = text(v, "account"); !account.empty()) out.str("account", account);
       if (!ask->cup.empty()) out.raw("cup",dump(*v.get("cup")));
       if (v.flag("bo3") == true) out.flag("bo3", true);
       if (ask->privateRoom()) {
         out.str("room", room);
         if (shortRoom(alias) && (ask->alias.empty() || ask->alias == alias)) out.str("room_code", alias);
         if (!ask->alias.empty() && ask->alias == alias && v.flag("code_shared") == true) out.flag("code_shared", true);
+        if (const V* host = v.get("room_host")) out.raw("room_host", dump(*host));
       }
       if (!ask->seats.empty()) {
         V seats;
@@ -1365,17 +1637,9 @@ void Host::omcPost(std::shared_ptr<const OmcSession> session, std::shared_ptr<Om
       if (reply.status == 429) why.code = "rate";
       if ((reply.status == 500 || reply.status == 502 || reply.status == 504) && text(v, "code").empty())
         why.code = "busy";
-      if (reply.status == 409 && shortRoom(ask->room) && why.code == "room_mode") {
-        const auto mode = text(v, "mode");
-        if (ask->mode != mode && (mode == "2v2" || mode == "ffa")) why.roomMode = mode;
-        else why.error = "This room isn't available right now.";
-      }
+      roomWords(why, reply.status, v, ask->room, ask->mode);
       if (why.code == "bad_code") why.error = "That isn't a connect code (like ABCD#123)";
       if (why.code == "own_code") why.error = "That's your own code. Enter your opponent's.";
-      if (why.code == "no_room") why.error = "Room not found.";
-      if (why.code == "room_full") why.error = "Room is full.";
-      if (why.code == "build_mismatch") why.error = "Your game version differs from the host's.";
-      if (why.code == "removed") why.error = "The host removed you from this room.";
       if (why.code == "rate") why.error = "Too many tries. Try again in a minute.";
       if (why.code == "search_unavailable") why.error = "This search is unavailable.";
       if (why.code == "busy") why.error = "Busy. Try again.";

@@ -15,7 +15,7 @@ app, the feedback call can open the game's YouGame page in the player's browser.
 Pin a release tag (each tag is also a zip on the repo's Releases page):
 
 ```sh
-git clone --depth 1 --branch v0.1.28 https://github.com/yougame-co/yougame-native
+git clone --depth 1 --branch v0.1.38 https://github.com/yougame-co/yougame-native
 ```
 
 | Path | What it is |
@@ -110,12 +110,12 @@ finish. macOS, Linux, a game run as administrator and `YG__START_GET_INSTALL 0` 
 instead (`YG_START_OFFERED`). The window's height follows its text.
 `tests/yougame_start_render.c` (Windows only) lays out the window offscreen at 100% to 300% for
 four names, fails if a button leaves the text column or the panel's name leaves the panel, and
-saves pictures for "Melee Unlocked" at 100%, 150% and 200%. The administrator window has one button, **Play offline**, which
+saves pictures for "Rocket Runners" at 100%, 150% and 200%. The administrator window has one button, **Play offline**, which
 starts the game (`YG_START_DECLINED`). It waits for an answer, and every answer and every failure
 returns, so the game starts as usual. The words for every state are built in one place in the
 header (`yg__start_compose`), shared by every system. YouGame is "a free app", never "the free app".
 
-- `name`: the game's name as the window prints it ("Play Melee Unlocked online"). 1 to 40 letters,
+- `name`: the game's name as the window prints it ("Play Rocket Runners online"). 1 to 40 letters,
   digits, spaces and `. , ' - : ! & + ( )`; empty or anything else and the window says "this game".
 - `needs`: set to 1 for a game that needs YouGame to run at all. The other button is **Quit**
   (`YG_START_DECLINED`: quit the game), the words drop "online", and it asks at every start.
@@ -185,15 +185,12 @@ with stack garbage in `update_to`/`update_to_cap` can be written through on `YG_
 Callers of the older header that set only `update_to` and `update_to_cap` get the version too; without
 the magic, the buffer is left as the game set it on other results.
 
-**The update marker** is the app's half (desktop PR 1777): right before it quits to install, it writes
+**The update marker** is the app's half: right before it quits to install, it writes
 one line of UTF-8 JSON, `{"v":1,"from":"0.13.1412","to":"0.13.1415","at":1763106830000}` (`at` = epoch
 milliseconds when it quit), to `updating.json` in its profile folder (Electron's `userData`). For
 production the hook reads **two** folders, `%APPDATA%\yougame-desktop\` first, then
 `%APPDATA%\YouGame\`; the first valid marker wins. `yougame-desktop` is the folder the packaged app
-uses: it has no `productName` in `desktop/package.json` (`YouGame` is set only in
-`electron-builder.yml`, for the installer and program names), so Electron names `userData` after the
-package name, and `main.ts` sets `userData` only for staging, dev, the agent-test profile and foreign
-copies (`desktop/WINDOWS_HANDOFF.md` agrees). `YouGame` is read as well so a later build that adds a
+uses. `YouGame` is read as well so a later build that adds a
 `productName`, which would move the folder, keeps working with games already shipped. Staging reads
 two folders, `%APPDATA%\YouGame Staging\` first, then `%APPDATA%\YouGame Staging (agent build)\`
 (its name until 11-15, kept by an install whose one-time rename failed). The hook finds `%APPDATA%` with
@@ -257,7 +254,7 @@ accepts a connect; Linux tries `$XDG_RUNTIME_DIR/yougame[-staging]/sdk-v1.sock` 
 `/run/user/<uid>/yougame[-staging]/sdk-v1.sock`, then the Mac-style `/tmp` path. A socket counts only
 when it and its 0700 parent folder belong to the current user; the connect is non-blocking, waits at
 most 100 ms and sends nothing. A busy listen queue counts as running; a stale socket does not. These
-follow `desktop/src/local-channel.ts` (`channelAddress`) and `yougame.h`.
+follow `yougame.h`.
 
 **Installed** means on Windows an open command under
 `HKCU\Software\Classes\yougame[-staging]\shell\open\command` (else the merged HKCR view); on Mac a
@@ -328,7 +325,7 @@ by the held file's own final path (`version.dll` has no handle-based call) and c
 held file just before and just after, not read from the handle itself. The signer pin is the
 certificate's names (CN, O, issuer), not its key, so another company legally named Fluo Inc. with a
 Microsoft identity-verified certificate would pass; locality, state and country are not pinned
-because the certificate's locality is expected to change at renewal (`desktop/WINDOWS_SIGNING.md`). Revocation is not
+because the certificate's locality is expected to change at renewal. Revocation is not
 checked. The "Get YouGame" page opens in a browser running at the game's own
 rights.
 
@@ -380,7 +377,7 @@ The Windows version in the example does not establish Linux support. Leave it un
 version is known. An older app would open its full window.
 
 The hook will only start an AppImage registered by the desktop app. The app writes its entry at
-each start (`desktop/src/linux-desktop.ts`). The hook checks the following before launch.
+each start. The hook checks the following before launch.
 
 1. The first default handler for the scheme in the user's `mimeapps.list` must be
    `yougame.desktop` or, for staging, `yougame-staging.desktop`. Added associations and MIME
@@ -824,7 +821,7 @@ well formed: the seat and team exist, at most `fighters` fighters, no character 
 
 ## Platforms and how the game was started
 
-Checked on 2026-11-13 by reading the YouGame app's code (`desktop/src/local-channel.ts`), not by
+Checked on 2026-11-13 by reading the YouGame app's code, not by
 running it.
 
 - **Started by the YouGame app.** On Windows the game always gets its lines over stdin and stdout.
@@ -988,7 +985,7 @@ does not push its area yet. A browser game uses the web SDK's
 
 ### A game that runs from the player's disc
 
-A game that reads the player's own disc image (an emulator, or a port such as Melee Unlocked that
+A game that reads the player's own disc image (an emulator, or a port such as Rocket Runners that
 loads the player's ISO) calls `yg_report_disc(path)` once it has loaded the image, with the file's
 absolute UTF-8 path. YouGame keeps the path and, when the player next opens the game's page in the
 full YouGame app (also after the mini app hands over to it), checks that file against the listing's

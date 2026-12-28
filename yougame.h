@@ -292,7 +292,7 @@ long long yg_match_state(int open, yg_callback cb, void *user);
 /* period YG_PERIOD_*; limit 1..100 (0: 10); friends: only the player and their friends. */
 long long yg_leaderboard(int period, int limit, int friends, yg_callback cb, void *user);
 /* Social, chat, cups and replays: read cb's result_json with yg_json_* as in sdk.md. */
-/* Friends and incoming and outgoing requests. Each action below asks the player first. */
+/* Friends and incoming and outgoing requests. Standalone games supply the confirmation UI. */
 long long yg_friends_list(yg_callback cb, void *user);
 /* Social. NULL username gets your profile. List 1-40 bell rows before listening for new ones.
  * Only read_all marks the entire bell. An empty status clears the line beside this game. */
@@ -312,15 +312,26 @@ long long yg_invites_accept(const char *invite, yg_callback cb, void *user);
 long long yg_invites_decline(const char *invite, yg_callback cb, void *user);
 long long yg_together_invite(const char *username, yg_callback cb, void *user);
 long long yg_together_join(const char *username, yg_callback cb, void *user);
-/* Ask to add this username as a friend. */
+/* Deprecated since 0.1.35. When rebuilt with this header, these calls omit approval.
+ * Standalone games receive not_approved. The app can still ask the player.
+ * Use the matching _with_approval call with approved=1 only on the player's press. */
+#if defined(_MSC_VER)
+#define YG__FRIEND_DEPRECATED(message) __declspec(deprecated(message))
+#elif defined(__clang__) || defined(__GNUC__)
+#define YG__FRIEND_DEPRECATED(message) __attribute__((deprecated(message)))
+#else
+#define YG__FRIEND_DEPRECATED(message)
+#endif
+YG__FRIEND_DEPRECATED("Use yg_friends_add_with_approval after the player presses Add")
 long long yg_friends_add(const char *username, yg_callback cb, void *user);
-/* Accept this username's request. */
+YG__FRIEND_DEPRECATED("Use yg_friends_accept_with_approval after the player presses Accept")
 long long yg_friends_accept(const char *username, yg_callback cb, void *user);
+#undef YG__FRIEND_DEPRECATED
 /* Decline this username's request. */
 long long yg_friends_decline(const char *username, yg_callback cb, void *user);
 /* Withdraw the request sent to this username. */
 long long yg_friends_cancel(const char *username, yg_callback cb, void *user);
-/* End the friendship with this username. */
+/* End the friendship in the app. Standalone games should offer yg_friends_page_url(). */
 long long yg_friends_remove(const char *username, yg_callback cb, void *user);
 /* Own standing. NULL mode for the default, nonzero history for recent results where supported. */
 long long yg_get_rank(const char *mode, int history, yg_callback cb, void *user);
@@ -522,6 +533,18 @@ int yg_pads_latest(int seat, yg_pad *out, uint64_t *seq);
  * and copies it, NUL-terminated, only when it fits (cap > length). seq (may be NULL): how many have
  * come, so a new one shows. Any thread. */
 size_t yg_controls_latest(char *out, size_t cap, uint64_t *seq);
+/* The GameCube adapter, held by the YouGame app and shared with a game it started whose
+ * yougame-native.json says "controllers": "mirror" (Windows, and Mac and Linux builds in the app's
+ * sandbox). The report is the adapter's own 37 bytes, all four ports. Nothing to ask for in caps.
+ *  1: the latest report, copied. reports (may be NULL) grows by one with each one read.
+ *  0: the app looks after the adapter, but none is plugged in or sending now. Don't open it yourself.
+ * -1: the app shares none (started alone, or an app that doesn't know this): open it yourself.
+ * Any thread, as often as you like. */
+#define YG_ADAPTER_REPORT 37
+int yg_adapter_latest(unsigned char report[YG_ADAPTER_REPORT], uint64_t *reports);
+/* Each port's motor, 0 or 1. Reaches the controllers on Windows only (the app's share is read-only
+ * elsewhere). 1: handed over, 0: not. */
+int yg_adapter_rumble(const unsigned char on[4]);
 /* For another client on the same channel (yougame_net.h): the shared request counter, and one
  * raw line to the app ("\n" added when missing). 0 queued, -1 refused. */
 long long yg_next_id(void);
@@ -559,6 +582,84 @@ int yg_valid_slug(const char *slug); /* ^[a-z0-9-]{1,80}$ */
 /* `<site>/g/<slug>?feedback=bug|idea|1` (site NULL: https://yougame.co). Its length, or -1 when the
  * slug or site is not valid or out is too small (then out is ""). */
 long yg_feedback_page_url(const char *site, const char *slug, int kind, char *out, size_t out_size);
+
+/* Public standalone launcher protocol. Each line starts with yg and a space, then a JSON
+ * object with id, type and the fields below at the top level. A trailing ? means optional.
+ * friendsList       no fields
+ * friendAction      action ("add" or "accept"), username, approved (true only on a player press)
+ * invitesSend       username, mode?, room? (only on a player press)
+ * messagesUnread    watch? (false pauses and replies {watch:false}, true or omitted resumes silently)
+ * messagesRead      username, before? (ISO timestamp), opened? (true only on opening the chat)
+ * messagesSend      username, text (only on a player press)
+ * presenceHeartbeat session (UUID), end? (boolean)
+ * Replies carry re (the request id), ok and either result or code and error.
+ * Keep private messages and room identifiers out of logs, files and error strings.
+ *
+ * Standalone social calls use yg_result.result_json and these fixed refusal codes.
+ * signedOut - Sign in to YouGame.
+ * unreachable - Check your connection and try again.
+ * limit - Too many requests. Wait retry_after_seconds when supplied.
+ * busy - YouGame is busy. Try again shortly.
+ * forbidden - Check your account permissions on YouGame.
+ * not_found - Refresh the list or check the username.
+ * conflict - Refresh before repeating the action.
+ * bad_request - Check the supplied fields.
+ * badReply - YouGame returned an unreadable reply. Try again.
+ * not_approved - Ask the player to confirm the action.
+ * on_yougame - Manage friends on the YouGame friends page.
+ * no_request - The request is gone. Refresh the list.
+ * blocked - Contact is blocked. Choose another player.
+ * private - Privacy settings prevent this action. Choose another player.
+ * self - Choose someone other than yourself.
+ * age_denied - Check your account on YouGame.
+ * age_unavailable - YouGame could not check the account. Try again.
+ * not_friends - Add this player as a friend first.
+ * friends_held - This game has friends play turned off.
+ * match_room - Invite from your own lobby.
+ * gone - The lobby ended. Start another.
+ * not_tester - Invite the player to test the game first.
+ * test_build - Open the current build on YouGame.
+ * orca_channel - Both players need the same release channel.
+ * agent_wall - Choose another player.
+ * sign_in_again - Sign in again to allow private messages.
+ * empty_message - Write a message first.
+ * long_message - Shorten your message.
+ * filtered - Edit the message before sending again.
+ * notAvailable - Use YouGame for messages when the app is connected.
+ * session_changed - Start a new play session with a fresh UUID.
+ * failed - Try again later.
+ *
+ * To remove a friend, offer this YouGame page. This function opens nothing. */
+const char *yg_friends_page_url(void);
+
+/* Pass approved=1 only when the player explicitly pressed Add or Accept for this username.
+ * The game reports the press. The library cannot verify input. Any other value sends false. */
+long long yg_friends_add_with_approval(const char *username, int approved, yg_callback cb, void *user);
+long long yg_friends_accept_with_approval(const char *username, int approved, yg_callback cb, void *user);
+
+/* Only call when the player explicitly presses Invite for this username. NULL mode selects
+ * the default, NULL room requests a new lobby. Returns {room,to}. Keep room out of logs and URLs. */
+long long yg_invites_send(const char *username, const char *mode, const char *room, yg_callback cb, void *user);
+
+/* Standalone private messages stay in memory. Never log, persist or include text in an error.
+ * messagesUnread returns {total,chats:[{from,unread,at}]} and opts into on_push notifications
+ * of the same shape with type "messagesUnread". No message text. The first page is silent.
+ * New messages can take about a minute to appear. Checks pause from match loading through
+ * match end and back off after errors. Repeated calls share the last answer until the next check.
+ * Starting or resuming checks cannot reopen a refused sign-in store. On a player retry,
+ * refresh the account with hello first. Sign-out, app takeover, shutdown or sign_in_again ends checks.
+ * Sign in again for missing consent. */
+long long yg_messages_unread(yg_callback cb, void *user);
+/* Returns {messages:[{id,from,text,at}],older} oldest first, up to 50 at a time.
+ * NULL before gets the latest page. Pass older as before for the next page, or stop at null.
+ * Use opened=0 for previews. Only pass 1 when the player actually opens this chat. */
+long long yg_messages_read(const char *username, const char *before, int opened, yg_callback cb, void *user);
+/* Only call when the player explicitly presses Send for this text and recipient. Returns {id,at}. */
+long long yg_messages_send(const char *username, const char *text, yg_callback cb, void *user);
+
+/* Supply one UUID per play session. Call about every 25 seconds while playing, then once
+ * with end=1 when play stops. Returns {playing}. No background timer or custom status. */
+long long yg_presence_heartbeat(const char *session, int end, yg_callback cb, void *user);
 
 #ifdef __cplusplus
 }
@@ -606,6 +707,7 @@ long yg_feedback_page_url(const char *site, const char *slug, int kind, char *ou
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -630,7 +732,7 @@ extern "C" {
 #endif
 
 /* ---------------------------------------------------------------------------------------------
- * Limits, from the app's bridge and local channel (desktop/src bridge.ts, local-channel.ts). */
+ * Limits, from the app's bridge and local channel. */
 
 #define YG__STDIO_LINE_MAX ((size_t)48 * 1024 * 1024) /* bridge.ts STDIO_LINE_LIMIT, both ways */
 #define YG__LOCAL_LINE_MAX ((size_t)200 * 1024)        /* contract section 3: full escaped 32 KiB world message plus framing */
@@ -653,7 +755,7 @@ extern "C" {
 #define YG__RELOOK_SLOW 30.0
 /* Set by the looking thread once it has logged a channel that is not this user's. */
 static int yg__said_foreign = 0;
-/* Player pending (contract section 4; desktop/src/local-channel.ts "PLAYER PENDING"): after a hello
+/* Player pending (contract section 4; local channel): after a hello
  * answered playerPending, hello is asked again about 2 s and about 6 s later, unless the player came
  * first (in an answer or the playerArrived push). */
 #define YG__PLAYER_RETRY_1 2.0
@@ -670,6 +772,14 @@ static int yg__said_foreign = 0;
 #define YG__READ_WAIT_MS 250
 #define YG__DEFAULT_SITE "https://yougame.co"
 #define YG__STAGING_SITE "https://staging.yougame.co"
+#ifdef YOUGAME_DEV_SITE
+/* A test build for a site on this computer (online/src/dev_site.hpp): it never looks for a running
+ * YouGame app, whose site is another one. The game and the library are built with the same switch. */
+#define YG__FINDS_APP 0
+#define YG__DEV_SITE "http://127.0.0.1:3221"
+#else
+#define YG__FINDS_APP (!yg__g.fresh_agent)
+#endif
 
 #ifdef YOUGAME_TESTING
 /* Test hooks: the test file sets these. Never defined in a game build. */
@@ -1526,8 +1636,7 @@ static int yg__normalize_site(const char *site, char *out, size_t out_size) {
 }
 
 /* yg_set_feedback_match's values, checked ("": left out). The names, their order, the rules and the
- * encoding are mini/src/feedback.ts MATCH_FIELDS's too: both build the same address, and the mini app
- * refuses any other (mini/tests/feedback-link.test.cjs compares the two). */
+ * encoding must agree with the feedback form, which refuses any other address. */
 #define YG__MATCH_FIELDS 6
 #define YG__MATCH_TEXT_MAX 64
 #define YG__MATCH_CLIENT_MAX 32
@@ -1786,7 +1895,7 @@ static struct {
   /* the game's thread only */
   yg__call *calls; /* in id order */
   long long next_id, local_gen;
-  int local_state, hello_sent, hello_done, ready, closed, quit_requested, name_shared, feedback_unsupported;
+  int fresh_agent, local_state, standalone_host, hello_sent, hello_done, ready, closed, quit_requested, name_shared, feedback_unsupported;
   double last_probe_at;
   /* Looking again on its own (YG__RELOOK_EVERY) after a look found no app channel or the app ended a
    * connection, until relook_until. */
@@ -1918,6 +2027,7 @@ static struct {
   size_t controls_len;
 } yg__pads;
 static int yg__take_pads(const char *json, size_t n);
+static void yg__take_adapter(const char *json, size_t n);
 static void yg__send_caps(void);
 
 static void yg__post_line(void *ctx, char *line, size_t len) {
@@ -1941,6 +2051,8 @@ static void yg__post_line(void *ctx, char *line, size_t len) {
       yg__unlock();
     }
     if (!yg__g.cfg.on_line) return;
+  } else if (len > 3 && len < 256 && !memcmp(line, "yg ", 3)) {
+    yg__take_adapter(line + 3, len - 3); /* still told to on_push, as before */
   }
   copy = yg__strndup(line, len);
   if (!copy) return;
@@ -2716,7 +2828,7 @@ static void *yg__local_main(void *arg)
     /* Only the app of this build's YouGame (config.staging; contract section 1): a production game
      * never talks to the staging app, nor a staging game to the production one. */
     pass = yg__g.cfg.staging ? 1 : 0;
-    if (yg__conn_open(pass, &c)) {
+    if (YG__FINDS_APP && yg__conn_open(pass, &c)) {
       yg__post(YG__EV_LOG, 0, 0, NULL,
                pass ? "YouGame: found the YouGame app's local channel (staging)"
                     : "YouGame: found the YouGame app's local channel (production)");
@@ -2724,7 +2836,7 @@ static void *yg__local_main(void *arg)
       pass = 2;
       /* Said once per run: which app it looked for, so a production build next to only the staging app
        * (or the reverse) is plain in the log. */
-      if (!said_none) {
+      if (YG__FINDS_APP && !said_none) {
         said_none = 1;
         yg__post(YG__EV_LOG, 0, 0, NULL,
                  yg__g.cfg.staging ? "YouGame: no YouGame Staging app open (this build is set to staging)"
@@ -2742,7 +2854,7 @@ static void *yg__local_main(void *arg)
         continue;
       }
       yg__post(YG__EV_LOG, 0, 0, NULL, "YouGame: playing online without the app");
-      yg__post(YG__EV_UP, wanted, 0, NULL, NULL);
+      yg__post(YG__EV_UP, wanted, 1, NULL, NULL);
       yg__host_serve(h, wanted);
       h->close(h->ctx);
       yg__post(YG__EV_DOWN, wanted, 0, NULL, NULL);
@@ -3213,6 +3325,15 @@ static int yg__enqueue(long long id, long long gen, char *line, size_t len) {
 /* Hands one request line to the thread. Takes line. */
 static void yg__send(long long id, char *line, size_t len) {
   size_t line_max = yg__g.local_line_max ? yg__g.local_line_max : YG__LOCAL_LINE_OLD;
+  /* Decide after hello, including for held calls. Private text must never go to stdout
+   * or an app channel that does not implement these standalone calls. */
+  const yg__call *call = yg__find(id);
+  if (!yg__g.standalone_host && call && (!strcmp(call->type, "messagesSend") ||
+      !strcmp(call->type, "messagesRead") || !strcmp(call->type, "messagesUnread"))) {
+    free(line);
+    yg__post_reply(id, "notAvailable", "Open messages in YouGame.");
+    return;
+  }
   if (yg__g.transport == YG_TRANSPORT_LOCAL && len > line_max) {
     /* The host ends a connection that sends a longer line, so it is never sent. */
     free(line);
@@ -3466,7 +3587,7 @@ static int yg__take_hello(yg__span a) {
   if (yg__get(a, "nameShared", &v) && (yg__kind(v) == 't' || yg__kind(v) == 'f'))
     yg__g.name_shared = yg__kind(v) == 't';
   {
-    /* An app that takes longer lines says so (desktop/src/local-channel.ts sendHello `lineMax`). */
+    /* An app that takes longer lines says so (`lineMax`). */
     double line_max;
     if (yg__get(a, "lineMax", &v) && yg__num(v, &line_max) && line_max >= (double)YG__LOCAL_LINE_OLD)
       yg__g.local_line_max = line_max >= (double)YG__LOCAL_LINE_MAX ? YG__LOCAL_LINE_MAX : (size_t)line_max;
@@ -3795,6 +3916,107 @@ static int yg__take_pads(const char *json, size_t n) {
   return 1;
 }
 
+/* The app's shared adapter section: layout "YGPM" version 1, 80 bytes, written by the app's
+ * controller helper (its pad_mirror.hpp). Read byte by byte so nothing here depends on packing. */
+enum {
+  YG__AD_VERSION = 4, YG__AD_SEQ = 8, YG__AD_REPORTS = 12, YG__AD_CONNECTED = 28, YG__AD_REPORT = 29,
+  YG__AD_RUMBLE_SEQ = 68, YG__AD_RUMBLE = 72, YG__AD_SIZE = 80
+};
+static struct {
+  volatile unsigned char *map; /* under yg__mu, like the rest */
+  long long source;            /* the handle or descriptor taken last, so a repeated line changes nothing */
+  uint32_t reports;
+  double moved_at;
+  uint64_t count;
+} yg__adapter;
+
+#ifdef _WIN32
+static uint32_t yg__ad_u32(int at) {
+  uint32_t v = *(volatile uint32_t *)(yg__adapter.map + at);
+  MemoryBarrier();
+  return v;
+}
+static void yg__ad_fence(void) { MemoryBarrier(); }
+#else
+static uint32_t yg__ad_u32(int at) {
+  return __atomic_load_n((volatile uint32_t *)(yg__adapter.map + at), __ATOMIC_ACQUIRE);
+}
+static void yg__ad_fence(void) { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
+#endif
+
+/* Under yg__mu. */
+static void yg__adapter_drop(void) {
+  if (yg__adapter.map) {
+#ifdef _WIN32
+    UnmapViewOfFile((void *)yg__adapter.map);
+#else
+    munmap((void *)yg__adapter.map, YG__AD_SIZE);
+#endif
+  }
+  memset(&yg__adapter, 0, sizeof yg__adapter);
+}
+
+/* {"push":{"type":"pads","handle":N}} on Windows, {"push":{"type":"pads","posix":{"version":1,"fd":N,
+ * "size":80}}} elsewhere. A restarted helper sends a new one. One that can't be read is as if none came. */
+static void yg__take_adapter(const char *json, size_t n) {
+  yg__span obj, push;
+  yg__pool pool = {NULL, 0, 0};
+  double from = 0;
+  void *map = NULL;
+  int pads;
+  if (yg__g.transport != YG_TRANSPORT_STDIO || !yg__json_check(json, n, &obj) || !yg__is_obj(obj) ||
+      !yg__get(obj, "push", &push) || !yg__is_obj(push))
+    return;
+  pads = !strcmp(yg__f_str(&pool, push, "type"), "pads");
+  yg__pool_free(&pool);
+  if (!pads) return;
+#ifdef _WIN32
+  if (!yg__f_num(push, "handle", &from) || !(from >= 1 && from <= 4294967295.0) || from != (double)(uint32_t)from)
+    return;
+#else
+  {
+    yg__span posix;
+    double version = 0, size = 0;
+    if (!yg__get(push, "posix", &posix) || !yg__is_obj(posix) || !yg__f_num(posix, "version", &version) ||
+        version != 1 || !yg__f_num(posix, "size", &size) || (int)size != YG__AD_SIZE ||
+        !yg__f_num(posix, "fd", &from) || !(from >= 3 && from <= 65535) || from != (double)(int)from)
+      return;
+  }
+#endif
+  yg__lock();
+  if (yg__adapter.map && yg__adapter.source == (long long)from) {
+    yg__unlock();
+    return;
+  }
+#ifdef _WIN32
+  map = MapViewOfFile((HANDLE)(uintptr_t)from, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, YG__AD_SIZE);
+#else
+  {
+    struct stat st;
+    int fd = (int)from, flags = fcntl(fd, F_GETFL), own = fcntl(fd, F_GETFD);
+    if (flags >= 0 && (flags & O_ACCMODE) == O_RDONLY && own >= 0 && !fcntl(fd, F_SETFD, own | FD_CLOEXEC) &&
+        !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= YG__AD_SIZE) {
+      map = mmap(NULL, YG__AD_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+      if (map == MAP_FAILED) map = NULL;
+    }
+  }
+#endif
+  if (map) {
+    yg__adapter_drop();
+    yg__adapter.map = (volatile unsigned char *)map;
+    if (memcmp(map, "YGPM", 4) || yg__ad_u32(YG__AD_VERSION) != 1) {
+      yg__adapter_drop();
+      map = NULL;
+    } else {
+      yg__adapter.source = (long long)from;
+    }
+  }
+  yg__unlock();
+  yg__post(YG__EV_LOG, 0, map ? YG_LOG_INFO : YG_LOG_WARN, NULL,
+           map ? "YouGame: the app shares its GameCube adapter" :
+                 "YouGame: the app's GameCube adapter could not be read");
+}
+
 /* An overlaySafeArea push: up to YG_OVERLAY_RECTS_MAX whole-pixel rects with a positive size, and a
  * scale. Anything malformed reads as nothing drawn. */
 static void yg__take_safe_area(yg__span push) {
@@ -3981,7 +4203,10 @@ static void yg__handle_event(yg__event *e) {
       }
       break;
     case YG__EV_UP:
-      if (e->id == yg__g.local_gen && yg__g.local_state == YG__PROBING) yg__send_hello();
+      if (e->id == yg__g.local_gen && yg__g.local_state == YG__PROBING) {
+        yg__g.standalone_host = e->ok;
+        yg__send_hello();
+      }
       break;
     case YG__EV_DOWN:
       if (e->id == yg__g.local_gen && yg__g.local_state != YG__IDLE) {
@@ -4065,6 +4290,16 @@ static void yg__copy_trimmed(char *out, size_t size, const char *s) {
   out[n] = 0;
 }
 
+/* Only an explicit test seat may opt out of both discovery and launcher handoff.
+ * A stdio channel cannot tell us whether the launching account is a test account. */
+static int yg__fresh_agent(void) {
+  const char *test = getenv("YOUGAME_AGENT_TEST");
+  const char *fresh;
+  if (!test || strcmp(test, "1")) return 0;
+  fresh = getenv("YOUGAME_AGENT_FRESH");
+  return fresh && !strcmp(fresh, "1");
+}
+
 int yg_init(const yg_config *config) {
   const char *stdio_env, *bridge, *token;
   char raw_slug[200];
@@ -4094,6 +4329,9 @@ int yg_init(const yg_config *config) {
   if (!n) strcpy(yg__g.engine, "native");
   yg__copy_trimmed(yg__g.site, sizeof yg__g.site, config ? config->feedback_site : NULL);
   if (!yg__g.site[0] && yg__g.cfg.staging) strcpy(yg__g.site, YG__STAGING_SITE);
+#ifdef YOUGAME_DEV_SITE
+  strcpy(yg__g.site, YG__DEV_SITE);
+#endif
   /* The strings in the copy of config belong to the game; only the copies above are used. */
   yg__g.cfg.game_slug = yg__g.cfg.game_version = yg__g.cfg.engine = yg__g.cfg.feedback_site = NULL;
 #ifdef _WIN32
@@ -4116,9 +4354,10 @@ int yg_init(const yg_config *config) {
   /* The app's environment (desktop native.ts): YOUGAME_STDIO=1 on every Windows build and on a Mac
    * or Linux build with yougame-native.json, else the loopback bridge (README). Neither set: the player started the game on their own, and the local
    * channel to an open YouGame app is tried (contract section 1). Either set: it never is. */
-  stdio_env = getenv("YOUGAME_STDIO");
-  bridge = getenv("YOUGAME_BRIDGE");
-  token = getenv("YOUGAME_TOKEN");
+  yg__g.fresh_agent = yg__fresh_agent();
+  stdio_env = yg__g.fresh_agent ? NULL : getenv("YOUGAME_STDIO");
+  bridge = yg__g.fresh_agent ? NULL : getenv("YOUGAME_BRIDGE");
+  token = yg__g.fresh_agent ? NULL : getenv("YOUGAME_TOKEN");
   yg__g.started_by_app = (stdio_env && *stdio_env) || (bridge && *bridge);
   if (stdio_env && !strcmp(stdio_env, "1")) {
     yg__g.transport = YG_TRANSPORT_STDIO;
@@ -4136,6 +4375,7 @@ int yg_init(const yg_config *config) {
   /* Logged from the first yg_update, like every other line: config.log only ever runs there. */
   yg__post(YG__EV_LOG, 0, YG_LOG_INFO, NULL,
            yg__g.transport == YG_TRANSPORT_STDIO   ? "YouGame: stdio"
+           : yg__g.fresh_agent                     ? "YouGame: fresh test seat without the app"
            : yg__g.transport == YG_TRANSPORT_LOCAL ? "YouGame: started alone: looking for the YouGame app's local channel"
                                                     : "YouGame: not started by YouGame: calls answer \"not available\"");
   yg__lock();
@@ -4245,6 +4485,7 @@ void yg_shutdown(void) {
   yg__g.inited = 0;
   free(yg__pads.controls);
   memset(&yg__pads, 0, sizeof yg__pads);
+  yg__adapter_drop();
   yg__unlock();
   /* The game is shutting the plugin down: callbacks still waiting are dropped, not called. */
   for (c = yg__g.calls; c; c = next) {
@@ -4485,31 +4726,32 @@ long long yg_together_join(const char *username, yg_callback cb, void *user) {
 
 long long yg_friends_list(yg_callback cb, void *user) { return yg__simple("friendsList", cb, user); }
 
-static long long yg__friend_action(const char *action, const char *username, yg_callback cb, void *user) {
+static long long yg__friend_action(const char *action, const char *username, int approved, yg_callback cb, void *user) {
   yg__buf extra = {NULL, 0, 0, 0};
   yg__text_field(&extra, "action", action);
   yg__text_field(&extra, "username", username);
+  if (approved >= 0) yg__buf_puts(&extra, approved ? ",\"approved\":true" : ",\"approved\":false");
   return yg__send_fields("friendAction", &extra, YG__TIMEOUT, cb, user);
 }
 
 long long yg_friends_add(const char *username, yg_callback cb, void *user) {
-  return yg__friend_action("add", username, cb, user);
+  return yg__friend_action("add", username, -1, cb, user);
 }
 
 long long yg_friends_accept(const char *username, yg_callback cb, void *user) {
-  return yg__friend_action("accept", username, cb, user);
+  return yg__friend_action("accept", username, -1, cb, user);
 }
 
 long long yg_friends_decline(const char *username, yg_callback cb, void *user) {
-  return yg__friend_action("decline", username, cb, user);
+  return yg__friend_action("decline", username, -1, cb, user);
 }
 
 long long yg_friends_cancel(const char *username, yg_callback cb, void *user) {
-  return yg__friend_action("cancel", username, cb, user);
+  return yg__friend_action("cancel", username, -1, cb, user);
 }
 
 long long yg_friends_remove(const char *username, yg_callback cb, void *user) {
-  return yg__friend_action("remove", username, cb, user);
+  return yg__friend_action("remove", username, -1, cb, user);
 }
 
 long long yg_get_rank(const char *mode, int history, yg_callback cb, void *user) {
@@ -4844,7 +5086,7 @@ static int yg__disc_flush(void) {
   return 1;
 }
 
-/* desktop/src/disc-hints.ts discPathOk: absolute, no control characters, no UNC or device path. */
+/* Disc paths must be absolute, no control characters, no UNC or device path. */
 static int yg__disc_path_ok(const char *p) {
   size_t i, n;
   if (!p) return 0;
@@ -4973,6 +5215,57 @@ int yg_pads_latest(int seat, yg_pad *out, uint64_t *seq) {
   yg__unlock();
   if (!have && out) memset(out, 0, sizeof *out);
   return have;
+}
+
+int yg_adapter_latest(unsigned char report[YG_ADAPTER_REPORT], uint64_t *reports) {
+  int live = -1, attempt, i;
+  yg__lock();
+  if (yg__adapter.map) {
+    live = 0;
+    for (attempt = 0; attempt < 8; ++attempt) {
+      unsigned char got[YG_ADAPTER_REPORT];
+      uint32_t before = yg__ad_u32(YG__AD_SEQ), written;
+      int connected;
+      double now;
+      if (before & 1) continue; /* being written */
+      for (i = 0; i < YG_ADAPTER_REPORT; ++i) got[i] = yg__adapter.map[YG__AD_REPORT + i];
+      connected = yg__adapter.map[YG__AD_CONNECTED];
+      written = yg__ad_u32(YG__AD_REPORTS);
+      yg__ad_fence();
+      if (yg__ad_u32(YG__AD_SEQ) != before) continue;
+      now = yg__now();
+      if (written != yg__adapter.reports) {
+        yg__adapter.count += (uint32_t)(written - yg__adapter.reports);
+        yg__adapter.reports = written;
+        yg__adapter.moved_at = now;
+      }
+      /* The helper writes every read, changed or not: half a second without one means it stopped. */
+      live = connected && written && now - yg__adapter.moved_at < 0.5 && got[0] == 0x21;
+      if (live && report) memcpy(report, got, sizeof got);
+      break;
+    }
+  }
+  if (reports) *reports = yg__adapter.count;
+  yg__unlock();
+  return live;
+}
+
+int yg_adapter_rumble(const unsigned char on[4]) {
+#ifdef _WIN32
+  int i, handed = 0;
+  yg__lock();
+  if (yg__adapter.map) {
+    for (i = 0; i < 4; ++i) yg__adapter.map[YG__AD_RUMBLE + i] = on[i] ? 1 : 0;
+    MemoryBarrier();
+    InterlockedIncrement((volatile LONG *)(yg__adapter.map + YG__AD_RUMBLE_SEQ));
+    handed = 1;
+  }
+  yg__unlock();
+  return handed;
+#else
+  (void)on;
+  return 0;
+#endif
 }
 
 size_t yg_controls_latest(char *out, size_t cap, uint64_t *seq) {
@@ -5160,6 +5453,50 @@ long yg_json_raw(const char *json, const char *path, char *out, size_t out_size)
     out[v.n] = 0;
   }
   return (long)v.n;
+}
+
+long long yg_friends_add_with_approval(const char *username, int approved, yg_callback cb, void *user) {
+  return yg__friend_action("add", username, approved == 1, cb, user);
+}
+
+long long yg_friends_accept_with_approval(const char *username, int approved, yg_callback cb, void *user) {
+  return yg__friend_action("accept", username, approved == 1, cb, user);
+}
+
+const char *yg_friends_page_url(void) {
+  return yg__g.cfg.staging ? YG__STAGING_SITE "/friends" : YG__DEFAULT_SITE "/friends";
+}
+
+long long yg_invites_send(const char *username, const char *mode, const char *room, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "username", username);
+  if (mode) yg__text_field(&extra, "mode", mode);
+  if (room) yg__text_field(&extra, "room", room);
+  return yg__send_fields("invitesSend", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_messages_unread(yg_callback cb, void *user) { return yg__simple("messagesUnread", cb, user); }
+
+long long yg_messages_read(const char *username, const char *before, int opened, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "username", username);
+  if (before && *before) yg__text_field(&extra, "before", before);
+  if (opened == 1) yg__buf_puts(&extra, ",\"opened\":true");
+  return yg__send_fields("messagesRead", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_messages_send(const char *username, const char *text, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "username", username);
+  yg__text_field(&extra, "text", text);
+  return yg__send_fields("messagesSend", &extra, YG__TIMEOUT, cb, user);
+}
+
+long long yg_presence_heartbeat(const char *session, int end, yg_callback cb, void *user) {
+  yg__buf extra = {NULL, 0, 0, 0};
+  yg__text_field(&extra, "session", session);
+  if (end) yg__buf_puts(&extra, ",\"end\":true");
+  return yg__send_fields("presenceHeartbeat", &extra, YG__TIMEOUT, cb, user);
 }
 
 #ifdef __cplusplus

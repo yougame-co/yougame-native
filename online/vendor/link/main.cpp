@@ -1,9 +1,9 @@
-// yougame-links: the data plane of a native game's direct links (docs/NATIVE_NET_DIRECT.md).
+// yougame-links: the data plane of a native game's direct links.
 //
 //   POSIX: yougame-links --section-fd N --wait-fd N --wake-fd N [--relay-only 0|1]
 //   --dir is accepted only by yougame-links-test (legacy test fixtures).
 //
-// The app (desktop/src/direct-helper.ts) sends one JSON command per line on stdin and reads one
+// The app sends one JSON command per line on stdin and reads one
 // answer or event per line on stdout. Nothing else is ever written to stdout, and stderr carries
 // only fixed text: no address, port, candidate, credential, key or packet is ever printed.
 //
@@ -314,7 +314,7 @@ struct PacketTrace {
     row = {(now - start) / 1000, wireAt ? (now - wireAt) / 1000 : 0, link, bytes, uint16_t(depth), tx};
     return &row;
   }
-  // Pump only. Each line carries its own Unix epoch anchor for alignment with Orca's frame log.
+  // Pump only. Each line carries its own Unix epoch anchor for alignment with the original client’s frame log.
   std::string line(size_t end) {
     std::string s = "{\"event\":\"packetTrace\",\"anchorUs\":" + std::to_string(anchorUs) + ",\"rows\":[";
     const size_t stop = std::min(end, sent + BATCH);
@@ -366,8 +366,8 @@ struct Helper {
   Budget outBudget, inBudget, wireIn, wireOut;
   uint32_t published[sec::DROP_REASONS] = {};
   int64_t stallSince = 0;
-  // Where game datagrams wait, per PERF_EVERY window (a 10-29 ranked match: helper RTT 95 ms, game
-  // ping 592 ms). In ring: when each slot was pushed, and its age when the game's read count passed it
+  // Where game datagrams wait, per PERF_EVERY window: the helper's round trip can be far below
+  // the game's ping. In ring: when each slot was pushed, and its age when the game's read count passed it
   // (sampled on each push and pump pass, so an age is late by at most one pass). Under `m`, except the
   // pump-only fields (outBatchMax, pumpGapMax, sendWaitMax, lastPass).
   struct Perf {

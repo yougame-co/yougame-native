@@ -49,7 +49,7 @@ struct PosixLease {
     return true;
   }
   // The ring's backing: a file in a private per-run subdirectory of this game's data folder, opened and then
-  // unlinked, so only the fd exists (pack-platform #17170). Returns the fd or -1. The one place a platform may
+  // unlinked, so only the fd exists. Returns the fd or -1. The one place a platform may
   // choose another backing (Linux: a sealed memfd).
   static int create_section_fd(const std::string& directory) {
     if (directory.empty() || directory[0] != '/') return -1;

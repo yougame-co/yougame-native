@@ -474,8 +474,8 @@ static void unit_tests(void) {
   ++cases;
   {
     yg__start_win w;
-    CHECK(yg__start_compose(YG__START_TEXT_MISSING, 0, "Melee Unlocked", 0, 1, &w));
-    CHECK(strcmp(w.title, "Play Melee Unlocked online") == 0);
+    CHECK(yg__start_compose(YG__START_TEXT_MISSING, 0, "Rocket Runners", 0, 1, &w));
+    CHECK(strcmp(w.title, "Play Rocket Runners online") == 0);
     CHECK(strcmp(w.body, "Online play needs the YouGame app.") == 0);
     CHECK(strcmp(w.main_label, "Get YouGame") == 0 && strcmp(w.later_label, "Play offline") == 0);
     CHECK(w.answer == YG__START_ANSWER_GET && w.facts);
@@ -519,8 +519,8 @@ static void unit_tests(void) {
     CHECK(strcmp(w.title, "YouGame can't start from here") == 0 && strcmp(w.main_label, "Quit") == 0);
     CHECK(!yg__start_compose(YG__START_TEXTS, 0, NULL, 0, 1, &w) && !yg__start_compose(-1, 0, NULL, 0, 1, &w));
     /* First installs use the same words on every system. */
-    CHECK(yg__start_compose(YG__START_TEXT_MISSING, 0, "Melee Unlocked", 0, 1, &w));
-    CHECK(strcmp(w.title, "Play Melee Unlocked online") == 0);
+    CHECK(yg__start_compose(YG__START_TEXT_MISSING, 0, "Rocket Runners", 0, 1, &w));
+    CHECK(strcmp(w.title, "Play Rocket Runners online") == 0);
     CHECK(strcmp(w.body, "Online play needs the YouGame app.") == 0);
     CHECK(strcmp(w.main_label, "Get YouGame") == 0 && strcmp(w.later_label, "Play offline") == 0);
     CHECK(w.answer == YG__START_ANSWER_GET && w.facts);
@@ -538,7 +538,7 @@ static void unit_tests(void) {
     CHECK(strcmp(w.title, "This game needs YouGame") == 0 && strstr(w.body, "then start this game again."));
   }
   /* The name: 1 to 40 allowed characters, no edge space; anything else reads "this game". */
-  CHECK(yg__start_name_ok("Melee Unlocked") && yg__start_name_ok("Orb Duel: Round 2 (beta) & Co.+!'-,"));
+  CHECK(yg__start_name_ok("Rocket Runners") && yg__start_name_ok("Orb Duel: Round 2 (beta) & Co.+!'-,"));
   CHECK(yg__start_name_ok("abcdefghijabcdefghijabcdefghijabcdefghij"));
   CHECK(!yg__start_name_ok("abcdefghijabcdefghijabcdefghijabcdefghijk"));
   CHECK(!yg__start_name_ok("") && !yg__start_name_ok(NULL) && !yg__start_name_ok(" Orb") && !yg__start_name_ok("Orb "));
@@ -550,7 +550,7 @@ static void unit_tests(void) {
   /* Every state, asked or not, needed or not, with each name: within the caps, ASCII, the approved
      words only. The longest allowed name fits everywhere. */
   for (t = 0; t < YG__START_TEXTS * 2 * 2 * 2 * 4; ++t) {
-    static const char *names[4] = {NULL, "Melee Unlocked", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "Tom & Jerry"};
+    static const char *names[4] = {NULL, "Rocket Runners", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "Tom & Jerry"};
     yg__start_win w;
     const char *s;
     int which = (int)(t % YG__START_TEXTS), on_use = (int)(t / 5 % 2), needs = (int)(t / 10 % 2);
@@ -1180,11 +1180,11 @@ static void macos_tests(void) {
    AppImage path rules, the argv and environment it is started with, and the file owner/mode and
    magic rules. No file is read and nothing is started. */
 static char linux_text[8192];
-/* The entry exactly as desktop/src/linux-desktop.ts desktopEntry writes it (Icon optional). */
+/* The entry exactly as the app desktopEntry writes it (Icon optional). */
 static const char *linux_entry(int staging, const char *exec, const char *version, int icon) {
   snprintf(linux_text, sizeof linux_text,
     "[Desktop Entry]\nType=Application\nName=YouGame\n"
-    "Comment=Play games from YouGame, Brawl and Project+ in YG Dolphin included\n"
+    "Comment=Play games from YouGame, including native games\n"
     "Exec=%s\n%sTerminal=false\nCategories=Game;\nMimeType=x-scheme-handler/%s;\n%s%s%s",
     exec, icon ? "Icon=/home/p/.config/yougame-desktop/yougame.png\n" : "",
     staging ? "yougame-staging" : "yougame", version ? "X-YouGame-Version=" : "", version ? version : "",
@@ -1624,7 +1624,7 @@ static void linux_adapter_tests(void) {
   memcpy(head, "#!/bin/sh\nexec x", 16);
   CHECK(!yg__start_appimage_magic(head, 16)); /* a script */
 
-  /* Steam's markers count when set and not blank (desktop/src/steam-input.ts trims the same way). */
+  /* Steam's markers count when set and not blank (the app trims the same way). */
   ++cases;
   CHECK(!yg__start_linux_steam_value(NULL));
   CHECK(!yg__start_linux_steam_value(""));
@@ -2081,7 +2081,7 @@ static void box_layout_tests(void) {
       yg__box_words w;
       yg__box_measure m;
       yg__box_layout wide, L;
-      CHECK(yg__box_compose(screens[ki], "Melee Unlocked", "AB-12", "https://yougame.co/link", &w));
+      CHECK(yg__box_compose(screens[ki], "Rocket Runners", "AB-12", "https://yougame.co/link", &w));
       box_measure(s, &w, &m);
       yg__box_lay(s, 1280, &m, &wide);
       for (ci = 0; ci < 5; ++ci) {
@@ -2212,17 +2212,17 @@ static void box_word_tests(void) {
   CHECK(!yg__box_link_ok(long_link));
   /* The words: Play online and Update are the small window's own. */
   ++cases;
-  CHECK(yg__box_compose(YG_BOX_PLAY_ONLINE, "Melee Unlocked", NULL, NULL, &w));
-  CHECK(strcmp(w.heading, "Play Melee Unlocked online") == 0 && strcmp(w.main_label, "Get YouGame") == 0);
+  CHECK(yg__box_compose(YG_BOX_PLAY_ONLINE, "Rocket Runners", NULL, NULL, &w));
+  CHECK(strcmp(w.heading, "Play Rocket Runners online") == 0 && strcmp(w.main_label, "Get YouGame") == 0);
   CHECK(strcmp(w.body, "Online play needs the YouGame app.") == 0 && !w.code[0]);
   CHECK(yg__box_compose(YG_BOX_PLAY_ONLINE, NULL, NULL, NULL, &w));
   CHECK(strcmp(w.heading, "Play online with YouGame") == 0);
   CHECK(yg__box_compose(YG_BOX_PLAY_ONLINE, "bad\nname", NULL, NULL, &w));
   CHECK(strcmp(w.heading, "Play online with YouGame") == 0);
-  CHECK(yg__box_compose(YG_BOX_UPDATE, "Melee Unlocked", NULL, NULL, &w));
+  CHECK(yg__box_compose(YG_BOX_UPDATE, "Rocket Runners", NULL, NULL, &w));
   CHECK(strcmp(w.heading, "Update YouGame to play online") == 0 && strcmp(w.main_label, "Update YouGame") == 0);
-  CHECK(strcmp(w.body, "Melee Unlocked needs a newer YouGame for online play.") == 0);
-  CHECK(yg__box_compose(YG_BOX_SIGN_IN, "Melee Unlocked", "AB-12", "https://yougame.co/link/", &w));
+  CHECK(strcmp(w.body, "Rocket Runners needs a newer YouGame for online play.") == 0);
+  CHECK(yg__box_compose(YG_BOX_SIGN_IN, "Rocket Runners", "AB-12", "https://yougame.co/link/", &w));
   CHECK(strcmp(w.heading, "Sign in to YouGame") == 0 && strcmp(w.main_label, "Open in browser") == 0);
   CHECK(strcmp(w.body, "Go to yougame.co/link and enter this code.") == 0 && strcmp(w.code, "AB-12") == 0);
   CHECK(yg__box_compose(YG_BOX_SIGN_IN, NULL, "0123456789ABCDEF", long_link, &w) == 0);
@@ -2306,7 +2306,7 @@ static yg_box_options box_opts(int screen, void *window) {
   o.window = window;
   o.game = "start-test";
   o.staging = want_staging;
-  o.name = "Melee Unlocked";
+  o.name = "Rocket Runners";
   o.code = "AB-12";
   o.link = want_staging ? "https://staging.yougame.co/link" : "https://yougame.co/link";
   return o;
@@ -2367,7 +2367,7 @@ static void box_answer_tests(void) {
     CHECK(yg_box_show(&o) == YG_BOX_SHOWN);
     CHECK(yg__box_test_kicks == 1 && yg__box_test_fronts == 1 && yg__box_s.want && yg__box_s.seq == 1);
     CHECK(yg__box_s.window == &game_window && yg__box_s.staging == want_staging);
-    CHECK(strcmp(yg__box_s.game, "start-test") == 0 && strcmp(yg__box_s.name, "Melee Unlocked") == 0);
+    CHECK(strcmp(yg__box_s.game, "start-test") == 0 && strcmp(yg__box_s.name, "Rocket Runners") == 0);
     CHECK(!yg__box_s.code[0] && !yg__box_s.link[0]);
     CHECK(yg_box_poll() == YG_BOX_SHOWN && yg_box_poll() == YG_BOX_SHOWN);
     yg__box_take(&r);

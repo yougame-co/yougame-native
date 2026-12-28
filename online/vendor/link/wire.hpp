@@ -1,5 +1,5 @@
 // Sealed datagrams between two yougame-links helpers, the replay window, and the per-link X25519
-// key exchange (docs/NATIVE_NET_DIRECT.md, "Wire format" and review finding #9: link keys exist only
+// key exchange ("Wire format": link keys exist only
 // in the helpers; the app sees public keys and the binding context, never a secret).
 #pragma once
 #include <array>
@@ -58,7 +58,7 @@ struct KeyPair {
 };
 bool generate_keypair(KeyPair* pair);
 
-// What both apps bind into a link's keys (P1 supplies it; the helper adds both public keys).
+// What both apps bind into a link's keys (the app supplies it; the helper adds both public keys).
 struct Binding {
   std::string room, game, match, localId, peerId, localGeneration, peerGeneration;
 };

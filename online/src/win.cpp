@@ -1,5 +1,6 @@
 #include "win.hpp"
 #include "replays.hpp"
+#include "program_hash.hpp"
 #include <fstream>
 #include <filesystem>
 
@@ -24,6 +25,7 @@
 #include <thread>
 
 #include "agent_test.hpp"
+#include "dev_site.hpp"
 #include "embed.hpp"
 #include "ring.hpp"
 
@@ -219,6 +221,45 @@ ReplayJournalFile openReplayJournal(const std::string& dir, const std::string& k
   };
   return file;
 }
+std::string hashFile(const std::string& name, const Stopped& stopped) {
+  const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), int(name.size()), nullptr, 0);
+  if (n <= 0) return {};
+  std::wstring path(size_t(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), int(name.size()), path.data(), n);
+  if (path.compare(0, 4, L"\\\\?\\") != 0) {
+    path = path.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC\\" + path.substr(2) : L"\\\\?\\" + path;
+  }
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return {};
+  BCRYPT_ALG_HANDLE algorithm = nullptr;
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  std::string result;
+  try { [&] {
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 ||
+        BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) < 0) return;
+    std::vector<UCHAR> buffer(1024 * 1024);
+    DWORD count = 0;
+    for (;;) {
+      if (stopped) return;
+      if (!ReadFile(file, buffer.data(), DWORD(buffer.size()), &count, nullptr)) return;
+      if (!count) break;
+      if (BCryptHashData(hash, buffer.data(), count, 0) < 0) return;
+    }
+    UCHAR digest[32]{};
+    if (BCryptFinishHash(hash, digest, sizeof digest, 0) < 0) return;
+    static const char hex[] = "0123456789abcdef";
+    result.resize(64);
+    for (size_t i = 0; i < sizeof digest; ++i) {
+      result[2 * i] = hex[digest[i] >> 4];
+      result[2 * i + 1] = hex[digest[i] & 15];
+    }
+  }(); } catch (...) { result.clear(); }
+  if (hash) BCryptDestroyHash(hash);
+  if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
+  CloseHandle(file);
+  return result;
+}
 } // namespace ygonline
 
 #ifndef YGONLINE_REPLAY_FILES_ONLY
@@ -245,17 +286,24 @@ struct Url {
   std::wstring host, path;
   INTERNET_PORT port = 0;
   bool parse(const std::string& text, bool websocket = false) {
-    const std::string prefix = websocket ? "wss://" : "https://";
+#ifdef YOUGAME_DEV_SITE
+    if (!devAddress(text, websocket)) return false;
+    const std::string prefix = websocket ? "ws://" : "http://", web = "http://";
+    const INTERNET_SCHEME scheme = INTERNET_SCHEME_HTTP;
+#else
+    const std::string prefix = websocket ? "wss://" : "https://", web = "https://";
+    const INTERNET_SCHEME scheme = INTERNET_SCHEME_HTTPS;
+#endif
     if (text.compare(0, prefix.size(), prefix) != 0 || text.find_first_of("\r\n") != std::string::npos ||
         text.find('\0') != std::string::npos) return false;
-    std::wstring input = wide(websocket ? "https://" + text.substr(prefix.size()) : text);
+    std::wstring input = wide(web + text.substr(prefix.size()));
     if (input.empty()) return false;
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof parts;
     parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = DWORD(-1);
     parts.dwUserNameLength = parts.dwPasswordLength = DWORD(-1);
     if (!WinHttpCrackUrl(input.c_str(), DWORD(input.size()), 0, &parts) ||
-        parts.nScheme != INTERNET_SCHEME_HTTPS || !parts.dwHostNameLength ||
+        parts.nScheme != scheme || !parts.dwHostNameLength ||
         parts.dwUserNameLength || parts.dwPasswordLength) return false;
     host.assign(parts.lpszHostName, parts.dwHostNameLength);
     path.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
@@ -333,14 +381,19 @@ struct Request {
       const std::string ua = onlineUserAgent(label.c_str(), pool.c_str());
       return std::wstring(ua.begin(), ua.end());
     }();
-    session.value = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+#ifdef YOUGAME_DEV_SITE
+    const DWORD proxy = WINHTTP_ACCESS_TYPE_NO_PROXY, flags = 0;
+#else
+    const DWORD proxy = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, flags = WINHTTP_FLAG_SECURE;
+#endif
+    session.value = WinHttpOpen(agent.c_str(), proxy,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session.value ||
         !WinHttpSetTimeouts(session.value, 10000, 10000, 30000, persistent ? 0 : 30000)) return false;
     connection.value = WinHttpConnect(session.value, url.host.c_str(), url.port, 0);
     if (!connection.value) return false;
     handle = WinHttpOpenRequest(connection.value, method, url.path.c_str(), nullptr,
-                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!handle) return false;
     DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     if (!WinHttpSetOption(handle, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof policy)) {
@@ -357,6 +410,9 @@ struct Request {
 
 HttpReply fetch(const HttpRequest& input) {
   HttpReply out;
+#ifdef YOUGAME_DEV_SITE
+  if (!input.bearer.empty()) return out;
+#endif
   Url url;
   if (!url.parse(input.url) || input.body.size() > MAXDWORD || input.method.empty() ||
       input.method.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") != std::string::npos ||
@@ -711,6 +767,7 @@ public:
       : dispatch_(std::make_shared<Dispatch>(loop)), log_(std::move(log)) {}
   ~WinPlatform() override {
     dispatch_->stop();
+    hashing_.stop();
     if (linkDispatch_) linkDispatch_->stop();
     if (engine_) yglink::embed::stop(*engine_);
     closePending();
@@ -771,9 +828,13 @@ public:
   }
   std::string loadSecret(const std::string& name) override {
     auto target = secretTarget(name);
+    unread_ = true;
     if (target.empty()) return {};
     PCREDENTIALW credential = nullptr;
-    if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &credential)) return {};
+    if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &credential)) {
+      unread_ = GetLastError() != ERROR_NOT_FOUND;
+      return {};
+    }
     std::string value;
     quiet([&] {
       if (credential->CredentialBlobSize <= 2500 && credential->CredentialBlobSize)
@@ -782,8 +843,10 @@ public:
     if (credential->CredentialBlob)
       SecureZeroMemory(credential->CredentialBlob, credential->CredentialBlobSize);
     CredFree(credential);
+    unread_ = value.empty();
     return value;
   }
+  bool secretUnread() const override { return unread_; }
   bool saveSecret(const std::string& name, const std::string& value) override {
     auto target = secretTarget(name);
     if (target.empty() || value.size() > 2500) return false;
@@ -834,15 +897,13 @@ public:
     return openReplayJournal((std::filesystem::path(state) / L"yougame-online").u8string(), key);
   }
   void hashProgram(std::function<void(std::string)> done) override {
-    auto dispatch = dispatch_;
-    std::thread([dispatch, done = std::move(done)]() mutable {
-      std::string sha;
-      quiet([&] { sha = programHash(); });
-      dispatch->post([done = std::move(done), sha = std::move(sha)]() mutable { done(std::move(sha)); });
-    }).detach();
+    hashing_.run([dispatch = dispatch_, done = std::move(done)](const Stopped& stopped) {
+      const std::string sha = programHash(stopped);
+      if (!stopped) dispatch->post([done, sha] { done(sha); });
+    });
   }
-  std::string programSha256() override { return programHash(); }
-  static std::string programHash() {
+  std::string programSha256() override { return programHash(Stopped{false}); }
+  static std::string programHash(const Stopped& stopped) {
     std::wstring path(512, L'\0');
     for (;;) {
       const DWORD count = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
@@ -851,39 +912,11 @@ public:
       if (path.size() >= 32768) return {};
       path.resize(std::min<size_t>(path.size() * 2, 32768));
     }
-    if (path.compare(0, 4, L"\\\\?\\") != 0) {
-      path = path.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC\\" + path.substr(2) : L"\\\\?\\" + path;
-    }
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return {};
-    BCRYPT_ALG_HANDLE algorithm = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    std::string result;
-    quiet([&] {
-      if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 ||
-          BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) < 0) return;
-      std::vector<UCHAR> buffer(LIMIT);
-      DWORD count = 0;
-      for (;;) {
-        if (!ReadFile(file, buffer.data(), DWORD(buffer.size()), &count, nullptr)) return;
-        if (!count) break;
-        if (BCryptHashData(hash, buffer.data(), count, 0) < 0) return;
-      }
-      UCHAR digest[32]{};
-      if (BCryptFinishHash(hash, digest, sizeof digest, 0) < 0) return;
-      static const char hex[] = "0123456789abcdef";
-      result.resize(64);
-      for (size_t i = 0; i < sizeof digest; ++i) {
-        result[2 * i] = hex[digest[i] >> 4];
-        result[2 * i + 1] = hex[digest[i] & 15];
-      }
-      SecureZeroMemory(digest, sizeof digest);
-    });
-    if (hash) BCryptDestroyHash(hash);
-    if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
-    CloseHandle(file);
-    return result;
+    const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.data(), int(path.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string name(size_t(n), '\0');
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.data(), int(path.size()), name.data(), n, nullptr, nullptr);
+    return hashFile(name, stopped);
   }
   bool startLinks(Handles* game, Handles* engine, std::function<void(std::string)> line) override {
     if (linkDispatch_) linkDispatch_->stop();
@@ -970,10 +1003,12 @@ public:
   }
 private:
   std::shared_ptr<Dispatch> dispatch_, linkDispatch_;
+  OwnThreads hashing_;
   std::function<void(const std::string&)> log_;
   std::shared_ptr<yglink::embed::Engine> engine_;
   std::array<HANDLE, 3> pending_{};
   std::vector<std::weak_ptr<SocketState>> sockets_;
+  bool unread_ = false;
   static std::wstring secretTarget(const std::string& name) {
     if (name.empty() || name.find('\0') != std::string::npos) return {};
     auto text = wide(name);

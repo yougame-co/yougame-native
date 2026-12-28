@@ -2,7 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "yougame_online.h"
-#if YG_MATCH_GUEST_ROOM != 1 || YG_MATCH_ACCOUNT_AUTO != 1
+#if YG_MATCH_GUEST_ROOM != 1 || YG_MATCH_ACCOUNT_AUTO != 1 || YG_MATCH_TICKET_ACCOUNT != 1
 #error "Missing room or automatic account support"
 #endif
 #include <assert.h>
@@ -56,6 +56,8 @@ int main(int argc,char** argv) {
     char hex[65]="unchanged";
     assert(YG_MATCH_PAIR_ID && yg_online_pair_id(NULL)==-1);
     if (argc>1) assert(yg_online_pair_id(hex)==-1 && !hex[0]);
+    assert(YG_MATCH_CUP_CODE && !yg_online_cup_code(NULL));
+    { char code[13]="unchanged"; assert(!yg_online_cup_code(code) && !code[0]); }
     assert(YG_MATCH_PAIR && !yg_online_pair_key(NULL));
     if (argc>1) assert(!yg_online_pair_key(hex) && !hex[0]);
   }

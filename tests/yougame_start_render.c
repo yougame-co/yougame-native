@@ -2,7 +2,7 @@
  * code, and checks it at every scale from 100% to 300% for four names: the main pill inside the
  * window and clear of the other button, both buttons inside the text column, and the panel's name
  * inside the panel. Both windows: "Play <game> online" (online is an extra) and "<game> needs
- * YouGame" (the game needs it). It saves pictures, as 32-bit BMP files, for "Melee Unlocked" at
+ * YouGame" (the game needs it). It saves pictures, as 32-bit BMP files, for "Rocket Runners" at
  * 100%, 150% and 200%.
  *
  * Then the plugin's box over the game (yg_box_show), each screen at 1x/1.5x/2x in a 1280x720, 1904x993
@@ -141,7 +141,7 @@ static void box_render_tests(const char *dir) {
         u->ch = ch;
         u->hot = u->down = -1;
         yg__box_input_reset(&u->in);
-        if (!yg__box_compose(screens[ki], "Melee Unlocked", "AB-12", "https://yougame.co/link", &u->words) ||
+        if (!yg__box_compose(screens[ki], "Rocket Runners", "AB-12", "https://yougame.co/link", &u->words) ||
             !yg__box_layout_now(u) || !yg__start_dib(u->L.w, u->L.h, &dc, &bmp, &old, &bits)) {
           box_fail("draw", screens[ki], cw, ch, s);
           continue;
@@ -247,7 +247,7 @@ static void box_render_tests(const char *dir) {
 
 int main(int argc, char **argv) {
   static const float scales[] = {1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.25f, 2.5f, 3.0f};
-  static const char *const names[] = {"Melee Unlocked", NULL, "Orb Duel", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"};
+  static const char *const names[] = {"Rocket Runners", NULL, "Orb Duel", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"};
   const char *dir = argc > 1 ? argv[1] : ".";
   unsigned si, ni;
   int needs;

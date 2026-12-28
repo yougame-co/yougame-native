@@ -1,4 +1,4 @@
-// Hosted OMC1 rooms (rooms/src/omc1.ts). The lobby revision selects one
+// Hosted OMC1 rooms. The lobby revision selects one
 // immutable offer. Only its signed commit can enter the v4 mesh.
 #include "match.hpp"
 #include "omc_sign.hpp"
@@ -237,7 +237,7 @@ bool Match::hostedOffer(const V& f) {
   if (!value || bytes.size()>8192 || !unambiguous(*value)) return false;
   const auto& o=*value;
   const auto now=loop_.wall()/1000+guestSkew_;
-  const auto deadline=o.integer("deadline",now+1,maxInteger);
+  const auto deadline=o.integer("deadline",1,maxInteger);
   const auto& mode=active_.selected;
   const auto* d=o.get("declaration");
   const auto* peers=o.get("peers");
@@ -253,7 +253,7 @@ bool Match::hostedOffer(const V& f) {
       !peers || peers->array.size()!=4 || !rows || rows->array.size()!=4 ||
       !ids || ids->array.size()!=4 || !teams || teams->array.size()!=4 ||
       dump(*d->get("portTeams"))!=dump(*teams) ||
-      localSeats_.size()!=1 || localSeats_[0].expiry<uint64_t(now) || findSeed_.size()!=32) return false;
+      localSeats_.size()!=1 || findSeed_.size()!=32) return false;
   const bool ffa=active_.freeForAll();
   const int replay=d->flag("shareReplay")==true;
   if (!d->integer("replay",replay,replay)) return false;
@@ -286,6 +286,7 @@ bool Match::hostedOffer(const V& f) {
   if (!ffa && teamSizes.size()!=2) return false;
   const auto digest=matchHex(omcSha256(roster));
   if (str(o,"rosterHash")!=digest || str(o,"rosterDigest")!=digest) return false;
+  if (*deadline<=now || localSeats_[0].expiry<uint64_t(std::max<int64_t>(now,0))) { clockOff_=!guest(); return false; }
   offerPeers_=h.seats;
   offerDigest_=omcSha256(bytes); // Never hash re-serialized JSON.
   offerRoster_=std::move(roster);

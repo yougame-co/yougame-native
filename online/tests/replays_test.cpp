@@ -2,6 +2,7 @@
 #include "replays.hpp"
 #include "host.hpp"
 #include "match.hpp"
+#include "program_hash.hpp"
 #include "agent_test.hpp"
 #include "../third_party/monocypher/monocypher-ed25519.h"
 #include <algorithm>
@@ -114,7 +115,10 @@ struct Site : Platform {
   std::unique_ptr<Ws> connect(const std::string&, size_t, WsHandlers on) override { return std::make_unique<Socket>(std::move(on)); }
   bool openBrowser(const std::string&) override { assert(false); return false; }
   std::string random(size_t n) override { return std::string(n, 'x'); }
-  std::string loadSecret(const std::string& name) override { return secrets[name]; }
+  int storeReads = 0;
+  bool denied = false;
+  std::string loadSecret(const std::string& name) override { ++storeReads; return denied ? "" : secrets[name]; }
+  bool secretUnread() const override { return denied; }
   bool saveSecret(const std::string& name, const std::string& v) override { secrets[name] = v; return true; }
   std::map<std::string, std::weak_ptr<void>> locks;
   std::shared_ptr<void> lock(const std::string& key) override {
@@ -386,6 +390,23 @@ void localAndSession() {
   assert(integratedSite.requests("/record/") == 1 && integratedSite.requests("/oauth/token") == 1);
   for (const auto& request : integratedSite.asked) if (request.url.find("/api/multiplayer/ticket") != std::string::npos)
     assert(request.bearer == "fixture-access");
+  {
+    Clock clock;
+    Site blocked;
+    blocked.secrets = site.secrets;
+    Host game(clock, blocked, true, [](const std::string&) {});
+    game.line(R"(yg {"id":1,"type":"hello","game":"toy"})");
+    game.heard("yg " + Object().raw("result", Object().str("url", "wss://rooms-staging.yougame.co").str("ticket", token).text()).text());
+    game.line("yg " + Object().num("id", 2).str("type", "netOpen").str("ticket", token).text());
+    blocked.denied = true;
+    const int reads = blocked.storeReads;
+    game.line(R"(yg {"id":3,"type":"hello","game":"toy"})");
+    clock.pass(61000);
+    blocked.write("match.slp"); clock.pass(2000);
+    game.matchOver(); game.line(R"(yg {"id":4,"type":"netClose","conn":1})"); clock.pass(10000);
+    assert(blocked.storeReads == reads + 1 && !blocked.requests("/oauth/token") && !blocked.requests("/record/"));
+    game.end();
+  }
   integrated.line(R"(yg {"id":4,"type":"signOut"})");
   const int stoppedScans = integratedSite.scans; integratedClock.pass(10000); assert(integratedSite.scans == stoppedScans);
 }
@@ -1288,7 +1309,37 @@ void concurrent() {
   assert(other.requests("/api/replays/standalone?") == 1);
 }
 }
+// The real file hash, and that a platform ending in the middle of a big program waits only a moment.
+void programHash() {
+  const auto file=std::filesystem::temp_directory_path()/("yougame-hash-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  for (const size_t size:{size_t(0),size_t(55),size_t(56),size_t(64),size_t(1000),size_t(1024*1024),size_t(3*1024*1024+17)}) {
+    std::string bytes(size,'\0');
+    for (size_t i=0;i<size;++i) bytes[i]=char(i*31+i/251);
+    std::ofstream(file,std::ios::binary).write(bytes.data(),std::streamsize(size));
+    assert(hashFile(file.u8string(),Stopped{false})==sha256Hex(bytes));
+    assert(hashFile(file.u8string(),Stopped{true}).empty());
+  }
+  assert(sha256Hex("abc")=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  std::filesystem::remove(file);
+  assert(hashFile(file.u8string(),Stopped{false}).empty());
+  std::atomic<int> running{0},ended{0};
+  const auto from=std::chrono::steady_clock::now();
+  {
+    OwnThreads threads;
+    for (int i=0;i<3;++i) threads.run([&](const Stopped& stopped) {
+      ++running;
+      while (!stopped) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      ++ended;
+    });
+    while (running<3) std::this_thread::yield();
+    threads.stop();
+    assert(ended==3);
+    threads.run([&](const Stopped&){++running;}); // too late: never starts
+  }
+  assert(running==3 && std::chrono::steady_clock::now()-from<std::chrono::seconds(2));
+}
 int main() {
+  programHash();
   testUploadFailures();
   testBuildReplay(); signedMatches(); legacyResult(); signedRetry(); immediateQuit(); delayedWork(); removeOnly();
   extraResult(); slowDeclaration(); contentionOnExit(); cooldown(); inaccessiblePending();

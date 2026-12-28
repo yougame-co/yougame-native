@@ -17,6 +17,18 @@ foreach(suite host site_calls pool shared rooms together player_key match mesh g
   add_test(NAME online_${suite} COMMAND online_${suite} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 endforeach()
 target_sources(online_pool PRIVATE ../src/online.cpp)
+# The test build (YOUGAME_DEV_SITE) has its own objects. The library itself is checked for its addresses, whatever the
+# option says: online_dev_site_absent fails by design in a build made with it.
+get_target_property(core_sources online_test_core SOURCES)
+add_executable(online_dev_site dev_site_test.cpp ../src/online.cpp ${core_sources})
+target_compile_definitions(online_dev_site PRIVATE YOUGAME_DEV_SITE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+target_compile_features(online_dev_site PRIVATE cxx_std_17)
+target_compile_options(online_dev_site PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/utf-8;/UNDEBUG,-UNDEBUG>)
+target_include_directories(online_dev_site PRIVATE .. ../.. ../src "${online_link}")
+target_link_libraries(online_dev_site PRIVATE ygonline_monocypher ygonline_omc Threads::Threads ${online_system})
+add_test(NAME online_dev_site COMMAND online_dev_site)
+add_test(NAME online_dev_site_absent COMMAND ${CMAKE_COMMAND} "-DLIBRARY=$<TARGET_FILE:yougame_online>"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/dev_site_absent.cmake")
 target_sources(online_replays PRIVATE ../src/win.cpp)
 target_compile_definitions(online_replays PRIVATE YGONLINE_REPLAY_FILES_ONLY)
 # The loader only probes symbols and idle snapshots, so exercise the actual DLL.
@@ -29,6 +41,17 @@ foreach(suite api absent v1 v2 v3 v4)
     add_dependencies(online_api yougame_online)
     set_target_properties(online_api PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
     add_test(NAME online_api COMMAND online_api)
+    if(MSVC)
+      # A game with a static C runtime does not share the DLL's getenv cache.
+      add_executable(online_api_static api_test.c)
+      target_include_directories(online_api_static PRIVATE .. ../..)
+      target_compile_options(online_api_static PRIVATE /UNDEBUG)
+      set_target_properties(online_api_static PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
+      add_dependencies(online_api_static yougame_online)
+      add_test(NAME online_api_static COMMAND online_api_static)
+    endif()
   else()
     if(suite MATCHES "^v([1234])$")
       add_library(legacy_${suite} SHARED legacy_api.c)

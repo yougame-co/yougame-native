@@ -1,11 +1,13 @@
 #include "rooms.hpp"
 #include "links.hpp"
+#include "dev_site.hpp"
 
 #include <atomic>
 #include <cmath>
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace ygonline {
@@ -21,6 +23,7 @@ void answer(const Answered &done, Answer a) {
   }
 }
 Answer bad(const std::string &error) { return Answer::bad("", error); }
+const char *const NO_TICKET = "no_ticket"; // nothing here opens that room any more: asking again can't help
 int64_t idOf(const V &v, const char *key) { return v.integer(key, 1, 9007199254740991LL).value_or(0); }
 // JSON.parse and the rooms server keep the last duplicate member; the helper reader keeps the first.
 void lastMembers(V &v) {
@@ -64,6 +67,11 @@ std::string encoded(const std::string &text) {
   }
   return out;
 }
+#ifdef YOUGAME_DEV_SITE
+std::string origin(const std::string& url) {
+  return devAddress(url, true) && url.find_first_of("\r\n\t\\") == std::string::npos ? devRooms : "";
+}
+#else
 std::string origin(std::string url) {
   if (url.rfind("https://", 0) == 0) url = "wss" + url.substr(5); // the site names its rooms server by its web address
   if (url.find_first_of("\r\n\t\\") != std::string::npos) return "";
@@ -89,6 +97,7 @@ std::string origin(std::string url) {
   if (host != "rooms.yougame.co" && host != "rooms-staging.yougame.co") return "";
   return "wss://" + host + (port == 443 ? "" : ":" + std::to_string(port));
 }
+#endif
 std::optional<V> ticketInfo(const std::string &ticket) {
   if (ticket.empty() || ticket.size() > 4096) return std::nullopt;
   const auto dot = ticket.find('.');
@@ -387,7 +396,7 @@ int64_t poolTicketExpiry(const std::string& ticket) {
   return info ? info->integer("exp",0,9007199254740991LL).value_or(0) : 0;
 }
 
-// The relay a guest may fall back to, as the link helper reads `ice`: from the go's connect entry (OMC WIRE.md `turn`)
+// The relay a guest may fall back to, as the link helper reads `ice`: from the go's connect entry (its `turn`)
 // or the queue ticket that carries the same login. A login, so it is never logged. "" for anything malformed.
 std::string guestIce(const V *turn) {
   const auto *urls = turn && turn->type == T::Object ? turn->get("urls") : nullptr;
@@ -409,6 +418,7 @@ struct Rooms::Impl {
       std::optional<std::string> account;
       V info;
       double forgetAt;
+      std::string only; // kept for this one set's room after its sign-in ended
     };
     struct Matched {
       std::string key, ticket;
@@ -426,7 +436,7 @@ struct Rooms::Impl {
       std::unique_ptr<Ws> ws;
       double messages = 600, bytes = 524288, perSecond = 120;
       // Room relay frames ({"t":"omc"}) ride the rooms Worker's own budget for them, not the 120 above: the welcome's
-      // room.omc fps and bps (rooms/src/omc-relay.ts: 150 a second, 320 KB a second when a field is missing), with
+      // room.omc fps and bps (150 a second, 320 KB a second when a field is missing), with
       // 2 s of burst; one over it is dropped quietly, like a lost packet.
       double omcN = 0, omcB = 0, omcFps = 150, omcBps = 327680;
       int64_t omcAt = -1;
@@ -586,6 +596,22 @@ struct Rooms::Impl {
       if (tickets.size() > 64) tickets.erase(tickets.begin());
       return e;
     }
+    std::shared_ptr<Entry> seat(const Rooms::Seat &s) {
+      if (s.ticket.empty() || !roomCode(s.room)) return {};
+      for (const auto &item : matched)
+        if (const auto &e = item.second.entry; item.first == e->origin + "/" + s.room &&
+            (item.second.ticket == s.ticket || e->ticket == s.ticket)) return e;
+      for (const auto &e : tickets)
+        if (e->ticket == s.ticket && e->first == "/room/" + s.room) return e;
+      return {};
+    }
+    template <class F> void drop(F gone) {
+      tickets.erase(std::remove_if(tickets.begin(), tickets.end(), gone), tickets.end());
+      matched.erase(std::remove_if(matched.begin(), matched.end(), [&](const auto &item) {
+        const auto &e = item.second.entry;
+        return gone(e) || (!e->only.empty() && item.first != e->origin + "/" + e->only);
+      }), matched.end());
+    }
     Matched *match(const Entry &e, const std::string &code) {
       const auto key = e.origin + "/" + code;
       for (auto &item : matched)
@@ -743,8 +769,8 @@ struct Rooms::Impl {
           if (item.second.ticket == str(v, "ticket") && item.first == item.second.entry->origin + "/" + str(v, "room"))
             entry = item.second.entry;
       if (!entry)
-        return bad("netOpen takes a ticket from this game's own mpTicket answer "
-                   "(or a world transfer) in this run.");
+        return Answer::bad(NO_TICKET, "netOpen takes a ticket from this game's own mpTicket answer "
+                                      "(or a world transfer) in this run.");
       auto path = entry->first;
       if (path.rfind("/watch/", 0) == 0 &&
           (v.get("room") || v.get("session") || v.get("pass") || v.get("name")))
@@ -754,9 +780,11 @@ struct Rooms::Impl {
         const auto *m = match(*entry, code);
         const bool permitted = m && m->until > loop.now() && m->key == searchKey(entry->info);
         if (!roomCode(code) || (entry->first != "/room/" + code && !(entry->first == "/match" && permitted)))
-          return bad("That room isn't one this ticket opens.");
+          return Answer::bad(NO_TICKET, "That room isn't one this ticket opens.");
         path = "/room/" + code;
       }
+      if (!entry->only.empty() && path != "/room/" + entry->only)
+        return Answer::bad(NO_TICKET, "This ticket only returns to its own set.");
       if (v.get("session")) {
         const auto session = str(v, "session");
         if (session.empty() || session.size() > 64 || path.rfind("/room/", 0) != 0 ||
@@ -1102,19 +1130,29 @@ void Rooms::remember(const V &v, bool local) {
   auto s = impl_->state;
   s->remember(v, local);
 }
-void Rooms::depart(int64_t playing, bool local) {
+void Rooms::depart(int64_t playing, bool local, const std::vector<Seat> &keep) {
   auto s = impl_->state;
-  const auto owned = [local](const auto& e) { return !e->sign && e->local == local; };
-  auto& tickets = s->tickets;
-  tickets.erase(std::remove_if(tickets.begin(), tickets.end(), owned), tickets.end());
-  auto& matches = s->matched;
-  matches.erase(std::remove_if(matches.begin(), matches.end(),
-      [&](const auto& m) { return owned(m.second.entry); }), matches.end());
+  const auto owned = [local](const auto &e) { return !e->sign && e->local == local; };
+  std::set<const Impl::State::Entry *> kept;
+  for (const auto &seat : keep)
+    if (const auto e = s->seat(seat); e && owned(e)) {
+      e->only = seat.room;
+      kept.insert(e.get());
+    }
+  s->drop([&](const auto &e) { return owned(e) && !kept.count(e.get()); });
   // close() can synchronously erase a connection and call back into the game.
   std::vector<int64_t> leaving;
-  for (const auto& [id,c] : s->conns)
-    if (id != playing && owned(c->entry)) leaving.push_back(id);
+  for (const auto &[id, c] : s->conns)
+    if (id != playing && owned(c->entry) && !(kept.count(c->entry.get()) && c->path == "/room/" + c->entry->only))
+      leaving.push_back(id);
   for (auto id : leaving) s->close(*parse(Object().num("conn", id).text()));
+}
+void Rooms::settle(const std::vector<Seat> &waiting) {
+  auto s = impl_->state;
+  std::set<const Impl::State::Entry *> kept;
+  for (const auto &seat : waiting)
+    if (const auto e = s->seat(seat)) kept.insert(e.get());
+  s->drop([&](const auto &e) { return !e->only.empty() && !kept.count(e.get()); });
 }
 bool Rooms::validCode(const std::string &code) { return roomCode(code); }
 std::string Rooms::guest(const std::string &socket, Signer sign, const std::string &room) {

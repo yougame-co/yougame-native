@@ -30,8 +30,10 @@ static char* match_getenv(const char* name) {
 #define YOUGAME_ONLINE_IMPLEMENTATION
 #include "../yougame_online.h"
 #include "agent_test.hpp"
+#include "dev_site.hpp"
 #include "host.hpp"
 #include "match.hpp"
+#include "omc_codes.hpp"
 #include "pool.hpp"
 #include "monocypher-ed25519.h"
 #include "test_fault.hpp"
@@ -55,6 +57,23 @@ int relayStaging=-1; // guarded by relayLock, same setting the game passes to ho
 bool relayEver=false;   // once relayed, a detached relay never falls back to the library's own client
 std::string relayHello; // the result of the app's answer to the game's own hello (it carries netBroker)
 bool relayUp() { std::lock_guard lock(relayLock); return relayOut!=nullptr; }
+// The match code from the app when the player pressed Play on a match page. The app sends it once, with its first
+// hello answer, often before any Find. It waits here until the game takes it, once. Never logged.
+std::mutex cupLock;
+std::string cupGiven;
+void keepCupCode(const std::string& line) {
+  if (line.find("\"omcCupCode\"")==std::string::npos) return;
+  const auto at=line.find('{');
+  if (at==std::string::npos) return;
+  const auto v=json::parseLoose(line.substr(at));
+  const auto* result=v?v->get("result"):nullptr;
+  if (!result || v->flag("ok")!=true) return;
+  auto code=upperCode(result->str("omcCupCode").value_or(""));
+  if (!cupCode(code)) return;
+  std::lock_guard lock(cupLock);
+  if (!cupGiven.empty()) crypto_wipe(cupGiven.data(),cupGiven.size());
+  cupGiven=std::move(code);
+}
 int privateOpen(void*,int,Say,void*);
 int privateWrite(void*,const char*,size_t);
 void privateClose(void*) {}
@@ -71,8 +90,17 @@ bool roomReport(const json::Value& request) {
 }
 
 bool appSaysStaging() {
+#ifdef YOUGAME_DEV_SITE
+  return true; // never the live app
+#elif defined(_WIN32)
+  // A client linked with its own CRT can set this after loading the DLL.
+  // Read the process flag directly, without relying on the DLL's cached copy.
+  wchar_t value[2]{};
+  return GetEnvironmentVariableW(L"YOUGAME_STAGING",value,2)==1 && value[0]==L'1';
+#else
   const char* value=match_getenv("YOUGAME_STAGING");
   return value && !std::strcmp(value,"1");
+#endif
 }
 
 struct Session {
@@ -89,7 +117,7 @@ struct Session {
   std::atomic<uint64_t> hostRun{1};
   yg_host privateHost{};
   std::promise<void> stopped;
-  std::atomic<bool> own{false}, privateOwn{false}, closing{false};
+  std::atomic<bool> own{false}, privateOwn{false}, closing{false}, cupAsked{false};
   std::timed_mutex sinks;
   Say gameSay=nullptr, innerSay=nullptr;
   void* gameTo=nullptr; void* innerTo=nullptr;
@@ -182,7 +210,7 @@ struct Session {
   void makeHost(const MatchConfig& active) {
     routed=active;
     const auto run=hostRun.load();
-    const char* launched=match_getenv("YOUGAME_GAME");
+    const char* launched=yg__fresh_agent()?nullptr:match_getenv("YOUGAME_GAME");
     host=std::make_unique<Host>(loop,*platform,active.staging,[this,run](const std::string& text){
       if (run==hostRun) return said(text);
       // An old sign-in's reply may still belong to the game's ordinary calls. Its connections
@@ -191,6 +219,9 @@ struct Session {
       if (v && v->integer("re",1,PRIVATE_ID-1)) tell(text,false);
     }, (launched && *launched) || relayUp());
     host->playing=[this] { return match ? match->playing() : 0; };
+    host->matchActive=[this] { return match && match->matchActive(); };
+    host->sets=[this] { return match ? match->sets() : std::vector<Rooms::Seat>{}; };
+    host->closing=[this] { return closing.load(); };
     host->agentTest=active.agentTest;
     if (match) match->newerVersion(false); // another game or site: not known yet
     host->newer=[this,run](bool newer) { if (match && run==hostRun) match->newerVersion(newer); };
@@ -237,6 +268,9 @@ struct Session {
     // An agent test seat not pointed at staging stays offline: no app channel or relay either, since a production
     // app would make its connections there (StagingOnly only covers this library's own).
     if (active.agentTest && !active.staging) { if (!agentRefused) agentRefused=true, logOut("YouGame online: agent test seat must use staging"); return; }
+#ifdef YOUGAME_DEV_SITE
+    guest=true; // every search is
+#endif
     if (guest) return;  // a guest search talks to the in-process host only (localLine)
     if (relayUp()) { relayed=true; return; } // the game's own client reaches the app: no client of ours
     yg_config c{};
@@ -305,6 +339,7 @@ struct Session {
       }
     }
     if (match) match->tick();
+    host->checkMessages();
     loop.after(client || relayed || apiEnabled?10:100,[this]{pump();}); // idle until a game uses the match API
   }
 };
@@ -348,7 +383,9 @@ void configureAgentSeat(Loop& loop, std::unique_ptr<Platform>& platform, MatchCo
     } else platform->log("OMC_FAULT drop-peer ignored");
   }
   // Keep the existing production guard outermost, ahead of even a simulated 503.
-  if (config.agentTest) platform=std::make_unique<StagingOnly>(std::move(platform));
+  if (yg__fresh_agent())
+    platform=std::make_unique<FreshAgent>(std::move(platform),match_getenv("YOUGAME_DATA"));
+  else if (config.agentTest) platform=std::make_unique<StagingOnly>(std::move(platform));
 }
 std::shared_ptr<Session> ensure(int staging=-1,const std::string& options="") {
   std::lock_guard lock(sessions);
@@ -362,6 +399,11 @@ std::shared_ptr<Session> ensure(int staging=-1,const std::string& options="") {
   if (!s->platform) return {};
   configureAgentSeat(s->loop,s->platform,s->config);
   s->platform->replayBase=replayBase;
+#ifdef YOUGAME_DEV_SITE
+  s->platform=std::make_unique<DevOnly>(std::move(s->platform));
+  s->platform->replayBase=replayBase;
+  s->platform->log("YouGame online: test build for the site on this computer, without an account");
+#endif
   // An omitted file setting inherits the app's choice without logging an override.
   s->config.staging=s->appStaging;
   s->config=s->readConfig(s->platform->nativeConfig());
@@ -424,6 +466,7 @@ int privateWrite(void* ctx,const char* line,size_t len) {
 }
 void privateHeard(void* ctx,const char* line,size_t len) {
   auto* s=static_cast<Session*>(ctx); const std::string text(line,len);
+  keepCupCode(text);
   if (Host::leaves(text)==1) s->privateOwn=true;
   s->loop.post([s,text,run=s->hostRun.load()]{if (run!=s->hostRun) return;
     // The app's answer to a pool call our client sent over its local channel.
@@ -495,6 +538,7 @@ void close(void*) {
   } catch (...) { s->loop.stop(); }
 }
 void heard(void*,const char* line,size_t len) {
+  if (yg__fresh_agent()) return;
   try {
     const std::string text(line,len);
     const auto at=text.find('{');
@@ -510,8 +554,13 @@ void heard(void*,const char* line,size_t len) {
       std::lock_guard lock(relayLock);
       if (relayEver && !relayOut) return;
       app=relayOut!=nullptr;
+      keepCupCode(text);
       const auto* arrived=push && push->str("type")=="playerArrived"?push->get("result"):nullptr;
-      if (app && hello) relayHello=dump(*result);
+      if (app && hello) {
+        auto kept=*result;
+        kept.object.erase(std::remove_if(kept.object.begin(),kept.object.end(),[](const auto& f){ return f.first=="omcCupCode"; }),kept.object.end());
+        relayHello=dump(kept);
+      }
       else if (app && arrived && arrived->get("netBroker")) relayHello=dump(*arrived);
     }
     // An accepted app invitation may be the first use of the API. Never start a
@@ -558,6 +607,7 @@ void heard(void*,const char* line,size_t len) {
 }
 int connects(void*,const char* line,size_t len) { const auto s=get(); return s && localRequest(line,len,s->own); }
 int relay(void*,int staging,ToApp toApp,void* to) {
+  if (toApp && yg__fresh_agent()) return 0;
   // Stdio has no host.close callback. Run the same bounded FIFO shutdown
   // before detaching, without taking relayLock while waiting for the worker.
   if (!toApp) close(nullptr);
@@ -587,7 +637,15 @@ void find(const char* mode,const char* target) {
     });
   } catch (...) {}
 }
-void cancel() { try { auto s=get(); if (s && !s->closing) { s->match->resetSnapshot(); s->loop.post([s]{s->match->leave(true);}); } } catch (...) {} }
+void cancel() {
+  try {
+    auto s=get();
+    if (s && !s->closing) {
+      const auto request=s->match->resetSnapshot();
+      s->loop.post([s,request]{s->match->leave(true,request);});
+    }
+  } catch (...) {}
+}
 void hold(int paused) { try { auto s=get(); if (s && !s->closing) s->loop.post([s,paused]{s->match->hold(paused!=0);}); } catch (...) {} }
 void matchOver() { try { auto s=get(); if (s && !s->closing) s->match->leavingRoom(), s->loop.post([s]{if (s->closing) s->match->over(true); else s->match->leave(false);}); } catch (...) {} }
 int setReport(const char* id,const int* games,size_t count) {
@@ -741,6 +799,34 @@ extern "C" YG_EXPORT int yougame_online_pair_key(char out[65]) {
   } catch (...) { return 0; }
 }
 extern "C" YG_EXPORT int yougame_online_guest_direct(void) { return 1; }
+extern "C" YG_EXPORT int yougame_online_cup_code(char out[13]) {
+  if (!out) return 0;
+  out[0]=0;
+  try {
+    {
+      std::lock_guard lock(cupLock);
+      if (!cupGiven.empty()) {
+        copyText(out,13,cupGiven);
+        crypto_wipe(cupGiven.data(),cupGiven.size());
+        cupGiven.clear();
+        return 1;
+      }
+    }
+    // Only a game the app started can have one. Without its own YouGame client nothing has said hello yet.
+    const char* launched=match_getenv("YOUGAME_GAME");
+    if (!launched || !*launched || relayUp()) return 0;
+    auto s=ensure();
+    if (!s || s->closing || s->cupAsked.exchange(true)) return 0;
+    s->loop.post([s] {
+      if (s->closing) return;
+      // Starting a client can end a search or a match on another route. Ask again once nothing runs.
+      if (!s->match->idle()) { s->cupAsked=false; return; }
+      const auto active=s->readConfig("{}");
+      if (!active.validationError()) s->initClient(active);
+    });
+  } catch (...) {}
+  return 0;
+}
 extern "C" YG_EXPORT int yougame_online_staging(int requested) {
   if (appSaysStaging()) return 1;
   if (requested>=0) return requested!=0;

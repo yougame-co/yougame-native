@@ -3,7 +3,7 @@
  * channel when self-started. Only the app opens sockets. Staging listing/build required.
  *
  * Friends lobby v2 (https://yougame.co/sdk.md "Friends lobby v2", "Searching from a v2 lobby"): the home declares
- * one `doubles` mode (2 to 4 players, queueTeams 2, startAfter) under `friends-lobby-2`, no Melee-only marker.
+ * one `doubles` mode (2 to 4 players, queueTeams 2, startAfter) under `friends-lobby-2`, no game-specific marker.
  * S: private four-seat home -> hello -> host start with queue casual -> party.queueing ->
  *    casual mpTicket naming friends_mode -> queue -> matched -> party-matched on the home ->
  *    declared-seats room: its welcome's room.seats (player and open seats, two teams).
